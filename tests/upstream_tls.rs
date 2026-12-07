@@ -386,6 +386,57 @@ async fn a_rotated_client_certificate_is_not_hidden_by_a_resumed_session() {
     );
 }
 
+/// A pooled connection keeps the certificate it was made with. Once it has been idle for
+/// `validation.upstream_pool_idle_timeout` it is closed, so the next request dials again and
+/// presents the rotated certificate; with no idle timeout, the old one goes on being used.
+#[tokio::test]
+async fn a_rotated_client_certificate_reaches_a_connected_upstream_after_one_idle_period() {
+    for (idle, after_idling) in [("400ms", "after.example"), ("0", "before.example")] {
+        let dir = Dir::new();
+        let server_ca = Ca::new("server CA");
+        let client_ca = Ca::new("client CA");
+        // Answers with the name on the client certificate, and keeps the connection open.
+        let app = Router::new().fallback(
+            |cert: Option<axum::Extension<Arc<edgeguard::client_auth::ClientCert>>>| async move {
+                cert.and_then(|axum::Extension(c)| c.identities().next().map(str::to_string))
+                    .unwrap_or_default()
+            },
+        );
+        let (up, _stop) = tls_upstream_with(
+            &dir,
+            &server_ca.server(&["localhost"]),
+            Some(&client_ca),
+            app,
+        )
+        .await;
+        let (cert_path, key_path) = dir.pair("edge", &client_ca.client("before.example"));
+        let mut cfg = proxy_cfg(
+            format!("https://localhost:{}", up.port()),
+            UpstreamTlsCfg {
+                ca_path: dir.write("server-ca.pem", &server_ca.pem),
+                cert_path,
+                key_path,
+                ..Default::default()
+            },
+        );
+        cfg.validation.upstream_pool_idle_timeout = idle.into();
+        let (proxy, tls) = proxy(cfg).await;
+        assert_eq!(
+            get(proxy, "/").await,
+            (StatusCode::OK, "before.example".into())
+        );
+
+        dir.pair("edge", &client_ca.client("after.example"));
+        tls.identities()[0].reload().unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+        assert_eq!(
+            get(proxy, "/").await,
+            (StatusCode::OK, after_idling.into()),
+            "upstream_pool_idle_timeout = {idle:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn an_upstream_url_with_an_unknown_scheme_fails_at_load() {
     let cfg = proxy_cfg("ftp://127.0.0.1:21".into(), UpstreamTlsCfg::default());

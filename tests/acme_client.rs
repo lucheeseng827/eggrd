@@ -154,7 +154,21 @@ async fn order_from(stub: &Stub, directory: &str, outbound: OutboundCfg) -> (Str
     let e = edgeguard::acme::obtain_certificate(&acme, &tls, None)
         .await
         .expect_err("the stub refuses every order");
-    let account = work.path().join("acme").join("account.json").exists();
+    let account_path = work.path().join("acme").join("account.json");
+    let account = account_path.exists();
+    // The account key is a secret: every account cached here is 0600, in a directory created
+    // 0700.
+    #[cfg(unix)]
+    if account {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&account_path), 0o600, "account.json");
+        assert_eq!(
+            mode(&work.path().join("acme")),
+            0o700,
+            "the ACME cache directory"
+        );
+    }
     (format!("{e:#}"), account)
 }
 

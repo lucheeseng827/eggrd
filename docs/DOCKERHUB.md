@@ -19,26 +19,7 @@ forwarded to *unchanged*. One hop, to one upstream or a pool of them (balanced, 
 failing over), over plain HTTP, TLS or mutual TLS; it is not a CDN, an API gateway, or an
 identity provider.
 
-```
-   CLIENTS                 EDGEGUARD                UPSTREAMS
-   (public internet)       (this image)             (what it fronts)
-
- ┌───────────────┐
- │ Browsers      │  ─┐
- │ API callers   │   │          ┌────────────┐ plain HTTP  ┌───────────────┐
- │ LLM / SSE apps│   ├ TLS·auth▶│  edgeguard │ ─────────▶  │ your app      │
- │ bots·scanners │   │ rate-lim │  req path  │ (localhost) │ (unchanged)   │
- └───────────────┘   │ WAF·DLP  │ ────────── │             ├───────────────┤
- ┌───────────────┐   │          │  resp path │ ─────────▶  │ LLM provider  │
- │ CDN / LB / DNS│  ─┘ :443/8080│ CSP · HSTS │  hardened   │ static site   │
- │ (optional)    │              │  cookies   │  response   └───────────────┘
- └───────────────┘              └─────┬──────┘
-                                      │
-            ┌─────────────────────────┘
-            ├──▶ Redis — one global rate-limit shared across replicas
-            ├──▶ control plane — policy pull · usage · quota (managed mode)
-            └──▶ Prometheus — scrapes /__edgeguard/metrics
-```
+![EdgeGuard sits between public clients (optionally behind a CDN or load balancer) and your app: it terminates TLS, authenticates, rate-limits and screens each request before forwarding it over plain HTTP to the unchanged app or other upstreams, hardens the response on the way back, and uses Redis, a control plane and Prometheus alongside.](https://mancube.net/assets/dockerhub/eggrd.svg)
 
 - **Upstream** — every client hits EdgeGuard, never the app directly: browsers, API
   callers, streaming LLM/SSE apps, bots and scanners. It may sit behind a CDN /
@@ -61,8 +42,9 @@ identity provider.
 
 | Tag | Notes |
 |---|---|
-| `latest` | newest release (= `0.7.2`) |
-| `0.7` | newest `0.7.x` release (= `0.7.2`) |
+| `latest` | newest release (= `0.7.3`) |
+| `0.7` | newest `0.7.x` release (= `0.7.3`) |
+| `0.7.3` | Security and fix release: the ACME account key is written `0600` (it was readable by other users on the host), and a Basic-auth refusal takes as long for a missing user name as for a wrong password; argon2 hashes run off the request workers, at most `auth.max_concurrent_hashes` at once, with a good password remembered for five minutes; idle upstream connections close after 4 s; an in-place ConfigMap edit is hot-reloaded; a stale LLM budget ratio reads 0 (**see the upgrade note**) |
 | `0.7.2` | Security release: the CSP report sink limits each client (120 a minute, `429` past it), drops bodies that are not CSP reports, strips query strings from reported URLs, and in managed mode forwards identical reports folded into one request every 10 s instead of one request each; two new metrics for what it dropped and sent |
 | `0.7.1` | Security release: credentials in a configured upstream, pool, Redis or collector URL no longer reach the logs, `doctor` or the status pages; the WAF Host allow-list rule now sees the host of every request (cleartext HTTP/2, absolute-form, no `Host`), and a request with no host or two that disagree gets `400`; WebSocket handshakes go through the WAF; `server.trusted_forwarders`; unknown config keys reported (**see the upgrade note**) |
 | `0.7.0` | Mutual TLS on every hop (client certificates with CRLs, TLS and mTLS to upstreams, a control plane on a private CA); upstream pools with failover, weighted round robin, least connections, hashing, sticky sessions and active health checks; PROXY protocol; connection hardening (header-read timeout, connection cap, graceful drain); API-usage monitoring by route, consumer and upstream; `[outbound]` defaults for an egress proxy and private CA; security fixes for repeated credential headers and `X-Forwarded-For` (**see the upgrade note**) |
@@ -77,7 +59,9 @@ identity provider.
 
 There is no `0.6.0` image (its hardening shipped in 0.7.0) and no `0.7.0-rc.2` image.
 
-Pin a version in production: `mancube/eggrd:0.7.2`.
+Pin a version in production: `mancube/eggrd:0.7.3`.
+
+> **Upgrading from 0.7.2 to 0.7.3.** No config change. Idle upstream connections now close after 4 s (`validation.upstream_pool_idle_timeout`, `"0"` for no limit). With Basic auth and argon2 hashes, a request that needs a hash while every slot is taken gets `503` with `Retry-After: 1`. At startup with ACME on, a loose `account.json` or `tls.key_path` is made `0600`, with a warning.
 
 > **Upgrading from 0.7.1 to 0.7.2.** No config change. A client that floods `/__edgeguard/csp-report` now gets `429`; browsers stay far below the limit. Crate users: the library API changed (see the changelog); the image is not affected.
 
@@ -154,7 +138,7 @@ Pin a version in production: `mancube/eggrd:0.7.2`.
 ```bash
 docker run -p 8080:8080 \
   -e UPSTREAM=http://app.internal:3000 \
-  mancube/eggrd:0.7.2 --config /etc/edgeguard/edgeguard.toml
+  mancube/eggrd:0.7.3 --config /etc/edgeguard/edgeguard.toml
 ```
 
 Bring your own config (overrides the baked-in default):
@@ -163,7 +147,7 @@ Bring your own config (overrides the baked-in default):
 docker run -p 8080:8080 \
   -e UPSTREAM=http://app.internal:3000 \
   -v "$PWD/edgeguard.toml:/etc/edgeguard/edgeguard.toml:ro" \
-  mancube/eggrd:0.7.2 --config /etc/edgeguard/edgeguard.toml
+  mancube/eggrd:0.7.3 --config /etc/edgeguard/edgeguard.toml
 ```
 
 > ⚠️ The shipped config's `users` value is a **non-working placeholder** — set a real credential before exposing anything (see [Auth](#auth--secrets)).
@@ -171,7 +155,7 @@ docker run -p 8080:8080 \
 **Co-process mode** (EdgeGuard supervises your app as PID 1) needs your app in the same image. Copy the binary into your app's image instead of running this one directly:
 
 ```dockerfile
-COPY --from=mancube/eggrd:0.7.2 /usr/local/bin/edgeguard /usr/local/bin/edgeguard
+COPY --from=mancube/eggrd:0.7.3 /usr/local/bin/edgeguard /usr/local/bin/edgeguard
 ENTRYPOINT ["/usr/local/bin/edgeguard", "--config", "/etc/edgeguard/edgeguard.toml", "--wrap", "node server.js"]
 ```
 
@@ -234,7 +218,7 @@ Use `ADMIN_PORT` to move these onto a private listener and keep them off the pub
 Hash a password with the built-in helper (distroless has no shell — pass `--hash` as an arg, feed the password on stdin):
 
 ```bash
-echo -n 'your-password' | docker run -i --rm mancube/eggrd:0.7.2 --hash
+echo -n 'your-password' | docker run -i --rm mancube/eggrd:0.7.3 --hash
 # paste the $argon2id$... string as the user's value in edgeguard.toml
 ```
 

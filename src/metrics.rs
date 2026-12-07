@@ -26,6 +26,7 @@ const OUTCOMES: &[&str] = &[
     "unpriced_model",
     "limiter_error",
     "unauthorized",
+    "auth_busy",
     "forbidden",
     "method_not_allowed",
     "not_found",
@@ -423,7 +424,9 @@ pub struct Metrics {
     /// Latest observed consumed ratio (`used / limit`, 0.0–1.0+) per budget *name* — the near-limit
     /// signal. A coarse gauge (one value per budget name, last writer wins across scope keys), which
     /// is what an "any budget near its cap" alert needs. Bounded by the operator-defined name set.
-    budget_consumed: Mutex<BTreeMap<String, f64>>,
+    /// Each budget's latest consumed ratio, and when the window it was observed in ends (Unix
+    /// seconds).
+    budget_consumed: Mutex<BTreeMap<String, (f64, u64)>>,
     /// One counter per [`KEYVAULT_RESULTS`] entry (parallel index).
     keyvault_results: Vec<AtomicU64>,
     /// One counter per [`DLP_CATEGORIES`] entry (parallel index): DLP findings by category.
@@ -1081,8 +1084,10 @@ impl Metrics {
 
     /// Record the latest consumed ratio (`used / limit`) for a budget by `name` — the near-limit
     /// gauge. Last writer wins per name (a coarse "is any budget near its cap" signal). NaN/negative
-    /// samples are dropped so a divide-by-zero can't poison the gauge.
-    pub fn record_budget_consumed(&self, name: &str, ratio: f64) {
+    /// samples are dropped so a divide-by-zero can't poison the gauge. `window_ends_at` (Unix
+    /// seconds) is when the window it was observed in turns over: from then it reads `0`, since this
+    /// edge has seen nothing spent in the next one, rather than a ratio of a window that has ended.
+    pub fn record_budget_consumed(&self, name: &str, ratio: f64, window_ends_at: u64) {
         if !ratio.is_finite() || ratio < 0.0 {
             return;
         }
@@ -1090,11 +1095,17 @@ impl Metrics {
             .budget_consumed
             .lock()
             .expect("budget_consumed mutex poisoned");
-        // Bound the map the same way as models: operator-defined names are few, but never grow past
-        // the cap if a config churns budget names.
-        if map.contains_key(name) || map.len() < MAX_LLM_MODEL_SERIES {
-            map.insert(name.to_string(), ratio);
+        match map.get(name) {
+            // A request admitted in the last window can record after one admitted in this one:
+            // its sample would read as a window long over, and the gauge 0 until the next request.
+            Some(&(_, newest)) if window_ends_at < newest => return,
+            Some(_) => {}
+            // Bound the map the same way as models: operator-defined names are few, but never grow
+            // past the cap if a config churns budget names.
+            None if map.len() >= MAX_LLM_MODEL_SERIES => return,
+            None => {}
         }
+        map.insert(name.to_string(), (ratio, window_ends_at));
     }
 
     /// Record `n` budget reconcile/release failures against the shared store (after retries). A
@@ -1527,10 +1538,15 @@ impl Metrics {
                 .lock()
                 .expect("budget_consumed mutex poisoned");
             out.push_str(
-                "# HELP edgeguard_llm_budget_consumed_ratio Latest consumed ratio (used/limit) per budget.\n",
+                "# HELP edgeguard_llm_budget_consumed_ratio Latest consumed ratio (used/limit) per \
+                 budget, in the window it was observed in; 0 once that window has ended.\n",
             );
             out.push_str("# TYPE edgeguard_llm_budget_consumed_ratio gauge\n");
-            for (name, ratio) in map.iter() {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            for (name, (ratio, window_ends_at)) in map.iter() {
+                let ratio = if now < *window_ends_at { *ratio } else { 0.0 };
                 out.push_str(&format!(
                     "edgeguard_llm_budget_consumed_ratio{{budget=\"{}\"}} {ratio}\n",
                     escape_label(name)
@@ -2342,9 +2358,19 @@ mod tests {
         m.record_budget_blocked("key");
         m.record_budget_blocked("team");
         m.record_budget_blocked("totally_unknown"); // -> "other"
-        m.record_budget_consumed("daily-cap", 0.75);
-        m.record_budget_consumed("daily-cap", 0.92); // last writer wins
-        m.record_budget_consumed("nan-guard", f64::NAN); // dropped
+        let later = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 3600;
+        m.record_budget_consumed("daily-cap", 0.75, later);
+        m.record_budget_consumed("daily-cap", 0.92, later); // last writer wins
+        m.record_budget_consumed("nan-guard", f64::NAN, later); // dropped
+                                                                // Observed in a window that has since ended: the next one has seen nothing spent.
+        m.record_budget_consumed("hourly-cap", 0.95, 1);
+        // A sample from the window before, recorded late, leaves this window's standing.
+        m.record_budget_consumed("monthly-cap", 0.4, later);
+        m.record_budget_consumed("monthly-cap", 0.99, later - 3600);
         let text = m.render();
         assert!(
             text.contains("edgeguard_llm_budget_blocked_total{scope=\"key\"} 2"),
@@ -2361,6 +2387,14 @@ mod tests {
         assert!(
             text.contains("edgeguard_llm_budget_consumed_ratio{budget=\"daily-cap\"} 0.92"),
             "{text}"
+        );
+        assert!(
+            text.contains("edgeguard_llm_budget_consumed_ratio{budget=\"hourly-cap\"} 0\n"),
+            "a ratio of an ended window reads 0: {text}"
+        );
+        assert!(
+            text.contains("edgeguard_llm_budget_consumed_ratio{budget=\"monthly-cap\"} 0.4\n"),
+            "a late sample from an earlier window is dropped: {text}"
         );
         assert!(
             !text.contains("nan-guard"),

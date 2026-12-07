@@ -12,7 +12,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use argon2::{Argon2, PasswordHash, PasswordVerifier};
 use axum::http::{header, HeaderMap, HeaderName};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use jsonwebtoken::jwk::JwkSet;
@@ -22,6 +21,7 @@ use tokio::sync::RwLock;
 use tracing::warn;
 
 use crate::config::{AuthCfg, JwtCfg};
+use crate::password::{Check, PasswordChecks};
 
 /// The outcome of an authentication attempt.
 pub enum Decision {
@@ -35,6 +35,9 @@ pub enum Decision {
     AllowJwt(Option<String>, Arc<Value>),
     /// Rejected. Carries the challenge to advertise in `WWW-Authenticate` (if any).
     Deny(Challenge),
+    /// Not decided: the password needed hashing and every slot `auth.max_concurrent_hashes`
+    /// allows was taken. Answered `503` with `Retry-After`, not `401`: the credentials may be good.
+    Busy,
 }
 
 /// What to put in the `WWW-Authenticate` header of a `401`.
@@ -50,7 +53,12 @@ pub enum Challenge {
 pub enum AuthEngine {
     /// No authentication — every request is allowed with no principal.
     Open,
-    Basic,
+    /// HTTP Basic against `auth.users`: argon2 hashes checked by [`PasswordChecks`], and the
+    /// stand-in a name that is not there is checked against, when any user has a hash.
+    Basic {
+        checks: PasswordChecks,
+        stand_in: Option<String>,
+    },
     ApiKey {
         keys: Vec<String>,
         header: HeaderName,
@@ -70,7 +78,17 @@ impl AuthEngine {
     pub fn build(cfg: &AuthCfg) -> Result<AuthEngine> {
         match cfg.mode.as_str() {
             "none" => Ok(AuthEngine::Open),
-            "basic" => Ok(AuthEngine::Basic),
+            "basic" => Ok(AuthEngine::Basic {
+                checks: PasswordChecks::new(cfg.max_concurrent_hashes)?,
+                // The first hashed user's parameters (that parse: not the shipped placeholder):
+                // a missing name then costs what one of them costs. Plaintext users (dev mode)
+                // answer at once anyway.
+                stand_in: cfg
+                    .users
+                    .values()
+                    .filter(|v| is_argon2(v))
+                    .find_map(|v| crate::password::stand_in_for(v)),
+            }),
             "apikey" => {
                 let header = HeaderName::from_bytes(cfg.api_key_header.as_bytes())
                     .context("invalid auth.api_key_header")?;
@@ -103,7 +121,7 @@ impl AuthEngine {
         let repeated = |name: &HeaderName| headers.get_all(name).iter().nth(1).is_some();
         let auth = || repeated(&AUTHORIZATION).then_some(&AUTHORIZATION);
         match self {
-            AuthEngine::Basic | AuthEngine::Jwt(_) => auth(),
+            AuthEngine::Basic { .. } | AuthEngine::Jwt(_) => auth(),
             AuthEngine::ApiKey { header, .. } if repeated(header) => Some(header),
             // As `verify_api_key` decides which one holds the key.
             AuthEngine::ApiKey { header, .. }
@@ -119,7 +137,7 @@ impl AuthEngine {
     /// The challenge a denied request gets, as for missing or wrong credentials.
     fn challenge(&self, cfg: &AuthCfg) -> Challenge {
         match self {
-            AuthEngine::Basic => Challenge::Basic(format!("Basic realm=\"{}\"", cfg.realm)),
+            AuthEngine::Basic { .. } => Challenge::Basic(format!("Basic realm=\"{}\"", cfg.realm)),
             AuthEngine::Jwt(_) => Challenge::Bearer,
             AuthEngine::Open | AuthEngine::ApiKey { .. } | AuthEngine::Mtls { .. } => {
                 Challenge::None
@@ -151,12 +169,12 @@ impl AuthEngine {
         }
         match self {
             AuthEngine::Open => Decision::Allow(None),
-            AuthEngine::Basic => {
-                if check_basic_auth(cfg, headers) {
+            AuthEngine::Basic { checks, stand_in } => {
+                match check_basic(cfg, checks, stand_in.as_deref(), headers).await {
                     // The principal is the username (for per-key limiting).
-                    Decision::Allow(basic_username(headers))
-                } else {
-                    Decision::Deny(self.challenge(cfg))
+                    (Check::Valid, user) => Decision::Allow(user),
+                    (Check::Invalid, _) => Decision::Deny(self.challenge(cfg)),
+                    (Check::Busy, _) => Decision::Busy,
                 }
             }
             AuthEngine::ApiKey { keys, header } => match verify_api_key(keys, header, headers) {
@@ -182,26 +200,39 @@ impl AuthEngine {
     }
 }
 
-/// Verify HTTP Basic credentials against the configured users. A stored value beginning with
-/// `$argon2` is verified as a PHC hash; otherwise it is compared as plaintext (dev mode).
-pub fn check_basic_auth(cfg: &AuthCfg, headers: &HeaderMap) -> bool {
+/// Whether a configured `auth.users` value is an argon2 PHC hash rather than plaintext.
+fn is_argon2(stored: &str) -> bool {
+    stored.starts_with("$argon2")
+}
+
+/// Check HTTP Basic credentials against the configured users, and the user they name. A stored
+/// value beginning with `$argon2` is a PHC hash, checked by `checks` off the async workers;
+/// otherwise it is compared as plaintext (dev mode). A name that is not configured is checked
+/// against `stand_in` when there is one, so it takes as long to refuse as a wrong password.
+async fn check_basic(
+    cfg: &AuthCfg,
+    checks: &PasswordChecks,
+    stand_in: Option<&str>,
+    headers: &HeaderMap,
+) -> (Check, Option<String>) {
     let Some((user, pass)) = basic_credentials(headers) else {
-        return false;
+        return (Check::Invalid, None);
     };
-    let Some(stored) = cfg.users.get(&user) else {
-        return false;
-    };
-    if stored.starts_with("$argon2") {
-        match PasswordHash::new(stored) {
-            Ok(parsed) => Argon2::default()
-                .verify_password(pass.as_bytes(), &parsed)
-                .is_ok(),
-            Err(_) => false,
-        }
-    } else {
+    let check = match (cfg.users.get(&user), stand_in) {
+        (Some(stored), _) if is_argon2(stored) => checks.check(&user, stored, &pass).await,
         // Length-leaking but adequate for dev mode; swap to hashes for anything real.
-        constant_time_eq(stored.as_bytes(), pass.as_bytes())
-    }
+        (Some(stored), _) => match constant_time_eq(stored.as_bytes(), pass.as_bytes()) {
+            true => Check::Valid,
+            false => Check::Invalid,
+        },
+        // Whatever the stand-in says, the name is not a user; only a full house is passed on.
+        (None, Some(stand_in)) => match checks.check(&user, stand_in, &pass).await {
+            Check::Busy => Check::Busy,
+            Check::Valid | Check::Invalid => Check::Invalid,
+        },
+        (None, None) => Check::Invalid,
+    };
+    (check, Some(user))
 }
 
 /// Decode and split a `Basic` header into `(user, pass)`, or `None` if absent/malformed.
@@ -212,10 +243,6 @@ fn basic_credentials(headers: &HeaderMap) -> Option<(String, String)> {
     let creds = String::from_utf8(decoded).ok()?;
     let (user, pass) = creds.split_once(':')?;
     Some((user.to_string(), pass.to_string()))
-}
-
-fn basic_username(headers: &HeaderMap) -> Option<String> {
-    basic_credentials(headers).map(|(u, _)| u)
 }
 
 /// Extract the token from an `Authorization: Bearer <token>` header.
@@ -264,6 +291,7 @@ fn short_id(secret: &str) -> String {
 pub fn hash_password(password: &str) -> Result<String> {
     use argon2::password_hash::rand_core::OsRng;
     use argon2::password_hash::{PasswordHasher, SaltString};
+    use argon2::Argon2;
 
     let salt = SaltString::generate(&mut OsRng);
     Argon2::default()
@@ -596,51 +624,129 @@ mod tests {
         }
     }
 
+    /// Whether `mode = "basic"` over `cfg`'s users lets a request with these headers in.
+    async fn basic_allows(cfg: &AuthCfg, headers: &HeaderMap) -> bool {
+        let cfg = AuthCfg {
+            mode: "basic".into(),
+            ..cfg.clone()
+        };
+        let engine = AuthEngine::build(&cfg).unwrap();
+        match engine.authorize(&cfg, headers).await {
+            Decision::Allow(user) => user.is_some(),
+            Decision::Deny(Challenge::Basic(_)) => false,
+            _ => panic!("Basic answers Allow or a Basic challenge"),
+        }
+    }
+
     // --- Basic auth (moved from proxy.rs) ---
 
-    #[test]
-    fn basic_auth_plaintext_accepts_correct_rejects_bad() {
+    #[tokio::test]
+    async fn basic_auth_plaintext_accepts_correct_rejects_bad() {
         let cfg = cfg_with_user("admin", "s3cret");
-        assert!(check_basic_auth(
-            &cfg,
-            &headers_with("authorization", &basic_value("admin", "s3cret"))
-        ));
-        assert!(!check_basic_auth(
-            &cfg,
-            &headers_with("authorization", &basic_value("admin", "wrong"))
-        ));
-        assert!(!check_basic_auth(
-            &cfg,
-            &headers_with("authorization", &basic_value("ghost", "s3cret"))
-        ));
+        let with = |user, pass| headers_with("authorization", &basic_value(user, pass));
+        assert!(basic_allows(&cfg, &with("admin", "s3cret")).await);
+        assert!(!basic_allows(&cfg, &with("admin", "wrong")).await);
+        assert!(!basic_allows(&cfg, &with("ghost", "s3cret")).await);
     }
 
-    #[test]
-    fn basic_auth_rejects_missing_and_malformed_headers() {
+    #[tokio::test]
+    async fn basic_auth_rejects_missing_and_malformed_headers() {
         let cfg = cfg_with_user("admin", "s3cret");
-        assert!(!check_basic_auth(&cfg, &HeaderMap::new()));
-        assert!(!check_basic_auth(
-            &cfg,
-            &headers_with("authorization", "Bearer token")
-        ));
-        assert!(!check_basic_auth(
-            &cfg,
-            &headers_with("authorization", "Basic !!!not-base64!!!")
-        ));
+        assert!(!basic_allows(&cfg, &HeaderMap::new()).await);
+        assert!(!basic_allows(&cfg, &headers_with("authorization", "Bearer token")).await);
+        let garbled = headers_with("authorization", "Basic !!!not-base64!!!");
+        assert!(!basic_allows(&cfg, &garbled).await);
     }
 
-    #[test]
-    fn basic_auth_argon2_path() {
+    #[tokio::test]
+    async fn basic_auth_argon2_path() {
         let phc = hash_password("hunter2").unwrap();
         assert!(phc.starts_with("$argon2"), "{phc}");
         let cfg = cfg_with_user("admin", &phc);
-        assert!(check_basic_auth(
-            &cfg,
-            &headers_with("authorization", &basic_value("admin", "hunter2"))
+        let with = |user, pass| headers_with("authorization", &basic_value(user, pass));
+        assert!(basic_allows(&cfg, &with("admin", "hunter2")).await);
+        assert!(!basic_allows(&cfg, &with("admin", "nope")).await);
+    }
+
+    #[tokio::test]
+    async fn a_name_that_is_not_a_user_is_hashed_like_one_that_is() {
+        let phc = hash_password("hunter2").unwrap();
+        let cfg = AuthCfg {
+            mode: "basic".into(),
+            ..cfg_with_user("admin", &phc)
+        };
+        let engine = AuthEngine::build(&cfg).unwrap();
+        let AuthEngine::Basic { checks, stand_in } = &engine else {
+            unreachable!()
+        };
+        assert!(stand_in.is_some());
+        let ghost = headers_with("authorization", &basic_value("ghost", "hunter2"));
+        assert!(matches!(
+            engine.authorize(&cfg, &ghost).await,
+            Decision::Deny(Challenge::Basic(_))
         ));
-        assert!(!check_basic_auth(
-            &cfg,
-            &headers_with("authorization", &basic_value("admin", "nope"))
+        assert_eq!(checks.hashed(), 1, "the missing name cost a hash");
+
+        // With plaintext users only (dev mode), nothing is hashed: there is no hash to time.
+        let cfg = AuthCfg {
+            mode: "basic".into(),
+            ..cfg_with_user("admin", "s3cret")
+        };
+        let engine = AuthEngine::build(&cfg).unwrap();
+        let AuthEngine::Basic { checks, stand_in } = &engine else {
+            unreachable!()
+        };
+        assert!(stand_in.is_none());
+        assert!(!basic_allows(&cfg, &ghost).await);
+        assert_eq!(checks.hashed(), 0);
+
+        // A placeholder that does not parse ahead of a real hash: the stand-in is the real one's.
+        let cfg = AuthCfg {
+            mode: "basic".into(),
+            users: BTreeMap::from([
+                ("a-placeholder".into(), "$argon2id$REPLACE_ME".into()),
+                ("admin".into(), phc),
+            ]),
+            ..Default::default()
+        };
+        let AuthEngine::Basic { stand_in, .. } = AuthEngine::build(&cfg).unwrap() else {
+            unreachable!()
+        };
+        assert!(stand_in.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_busy_check_is_neither_allowed_nor_challenged() {
+        let phc = hash_password("hunter2").unwrap();
+        let cfg = AuthCfg {
+            mode: "basic".into(),
+            ..cfg_with_user("admin", &phc)
+        };
+        let engine = AuthEngine::build(&cfg).unwrap();
+        let AuthEngine::Basic { checks, .. } = &engine else {
+            unreachable!()
+        };
+        let with = |user, pass| headers_with("authorization", &basic_value(user, pass));
+        let held = checks.take_every_slot();
+        assert!(matches!(
+            engine.authorize(&cfg, &with("admin", "hunter2")).await,
+            Decision::Busy
+        ));
+        // A name that is not a user is busy too, not refused faster than a real one.
+        assert!(matches!(
+            engine.authorize(&cfg, &with("ghost", "hunter2")).await,
+            Decision::Busy
+        ));
+        drop(held);
+        assert!(matches!(
+            engine.authorize(&cfg, &with("admin", "hunter2")).await,
+            Decision::Allow(Some(user)) if user == "admin"
+        ));
+        // Remembered now: answered with every slot taken.
+        let _held = checks.take_every_slot();
+        assert!(matches!(
+            engine.authorize(&cfg, &with("admin", "hunter2")).await,
+            Decision::Allow(_)
         ));
     }
 

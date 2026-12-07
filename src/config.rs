@@ -1006,6 +1006,13 @@ pub struct AuthCfg {
     /// username -> password. Value may be plaintext (dev) or a `$argon2...` PHC hash.
     /// Used when `mode = "basic"`.
     pub users: BTreeMap<String, String>,
+    /// How many argon2 password hashes run at once (`mode = "basic"`). Each takes about 20 ms
+    /// and 19 MiB with `edgeguard --hash`'s parameters, on a thread of its own rather than the
+    /// workers serving requests. A password that checked out is remembered for five minutes, so
+    /// a client pays for one hash, not one per request. A request whose password needs hashing
+    /// while every slot is taken is answered `503` with `Retry-After: 1`. 0 (default): the CPUs
+    /// this process may use, at most 4. At most 1024.
+    pub max_concurrent_hashes: usize,
     /// Accepted API keys (compared in constant time). Used when `mode = "apikey"`. A request
     /// may present a key either as `Authorization: Bearer <key>` or in `api_key_header`.
     /// Overridable from the env via `EDGEGUARD_API_KEYS` (comma-separated) so keys need not
@@ -1175,6 +1182,13 @@ pub struct ValidationCfg {
     /// firewall) never refuses the connection, so without this the request waits out the whole
     /// `upstream_timeout`, and a pool cannot move on to its next target in time. Read at startup.
     pub upstream_connect_timeout: String,
+    /// How long an idle connection to an upstream is kept for the next request, e.g. "4s".
+    /// Below the upstream's own keep-alive (Node.js closes idle sockets after 5 s), so the edge
+    /// closes first instead of sending a request into a connection the upstream is closing,
+    /// which answers `502`. Also how soon a rotated `[upstream_tls]` client certificate reaches an
+    /// upstream the edge is already connected to. "0" keeps idle connections with no limit.
+    /// Read at startup.
+    pub upstream_pool_idle_timeout: String,
     /// Cap on the total size of incoming request headers (sum of name + value bytes), e.g.
     /// "32KiB". "0" disables the cap (default). Requests over the limit get `431`. This is a
     /// policy limit enforced by EdgeGuard on top of hyper's own transport-level header cap.
@@ -1305,6 +1319,7 @@ impl Default for AuthCfg {
             mode: "none".into(),
             realm: "EdgeGuard".into(),
             users: BTreeMap::new(),
+            max_concurrent_hashes: 0,
             api_keys: vec![],
             api_key_header: "X-API-Key".into(),
             jwt: JwtCfg::default(),
@@ -1383,6 +1398,7 @@ impl Default for ValidationCfg {
             max_response_body: "0".into(),
             upstream_timeout: "30s".into(),
             upstream_connect_timeout: "5s".into(),
+            upstream_pool_idle_timeout: "4s".into(),
             max_header_bytes: "0".into(),
             allow_methods: vec![],
             stream_passthrough: false,
@@ -1602,7 +1618,8 @@ pub struct AcmeCfg {
     /// ACME directory URL. Defaults to Let's Encrypt **staging** so a misconfiguration can't
     /// burn the strict production rate limits; switch to production explicitly.
     pub directory_url: String,
-    /// Directory for the cached ACME account key (so renewals reuse the same account).
+    /// Directory for the cached ACME account key (so renewals reuse the same account). The key is
+    /// kept `0600`, in a directory the edge creates `0700`.
     pub cache_dir: String,
     /// You must set this to `true` to signify acceptance of the ACME provider's Terms of
     /// Service; EdgeGuard refuses to register otherwise.

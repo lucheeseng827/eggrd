@@ -568,7 +568,7 @@ fn load_pair(cert_path: &str, key_path: &str) -> Result<Live> {
 /// Whether a filesystem event in a watched directory should trigger a reload. Everything except
 /// reads: a reload *opens and reads* the pair, and on Linux that is itself an `Access` event in the
 /// same directory — reacting to it would make every reload schedule the next one, forever.
-fn triggers_reload(kind: &EventKind) -> bool {
+pub(crate) fn triggers_reload(kind: &EventKind) -> bool {
     !matches!(kind, EventKind::Access(_))
 }
 

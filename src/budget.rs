@@ -184,6 +184,12 @@ impl Budget {
         })
     }
 
+    /// Seconds from `now_secs` until this budget's window turns over. Windows are aligned to the
+    /// epoch (the key carries `now / window_secs`), so the next one starts at the next multiple.
+    fn resets_in(&self, now_secs: u64) -> u64 {
+        self.window_secs - now_secs % self.window_secs
+    }
+
     /// The store key for this budget given the request's dimensions and the current time. The
     /// window index (`now / window_secs`) is part of the key, so the budget resets at the window
     /// boundary with no sweeper — the previous window's key simply ages out via TTL.
@@ -509,6 +515,9 @@ pub struct Observation {
     pub name: String,
     /// `used / limit` after this reserve, in `[0.0, 1.0]` (a request is never admitted past 1.0).
     pub consumed_ratio: f64,
+    /// When the window this was observed in turns over (Unix seconds): the ratio says nothing of
+    /// the next one.
+    pub window_ends_at: u64,
 }
 
 /// A budget denial: which budget rejected the request, its scope (the block-counter label) and unit
@@ -642,6 +651,7 @@ impl BudgetEngine {
                     observations.push(Observation {
                         name: budget.name.clone(),
                         consumed_ratio: ratio(outcome.used_after, budget.limit),
+                        window_ends_at: now + budget.resets_in(now),
                     });
                 }
                 Ok(_) => {
@@ -1152,6 +1162,14 @@ mod tests {
             (obs[0].consumed_ratio - 0.75).abs() < 1e-9,
             "{}",
             obs[0].consumed_ratio
+        );
+        // The window it was seen in: an hourly one, aligned to the epoch, ends at the next hour.
+        let now = now_secs();
+        assert_eq!(obs[0].window_ends_at % 3600, 0);
+        assert!(
+            (now + 1..=now + 3600).contains(&obs[0].window_ends_at),
+            "{} against {now}",
+            obs[0].window_ends_at
         );
     }
 

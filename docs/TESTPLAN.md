@@ -39,7 +39,8 @@ EdgeGuard already has a **strong functional test base** — this plan extends it
 start from zero.
 
 - **Unit tests** (`#[cfg(test)]` modules, ~94 tests): `parse_size`/`parse_rate`/`parse_duration`,
-  `client_ip` (XFF), `harden_cookie`, `check_basic_auth` (plaintext + argon2), JWT/JWKS parsing,
+  `client_ip` (XFF), `harden_cookie`, Basic auth (plaintext + argon2, through the engine), the
+  password checks (`password.rs`: remembered, shared, bounded, the stand-in), JWT/JWKS parsing,
   WAF detection per category, the GCRA quota math, the in-memory limiter store, `security_headers`,
   the `generate` targets.
 - **Integration tests** (`tests/integration.rs`, 27 tests) drive the **real** pipeline
@@ -153,8 +154,9 @@ machine over a real NIC so the generator doesn't compete with the proxy for CPU.
 ### 4.5 Micro-benchmarks (criterion, `../benches/`)
 Out-of-band of the macro test, isolating per-call CPU cost of the hot-path stages so the paper can
 *attribute* the end-to-end overhead:
-- `auth.rs` — `authorize` across none / basic-plaintext / basic-argon2 / apikey / jwt-hs256
-  (surfaces the deliberate argon2 ms-scale cost vs. sub-µs token checks).
+- `auth.rs` — `authorize` across none / basic-plaintext / basic-argon2 (uncached: a hash; cached:
+  a password remembered) / apikey / jwt-hs256 (surfaces the deliberate argon2 ms-scale cost vs.
+  sub-µs token checks, and what a client pays once its password is remembered).
 - `waf.rs` — `evaluate` for clean/clean-with-decode/sqli-hit/traversal-decoded.
 - `response.rs` — `security_headers` + `parse_size`/`parse_rate` (confirms these are *not* hot).
 

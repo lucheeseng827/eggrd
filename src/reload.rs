@@ -5,13 +5,19 @@
 //! listener or the connection pool — in-flight requests finish under the policy they started
 //! with and no connections are dropped. A reload that fails to parse/validate is logged and
 //! the previous runtime is kept, so a typo can never take the proxy down.
+//!
+//! A change is noticed by what the file is, not by which name an event carries. The kubelet
+//! updates a ConfigMap volume by re-pointing a `..data` symlink, so no event names the config
+//! file; editors and `mv`-based saves rename over it. Any change in the file's directory is a
+//! cue to look, and the file is reloaded when where its path leads or what it holds differs
+//! from the last look.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use notify::{Event, EventKind, RecursiveMode, Watcher};
+use notify::{Event, RecursiveMode, Watcher};
 use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 
@@ -23,19 +29,27 @@ use crate::policy::Policy;
 /// file is only the bottom layer: `policy` rebuilds with the control-plane policy on top, so an
 /// edit to the file never drops what the control plane pushed.
 pub async fn watch(path: PathBuf, policy: Arc<Policy>) -> Result<()> {
+    let reloading = path.clone();
+    watch_file(path, move || match reload(&reloading, &policy) {
+        Ok(()) => info!(path = %reloading.display(), "config reloaded"),
+        Err(e) => error!(
+            error = crate::redact::display(&e),
+            "config reload failed; keeping previous config"
+        ),
+    })
+    .await
+}
+
+/// Call `on_change` each time the file at `path` leads somewhere else or holds something else
+/// than at the last look. Runs until the watcher stops.
+async fn watch_file(path: PathBuf, mut on_change: impl FnMut()) -> Result<()> {
     let (tx, mut rx) = mpsc::channel::<()>(8);
 
-    // We watch the directory (see below), so filter events down to ones that touch the config
-    // file *by name* — otherwise unrelated churn in the same directory (logs, other configs)
-    // would trigger needless reloads. Matching by name also catches atomic saves, where the
-    // final rename targets the config path.
-    let target_name = path.file_name().map(|n| n.to_os_string());
-
-    // notify invokes this closure from its own (non-async) thread on each FS event. Forward a
-    // lightweight "something changed" tick; `try_send` so a burst can't block the watcher
-    // thread (we coalesce below anyway).
+    // notify invokes this closure from its own (non-async) thread on each FS event. Any change in
+    // the directory is a cue (reads are not: a reload reads the file); `try_send` so a burst
+    // can't block the watcher thread (we coalesce below anyway).
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| match res {
-        Ok(event) if is_modifying(&event) && touches(&event, target_name.as_deref()) => {
+        Ok(event) if crate::certstore::triggers_reload(&event.kind) => {
             let _ = tx.try_send(());
         }
         Ok(_) => {}
@@ -44,7 +58,8 @@ pub async fn watch(path: PathBuf, policy: Arc<Policy>) -> Result<()> {
     .context("creating config watcher")?;
 
     // Watch the *parent directory*, not the file: editors and `mv`-based atomic writes replace
-    // the file via rename, which would drop a watch placed on the inode itself.
+    // the file via rename, which would drop a watch placed on the inode itself, and the kubelet's
+    // `..data` swap happens beside the file, not to it.
     let watch_dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -54,24 +69,92 @@ pub async fn watch(path: PathBuf, policy: Arc<Policy>) -> Result<()> {
         .watch(&watch_dir, RecursiveMode::NonRecursive)
         .with_context(|| format!("watching {}", watch_dir.display()))?;
 
+    if mounted_on_its_own(&path) {
+        warn!(
+            path = %path.display(),
+            "the config file is mounted on its own (a single-file bind mount, or a Kubernetes \
+             subPath): an edit outside the container is not seen here, so it is not hot-reloaded. \
+             Mount its directory instead, or restart to apply a change"
+        );
+    }
     info!(path = %path.display(), "config hot-reload enabled");
 
+    let mut seen = Seen::of(&path);
     while rx.recv().await.is_some() {
-        // Coalesce the burst of events most editors emit per save.
+        // Coalesce the burst of events most editors (and the kubelet) emit per update.
         tokio::time::sleep(Duration::from_millis(200)).await;
         while rx.try_recv().is_ok() {}
 
-        match reload(&path, &policy) {
-            Ok(()) => info!(path = %path.display(), "config reloaded"),
-            Err(e) => {
-                error!(
-                    error = crate::redact::display(&e),
-                    "config reload failed; keeping previous config"
-                )
-            }
+        // Another file in the directory, or a write that changed nothing: nothing to reload. A
+        // file that does not load is looked at once per change, not on every later event.
+        let now = Seen::of(&path);
+        if now != seen {
+            seen = now;
+            on_change();
         }
     }
+    drop(watcher);
     Ok(())
+}
+
+/// What a reload would read: where the config path leads (through any symlinks) and a digest of
+/// what it holds. `None` for what cannot be read at the moment.
+#[derive(Debug, PartialEq, Eq)]
+struct Seen {
+    target: Option<PathBuf>,
+    digest: Option<Vec<u8>>,
+}
+
+impl Seen {
+    fn of(path: &Path) -> Seen {
+        Seen {
+            target: std::fs::canonicalize(path).ok(),
+            digest: std::fs::read(path).ok().map(|bytes| {
+                ring::digest::digest(&ring::digest::SHA256, &bytes)
+                    .as_ref()
+                    .to_vec()
+            }),
+        }
+    }
+}
+
+/// Whether the config file is a mount point of its own: a Docker `-v file:file` bind mount or a
+/// Kubernetes `subPath` mount. Such a mount pins the inode it was made with, and a change made
+/// outside the container lands on another inode, or reaches this one through a directory this
+/// edge does not watch. Linux only (it reads the mount table); elsewhere, `false`.
+fn mounted_on_its_own(path: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(real) = std::fs::canonicalize(path) else {
+            return false;
+        };
+        std::fs::read_to_string("/proc/self/mountinfo")
+            .is_ok_and(|table| is_mount_point(&table, &real))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// Whether `/proc/self/mountinfo` (`table`) lists `path` as a mount point: its fifth field, with
+/// the kernel's octal escapes for space, tab, newline and backslash.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn is_mount_point(table: &str, path: &Path) -> bool {
+    table
+        .lines()
+        .filter_map(|line| line.split(' ').nth(4))
+        .any(|point| Path::new(&unescape_mount_field(point)) == path)
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn unescape_mount_field(field: &str) -> String {
+    field
+        .replace("\\040", " ")
+        .replace("\\011", "\t")
+        .replace("\\012", "\n")
+        .replace("\\134", "\\")
 }
 
 /// Reload the config file and rebuild the runtime on it. Pure enough to unit-test: `policy` holds
@@ -92,23 +175,137 @@ fn reload(path: &Path, policy: &Policy) -> Result<()> {
     Ok(())
 }
 
-fn is_modifying(event: &Event) -> bool {
-    matches!(event.kind, EventKind::Modify(_) | EventKind::Create(_))
-}
-
-/// Does this event touch a file named `target_name`? With no name to match against (a config
-/// path with no file name — unusual) we conservatively accept everything.
-fn touches(event: &Event, target_name: Option<&std::ffi::OsStr>) -> bool {
-    match target_name {
-        Some(name) => event.paths.iter().any(|p| p.file_name() == Some(name)),
-        None => true,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Write;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "eg-reload-{name}-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Watch `path`, counting the reloads it would make.
+    async fn counting(path: PathBuf) -> (Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+        let reloads = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&reloads);
+        let task = tokio::spawn(async move {
+            let _ = watch_file(path, move || {
+                count.fetch_add(1, Ordering::SeqCst);
+            })
+            .await;
+        });
+        // Let the watcher start before anything changes.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        (reloads, task)
+    }
+
+    /// Wait for `reloads` to reach `want`, then a little longer to see it stays there.
+    async fn settles_at(reloads: &AtomicUsize, want: usize, what: &str) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while reloads.load(Ordering::SeqCst) < want && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert_eq!(reloads.load(Ordering::SeqCst), want, "{what}");
+    }
+
+    /// The kubelet's layout for a ConfigMap volume: the file is a symlink through `..data`, which
+    /// points at a timestamped directory, and an update re-points `..data` by renaming a new
+    /// symlink over it. No event names the config file.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_configmap_update_reloads_once_and_another_file_reloads_nothing() {
+        let dir = scratch("kubelet");
+        let version = |n: u32, body: &str| {
+            let v = dir.join(format!("..2026_11_06_09_00_0{n}.000000001"));
+            std::fs::create_dir_all(&v).unwrap();
+            std::fs::write(v.join("edgeguard.toml"), body).unwrap();
+            v
+        };
+        let first = version(1, "[ratelimit]\nenabled = false\n");
+        std::os::unix::fs::symlink(first.file_name().unwrap(), dir.join("..data")).unwrap();
+        std::os::unix::fs::symlink("..data/edgeguard.toml", dir.join("edgeguard.toml")).unwrap();
+        let (reloads, task) = counting(dir.join("edgeguard.toml")).await;
+
+        std::fs::write(dir.join("notes.txt"), "unrelated").unwrap();
+        std::fs::write(dir.join("other.toml"), "[server]\n").unwrap();
+        settles_at(&reloads, 0, "another file in the directory").await;
+
+        // The kubelet's swap: a new version, a `..data_tmp` link to it renamed over `..data`,
+        // then the old version removed.
+        let second = version(2, "[ratelimit]\nenabled = true\n");
+        std::os::unix::fs::symlink(second.file_name().unwrap(), dir.join("..data_tmp")).unwrap();
+        std::fs::rename(dir.join("..data_tmp"), dir.join("..data")).unwrap();
+        std::fs::remove_dir_all(&first).unwrap();
+        settles_at(&reloads, 1, "one ConfigMap update").await;
+
+        task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A plain file still reloads on an in-place write and on an editor's save by rename, and a
+    /// write that leaves it as it was reloads nothing.
+    #[tokio::test]
+    async fn a_plain_file_reloads_on_a_write_or_a_save_by_rename() {
+        let dir = scratch("plain");
+        let path = dir.join("edgeguard.toml");
+        std::fs::write(&path, "[ratelimit]\nenabled = false\n").unwrap();
+        let (reloads, task) = counting(path.clone()).await;
+
+        std::fs::write(&path, "[ratelimit]\nenabled = true\n").unwrap();
+        settles_at(&reloads, 1, "an in-place write").await;
+
+        std::fs::write(
+            dir.join(".edgeguard.toml.swp"),
+            "[ratelimit]\nenabled = false\n",
+        )
+        .unwrap();
+        std::fs::rename(dir.join(".edgeguard.toml.swp"), &path).unwrap();
+        settles_at(&reloads, 2, "a save by rename").await;
+
+        std::fs::write(&path, "[ratelimit]\nenabled = false\n").unwrap();
+        settles_at(&reloads, 2, "a write that changed nothing").await;
+
+        task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_mount_point_is_read_from_the_mount_table() {
+        let table = "\
+23 28 0:22 / /proc rw,relatime - proc proc rw
+812 790 0:53 /edgeguard.toml /etc/edgeguard/edgeguard.toml ro,relatime - ext4 /dev/sda1 rw
+813 790 0:53 /my\\040config.toml /etc/my\\040edge/config.toml ro - ext4 /dev/sda1 rw
+";
+        assert!(is_mount_point(
+            table,
+            Path::new("/etc/edgeguard/edgeguard.toml")
+        ));
+        assert!(is_mount_point(table, Path::new("/etc/my edge/config.toml")));
+        assert!(!is_mount_point(table, Path::new("/etc/edgeguard")));
+        assert!(!is_mount_point(
+            table,
+            Path::new("/etc/edgeguard/other.toml")
+        ));
+        assert!(!is_mount_point("", Path::new("/proc")));
+    }
+
+    #[test]
+    fn a_file_in_a_directory_is_not_mounted_on_its_own() {
+        let dir = scratch("own-mount");
+        let path = dir.join("edgeguard.toml");
+        std::fs::write(&path, "").unwrap();
+        assert!(!mounted_on_its_own(&path));
+        assert!(!mounted_on_its_own(&dir.join("absent.toml")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn reload_swaps_in_new_policy_and_rejects_bad_config() {

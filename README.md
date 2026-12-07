@@ -35,7 +35,7 @@ hardening) in a single static binary.
 ```bash
 cargo install eggrd && edgeguard init && edgeguard doctor
 # or
-docker run -p 8080:8080 mancube/eggrd:0.7.2
+docker run -p 8080:8080 mancube/eggrd:0.7.3
 ```
 
 ## Status

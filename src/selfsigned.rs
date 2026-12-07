@@ -342,6 +342,34 @@ pub(crate) fn replace_private(path: &str, contents: &str) -> Result<()> {
     })
 }
 
+/// Make the existing file at `path` private (`0600`) when others can read or write it: a key or
+/// an account written by an older build, a restore or a config-management run. `Ok(Some(mode))`
+/// with the mode it had when it was changed; `Ok(None)` when it is already private (an owner-only
+/// `0400` is left as it is), is not a regular file, or is not there. Unix only: elsewhere,
+/// always `Ok(None)`.
+pub(crate) fn tighten_private(path: &Path) -> std::io::Result<Option<u32>> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = match std::fs::metadata(path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let mode = meta.permissions().mode() & 0o777;
+        if !meta.is_file() || mode & 0o077 == 0 {
+            return Ok(None);
+        }
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        Ok(Some(mode))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(None)
+    }
+}
+
 /// Where the previous certificate is parked while the new pair is published. Process-scoped so
 /// two runs cannot fight over the same name, and beside the original so the rename stays within
 /// one filesystem.
@@ -548,6 +576,40 @@ mod tests {
         );
         assert_ne!(std::fs::read_to_string(&key).unwrap(), "stale");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_a_file_others_can_reach_is_tightened() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "eg-tighten-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let file = dir.join("secret");
+        for (was, changed) in [
+            (0o644, true),
+            (0o604, true),
+            (0o660, true),
+            (0o600, false),
+            (0o400, false),
+        ] {
+            std::fs::write(&file, "s").unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(was)).unwrap();
+            let got = tighten_private(&file).unwrap();
+            assert_eq!(got, changed.then_some(was), "{was:o}");
+            assert_eq!(mode(&file), if changed { 0o600 } else { was }, "{was:o}");
+        }
+        assert_eq!(tighten_private(&dir.join("absent")).unwrap(), None);
+        assert_eq!(
+            tighten_private(&dir).unwrap(),
+            None,
+            "a directory is left alone"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

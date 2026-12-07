@@ -780,6 +780,9 @@ async fn run() -> Result<()> {
         // nothing, and a failed order propagates below rather than falling back to an untrusted
         // certificate on a public name.
         if cfg.tls.acme.enabled {
+            // The account key and the issued key are written 0600; one left readable by others
+            // (eggrd 0.7 wrote the account 0644) is made private before anything reads it.
+            acme::tighten_cached_secrets(&cfg.tls.acme, &cfg.tls);
             // Build the ACME client once now, so a CA bundle, certificate or proxy that will not
             // load fails startup — not the renewal two months from now, with a certificate on disk
             // that skipped issuance today.

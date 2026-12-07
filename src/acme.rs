@@ -675,13 +675,55 @@ async fn account(acme: &AcmeCfg) -> Result<Account> {
         .await
         .context("creating ACME account")?;
 
-    if let Err(e) = std::fs::create_dir_all(&acme.cache_dir)
-        .and_then(|_| serde_json::to_string_pretty(&credentials).map_err(std::io::Error::other))
-        .and_then(|json| std::fs::write(&creds_path, json))
-    {
+    if let Err(e) = cache_account(acme, &credentials) {
         warn!(error = %crate::redact::display(&e), path = %creds_path.display(), "could not cache ACME account credentials");
     }
     Ok(account)
+}
+
+/// Keep the account's credentials, its private key among them, in `<cache_dir>/account.json`:
+/// written `0600` and atomically, in a directory created `0700`.
+fn cache_account(acme: &AcmeCfg, credentials: &impl serde::Serialize) -> Result<()> {
+    let dir = Path::new(&acme.cache_dir);
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+        .create(dir)
+        .with_context(|| format!("creating {}", dir.display()))?;
+    let json = serde_json::to_string_pretty(credentials).context("serializing the account")?;
+    crate::selfsigned::replace_private(&dir.join("account.json").to_string_lossy(), &json)
+}
+
+/// The secrets this edge's ACME client keeps: the account key in `<cache_dir>/account.json` and
+/// the issued certificate's key at `tls.key_path`. Both are written `0600`. One that others can
+/// read (eggrd 0.7 wrote the account `0644`; a restore or a config-management run can loosen
+/// either) is made `0600` here, at startup; a file that cannot be changed is logged and left.
+pub fn tighten_cached_secrets(acme: &AcmeCfg, tls: &TlsCfg) {
+    let account = Path::new(&acme.cache_dir).join("account.json");
+    let key = Path::new(tls.key_path.trim());
+    for path in [account.as_path(), key] {
+        if path.as_os_str().is_empty() {
+            continue;
+        }
+        match crate::selfsigned::tighten_private(path) {
+            Ok(Some(was)) => warn!(
+                path = %path.display(),
+                was = format!("{was:o}"),
+                "other users on this host could read or change an ACME secret; it is 0600 now"
+            ),
+            Ok(None) => {}
+            Err(e) => warn!(
+                error = %e,
+                path = %path.display(),
+                "could not make an ACME secret private (0600); other users on this host can read it"
+            ),
+        }
+    }
 }
 
 /// Start a minimal HTTP-01 responder on `:80` serving `token -> key authorization`.
@@ -921,6 +963,79 @@ mod tests {
         assert!(renewal_window(&acme, &id).await.is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[cfg(unix)]
+    fn mode(path: &std::path::Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    /// A new account replaces whatever was at `account.json`, `0644` included, with a `0600`
+    /// file, in a cache directory the edge creates `0700`.
+    #[cfg(unix)]
+    #[test]
+    fn a_cached_account_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!(
+            "eg-acme-account-mode-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let acme = AcmeCfg {
+            cache_dir: base.join("acme").to_string_lossy().into_owned(),
+            ..AcmeCfg::default()
+        };
+        cache_account(&acme, &serde_json::json!({"id": "a1"})).unwrap();
+        let account = base.join("acme").join("account.json");
+        assert_eq!(mode(&account), 0o600);
+        assert_eq!(mode(&base.join("acme")), 0o700);
+
+        std::fs::set_permissions(&account, std::fs::Permissions::from_mode(0o644)).unwrap();
+        cache_account(&acme, &serde_json::json!({"id": "a2"})).unwrap();
+        assert_eq!(mode(&account), 0o600, "written over a 0644 file");
+        assert!(std::fs::read_to_string(&account).unwrap().contains("a2"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// At startup, an account or issued key that others can read is made `0600`; nothing there,
+    /// or no key path, is fine.
+    #[cfg(unix)]
+    #[test]
+    fn readable_acme_secrets_are_made_private_at_startup() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!(
+            "eg-acme-tighten-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(base.join("acme")).unwrap();
+        let acme = AcmeCfg {
+            cache_dir: base.join("acme").to_string_lossy().into_owned(),
+            ..AcmeCfg::default()
+        };
+        let mut tls = TlsCfg {
+            key_path: base.join("key.pem").to_string_lossy().into_owned(),
+            ..TlsCfg::default()
+        };
+        // Nothing on disk yet: nothing to do, and nothing created.
+        tighten_cached_secrets(&acme, &tls);
+        assert!(!base.join("key.pem").exists());
+
+        let account = base.join("acme").join("account.json");
+        let key = base.join("key.pem");
+        for (path, was) in [(&account, 0o644), (&key, 0o640)] {
+            std::fs::write(path, "secret").unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(was)).unwrap();
+        }
+        tighten_cached_secrets(&acme, &tls);
+        assert_eq!(mode(&account), 0o600);
+        assert_eq!(mode(&key), 0o600);
+        assert_eq!(std::fs::read_to_string(&key).unwrap(), "secret");
+
+        tls.key_path = String::new();
+        tighten_cached_secrets(&acme, &tls);
+        let _ = std::fs::remove_dir_all(&base);
+    }
     use super::*;
     use crate::config::{AcmeCfg, TlsCfg};
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -1006,6 +1121,10 @@ mod tests {
         );
         let key = std::fs::read_to_string(&key_path).expect("private key written");
         assert!(key.contains("BEGIN"), "private key PEM present");
+        #[cfg(unix)]
+        for secret in [base.join("account.json"), base.join("key.pem")] {
+            assert_eq!(mode(&secret), 0o600, "{}", secret.display());
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 

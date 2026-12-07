@@ -773,6 +773,14 @@ async fn handle_inner(
             }
             return finish(m, &rid, &method, &path, ip, started, "unauthorized", resp);
         }
+        // Every hashing slot is taken: come back in a second rather than queue, and not a 401,
+        // since the credentials may well be good.
+        Decision::Busy => {
+            let mut resp = text(StatusCode::SERVICE_UNAVAILABLE, "Service Unavailable");
+            resp.headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from(1u64));
+            return finish(m, &rid, &method, &path, ip, started, "auth_busy", resp);
+        }
     };
     // From here on the request is this principal's (or the anonymous consumer's, with no auth).
     if let Some(stats) = m.consumer_stats(principal.as_deref()) {
@@ -1342,7 +1350,7 @@ async fn handle_inner(
                 // Feed the near-limit gauge with each admitted budget's post-reserve consumption,
                 // and fire an alert (edge-triggered, fire-and-forget) when one crosses the threshold.
                 for obs in reservation.observations() {
-                    m.record_budget_consumed(&obs.name, obs.consumed_ratio);
+                    m.record_budget_consumed(&obs.name, obs.consumed_ratio, obs.window_ends_at);
                     rt.alerts.fire_budget_alert(&obs.name, obs.consumed_ratio);
                 }
                 // Only non-zero on the fail-open path: a store error rolled back an earlier partial

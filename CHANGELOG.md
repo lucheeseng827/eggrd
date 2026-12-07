@@ -6,6 +6,81 @@ All notable changes to EdgeGuard are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.7.3] — 2026-12-07
+
+A security and fix release on 0.7.2. The ACME account key was written readable by other users on
+the host, and how long a Basic-auth refusal took told a guesser which user names exist. It also
+stops Basic auth with argon2 hashes from stalling the edge, closes idle upstream connections
+before the upstream does, hot-reloads an in-place ConfigMap edit, and stops a stale LLM budget
+ratio from keeping an alert firing.
+
+**Upgrading.** No config change is needed. Three things behave differently:
+- An idle upstream connection is closed after 4 s, not 90 s (`validation.upstream_pool_idle_timeout`,
+  new; `"0"` keeps them with no limit).
+- With `mode = "basic"` and argon2 hashes, a request that needs a hash while every hashing slot is
+  taken is answered `503` with `Retry-After: 1` (`outcome="auth_busy"`, a new label value) rather
+  than queued (`auth.max_concurrent_hashes`, new; `0`, the default, is the CPUs, at most 4).
+- At startup with ACME on, an `account.json` or `tls.key_path` others can read is made `0600`, with
+  a warning naming it.
+
+### Security
+
+- **The ACME account key is no longer readable by other users on the host.** `account.json` was
+  written with the process umask, so `0644` as a rule, and it holds the account's private key:
+  anyone on the host could act as the account, revoking its certificates among other things.
+  - It is now written `0600`, atomically, in a `tls.acme.cache_dir` the edge creates `0700`.
+  - At startup with ACME on, an `account.json` or `tls.key_path` that others can read is made
+    `0600`, with a warning naming it. The issued key was already written `0600`; this covers
+    one left loose by an older build, a restore or a config-management run.
+  - The reference deployments' `chmod` workaround can go once they run 0.7.3.
+- **How long a Basic-auth refusal takes no longer tells which user names exist.** A name not in
+  `auth.users` was refused at once, and a configured one only after its argon2 hash, about 20 ms
+  later, so the delay told a guesser which names to try passwords for. A missing name is now
+  checked against a stand-in hash with a configured user's parameters. Plaintext users (dev mode,
+  which `doctor` warns about) are compared at once, so with any of them configured their names can
+  still be told apart; with plaintext users only, nothing is hashed, as before.
+
+### Fixed
+
+- **Basic auth with argon2 hashes no longer stalls the edge, and a client pays for one hash, not
+  one per request.** Each request's password was hashed on the async worker serving it: about
+  20 ms in which every other connection on that worker waited, health checks included. As many
+  such requests at once as there are CPUs held every worker, and the edge served about 50 of them
+  a second per core.
+  - A password that checked out is remembered for five minutes, by an HMAC of the user, the stored
+    hash and the password under a key made at startup: the password is not kept, and a changed
+    hash does not match. A wrong password is never remembered. A reload or a pushed policy keeps
+    them, so it does not send every signed-in client back to a hash at once.
+  - Requests carrying the same credentials while they are being checked share the one hash, so a
+    browser opening a page costs one.
+  - Hashes run on blocking threads, at most `auth.max_concurrent_hashes` at once (new; `0`, the
+    default, is the CPUs, at most 4), each about 19 MiB. A request that needs one more while every
+    slot is taken is answered `503` with `Retry-After: 1` at once, counted as
+    `outcome="auth_busy"`, rather than queued: a stream of wrong passwords costs the slots, not the
+    workers or memory without bound.
+  - A remembered password now takes about 1 µs to check, against 20–30 ms for a hash.
+- **Idle upstream connections are closed after 4 s, not 90 s** (`validation.upstream_pool_idle_timeout`,
+  new). The client kept hyper's default idle timeout, 90 s, which outlives most upstream
+  keep-alives (Node.js: 5 s), so the edge could send a request into a connection the upstream was
+  closing and answer `502`. It also kept a rotated `[upstream_tls]` client certificate from
+  reaching an upstream the edge stayed connected to.
+  - The default, `4s`, is under Node's 5 s. `"0"` keeps idle connections with no limit. Read at
+    startup.
+  - The client now has a timer, so expired connections are closed in the background rather than
+    left open until the next request finds them.
+- **An in-place ConfigMap edit is hot-reloaded.** The kubelet updates a ConfigMap volume by
+  re-pointing a `..data` symlink, and the config watcher kept only events naming the config
+  file, so a running edge on Kubernetes ignored the edit while its log said hot reload was on.
+  - Any change in the file's directory now makes the edge look again; it reloads when the path
+    leads somewhere else or the file holds something else. Another file in the directory
+    reloads nothing, and a write that changes nothing reloads nothing.
+  - A config mounted on its own (a single-file bind mount, or a Kubernetes `subPath`), which
+    no edit outside the container reaches, is named in a warning at startup.
+- **`edgeguard_llm_budget_consumed_ratio` reads `0` once its budget's window has ended.** It was
+  the ratio of the last request admitted, kept until the next one: an edge with no LLM traffic
+  since went on reporting a window long over, and the highest across edges kept a near-limit
+  alert firing. A late sample from an earlier window no longer replaces the current one.
+
 ## [0.7.2] — 2026-11-06
 
 A security release on 0.7.1. Anyone could POST to a managed edge's CSP report sink and have every
@@ -2561,7 +2636,8 @@ unchanged). Ships the v0–v2.5 feature set below.
 - Added an optional `validation.max_response_body` cap so a huge upstream response can't
   OOM the proxy.
 
-[Unreleased]: https://github.com/lucheeseng827/eggrd/compare/v0.7.2...HEAD
+[Unreleased]: https://github.com/lucheeseng827/eggrd/compare/v0.7.3...HEAD
+[0.7.3]: https://github.com/lucheeseng827/eggrd/compare/v0.7.2...v0.7.3
 [0.7.2]: https://github.com/lucheeseng827/eggrd/compare/v0.7.1...v0.7.2
 [0.7.1]: https://github.com/lucheeseng827/eggrd/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/lucheeseng827/eggrd/compare/v0.5.0...v0.7.0

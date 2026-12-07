@@ -30,6 +30,7 @@ pub mod logship;
 pub mod metrics;
 pub mod otlp_metrics;
 pub mod outbound;
+pub mod password;
 pub mod policy;
 pub mod pool;
 pub mod proxy;
@@ -166,9 +167,12 @@ pub fn build_runtime(cfg: Arc<Config>) -> Result<Runtime> {
         ));
     }
     crate::pool::check_url(&cfg.upstream_base()).context("server.upstream")?;
-    // Read once, by the connector at startup; parsed here too so a reload or `doctor` reports a typo.
+    // Read once, by the connector and the client at startup; parsed here too so a reload or
+    // `doctor` reports a typo.
     parse_duration(&cfg.validation.upstream_connect_timeout)
         .context("validation.upstream_connect_timeout")?;
+    parse_duration(&cfg.validation.upstream_pool_idle_timeout)
+        .context("validation.upstream_pool_idle_timeout")?;
 
     let auth = AuthEngine::build(&cfg.auth)?;
     // `[tls]` is edge-local and fixed for the process, but `auth.mode` can arrive in a pushed
@@ -283,6 +287,8 @@ pub fn build_state(cfg: Arc<Config>) -> Result<AppState> {
     let cfg_header = cfg.trusted_client_cert_header.clone();
     let connect_timeout = parse_duration(&cfg.validation.upstream_connect_timeout)
         .context("validation.upstream_connect_timeout")?;
+    let idle_timeout = parse_duration(&cfg.validation.upstream_pool_idle_timeout)
+        .context("validation.upstream_pool_idle_timeout")?;
     let runtime = Arc::new(ArcSwap::from_pointee(build_runtime(cfg)?));
     // The pool series are read from whichever runtime is current.
     metrics.watch_runtime(Arc::clone(&runtime));
@@ -290,7 +296,14 @@ pub fn build_state(cfg: Arc<Config>) -> Result<AppState> {
         Arc::clone(&upstream_tls),
         (!connect_timeout.is_zero()).then_some(connect_timeout),
     );
-    let client = Client::builder(TokioExecutor::new()).build(connector.clone());
+    // The idle timeout is what keeps the edge from sending into a connection the upstream is
+    // closing (hyper's default, 90 s, outlives most keep-alives). The pool checks it when it hands
+    // a connection out; the timer also closes expired ones in the background, rather than
+    // leaving them open until the next request or the upstream's own timeout.
+    let client = Client::builder(TokioExecutor::new())
+        .pool_timer(hyper_util::rt::TokioTimer::new())
+        .pool_idle_timeout((!idle_timeout.is_zero()).then_some(idle_timeout))
+        .build(connector.clone());
     let client_cert_header = crate::client_cert_header::TrustedHeader::from_cfg(&cfg_header)?;
     if let Some(header) = &client_cert_header {
         metrics.set_trusted_header(Arc::clone(header));

@@ -142,6 +142,10 @@ realm = "EdgeGuard"
 #   echo -n 'your-password' | edgeguard --hash
 # (or any argon2 PHC tool, e.g. `echo -n 'pw' | argon2 "$(openssl rand -base64 16)" -id -e`)
 users = { admin = "$argon2id$REPLACE_ME$run-edgeguard---hash-to-generate-a-real-value" }
+# Argon2 hashes running at once (about 20 ms and 19 MiB each), off the threads serving requests.
+# A password that checked out is remembered for five minutes, so a client pays one hash, not one
+# per request. Past the limit a request gets 503 + Retry-After: 1 at once. 0 = the CPUs, at most 4.
+# max_concurrent_hashes = 0
 
 # --- API-key gate (mode = "apikey") ---
 # Keys are compared in constant time and may be presented as `Authorization: Bearer <key>`
@@ -220,6 +224,11 @@ upstream_timeout = "30s"
 # a pool's next target. An upstream whose packets are dropped never refuses, so without this it
 # holds the request for all of upstream_timeout. "0" leaves it to upstream_timeout. Read at startup.
 upstream_connect_timeout = "5s"
+# How long an idle upstream connection is kept for the next request. Keep it under the upstream's
+# keep-alive (Node.js: 5 s) so the edge closes first rather than send into a closing socket (502).
+# It is also how soon a rotated [upstream_tls] client certificate reaches a connected upstream.
+# "0" keeps idle connections with no limit. Read at startup.
+upstream_pool_idle_timeout = "4s"
 # Cap on total request header bytes (sum of name + value), e.g. "32KiB". "0" disables it.
 # Requests over the limit get 431. A policy limit on top of hyper's transport-level cap.
 max_header_bytes = "0"

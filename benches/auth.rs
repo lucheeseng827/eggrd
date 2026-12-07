@@ -8,6 +8,8 @@
 //! check is sub-microsecond, while an Argon2id verification is intentionally in the
 //! millisecond range (that cost is the password-hashing defense, not overhead to optimize
 //! away). Surfacing both stops a reader from assuming "auth = argon2 cost" for token modes.
+//! `basic_argon2_uncached` is that hash; `basic_argon2_cached` is what a client pays once its
+//! password has checked out, which the edge remembers for five minutes.
 
 use std::collections::BTreeMap;
 
@@ -101,7 +103,8 @@ fn bench_authorize(c: &mut Criterion) {
         });
     }
 
-    // --- mode = "basic", argon2id PHC hash: the intentionally expensive path. ---
+    // --- mode = "basic", argon2id PHC hash: the intentionally expensive path, and what a client
+    //     pays for it after its first request. ---
     {
         let hash = hash_password("s3cret").unwrap();
         let cfg = AuthCfg {
@@ -110,12 +113,23 @@ fn bench_authorize(c: &mut Criterion) {
             ..Default::default()
         };
         let engine = AuthEngine::build(&cfg).unwrap();
+        // Uncached: a wrong password is never remembered, so every check is a hash, run on the
+        // blocking pool as a request's would be.
+        let wrong = basic_headers("admin", "not-it");
+        assert!(matches!(
+            runtime.block_on(engine.authorize(&cfg, &wrong)),
+            Decision::Deny(_)
+        ));
+        group.bench_function(BenchmarkId::from_parameter("basic_argon2_uncached"), |b| {
+            b.iter(|| runtime.block_on(engine.authorize(&cfg, &wrong)));
+        });
+        // Cached: the right password, checked once above the loop and remembered since.
         let headers = basic_headers("admin", "s3cret");
         assert!(matches!(
             runtime.block_on(engine.authorize(&cfg, &headers)),
             Decision::Allow(_)
         ));
-        group.bench_function(BenchmarkId::from_parameter("basic_argon2"), |b| {
+        group.bench_function(BenchmarkId::from_parameter("basic_argon2_cached"), |b| {
             b.iter(|| runtime.block_on(engine.authorize(&cfg, &headers)));
         });
     }

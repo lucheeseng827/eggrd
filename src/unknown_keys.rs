@@ -757,9 +757,9 @@ mod tests {
         assert_eq!(distance("abc", "xyz"), 3);
         assert_eq!(closest("mdoe", ["mode", "modes"].into_iter()), Some("mode"));
         assert_eq!(closest("zzzz", ["mode"].into_iter()), None);
-        assert!(edits1("ab").contains(&"ba".to_string()));
-        assert!(edits1("ab").contains(&"abc".to_string()));
-        assert!(!edits1("ab").contains(&"ab".to_string()));
+        assert!(edits1("ab").iter().any(|i| i == "ba"));
+        assert!(edits1("ab").iter().any(|i| i == "abc"));
+        assert!(!edits1("ab").iter().any(|i| i == "ab"));
     }
 
     #[test]

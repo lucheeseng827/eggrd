@@ -32,6 +32,7 @@ use tracing::{debug, info, warn};
 
 use crate::auth::{AuthEngine, Challenge, Decision};
 use crate::config::{Config, HeadersCfg};
+use crate::dlp_sse::{Action, SseDlp};
 use crate::limiter::{Admit, DistributedLimiter};
 use crate::metrics::{Metrics, Outcome};
 use crate::upstream::UpstreamResult;
@@ -1955,36 +1956,26 @@ async fn handle_inner(
                 key: principal.clone(),
             }
         });
-        // Reversible unmasking (gateway L3): when active, the stream is *unmasked* back to the caller's
-        // own values from the inbound mask map — the provider only ever saw placeholders. This
-        // replaces the outbound DLP scan on the streamed path (restore, not re-detect).
+        // DLP over the stream (gateway L3), on the text its events join up to (`dlp_sse`): reversible
+        // masking puts the caller's own values back from the inbound mask map (the provider only ever
+        // saw placeholders); `redact` + `stream_redact` rewrites the events; anything else counts.
         //
-        // A gRPC answer is neither: its messages are length-prefixed protobuf, which text rewriting
+        // A gRPC answer is only counted: its messages are length-prefixed protobuf, which rewriting
         // would corrupt (a changed byte count breaks every prefix after it) and whose held-back tail
-        // would delay a whole message. So it passes byte for byte, as it arrives; DLP reports
-        // what it finds there and changes nothing.
-        let reversible_stream = !grpc_stream && rt.dlp.as_ref().is_some_and(|d| d.reversible());
-        // Edge-DLP scan over the streamed response. Counts findings (report); additionally rewrites
-        // frames when `redact` + `stream_redact` are on (deterministic spans only, NER stays off the
-        // stream). Built when DLP is on and response scanning is enabled — but not in reversible mode,
-        // where the unmasker below takes over the stream.
-        let dlp_scanner = if reversible_stream {
-            None
-        } else {
-            rt.dlp
-                .as_ref()
-                .filter(|d| d.scan_response())
-                .map(|d| DlpStreamScanner {
-                    engine: Arc::clone(d),
-                    metrics: Arc::clone(m),
-                    redact: d.stream_redact() && !grpc_stream,
-                    carry: Vec::new(),
-                })
+        // would delay a whole message. So it passes byte for byte, as it arrives.
+        let stream_dlp = match rt.dlp.as_ref() {
+            Some(d) if d.reversible() && !grpc_stream => (!mask_map.is_empty())
+                .then(|| StreamDlp::sse(Action::Unmask(std::mem::take(&mut mask_map)), m)),
+            Some(d) if !d.scan_response() => None,
+            Some(d) if grpc_stream => Some(StreamDlp::Bytes(DlpStreamScanner {
+                engine: Arc::clone(d),
+                metrics: Arc::clone(m),
+                carry: Vec::new(),
+            })),
+            Some(d) if d.stream_redact() => Some(StreamDlp::sse(Action::Redact(Arc::clone(d)), m)),
+            Some(d) => Some(StreamDlp::sse(Action::Report(Arc::clone(d)), m)),
+            None => None,
         };
-        let unmasker = reversible_stream.then(|| UnmaskStreamState {
-            map: std::mem::take(&mut mask_map),
-            carry: Vec::new(),
-        });
         let body = if whole_stream && rt.max_response_body > 0 {
             // Over the cap, `Limited` errors the stream and the connection is cut: the headers are
             // already out, so a short body is the only signal left to give.
@@ -1995,8 +1986,7 @@ async fn handle_inner(
                     Arc::clone(&ingress),
                     header_egress,
                     llm_meter,
-                    dlp_scanner,
-                    unmasker,
+                    stream_dlp,
                 )
                 .with_ctx(Arc::clone(ctx)),
             )
@@ -2008,8 +1998,7 @@ async fn handle_inner(
                     Arc::clone(&ingress),
                     header_egress,
                     llm_meter,
-                    dlp_scanner,
-                    unmasker,
+                    stream_dlp,
                 )
                 .with_ctx(Arc::clone(ctx)),
             )
@@ -2225,8 +2214,11 @@ async fn handle_inner(
     let reversible_active = rt.dlp.as_ref().is_some_and(|d| d.reversible());
     if reversible_active {
         if !mask_map.is_empty() {
-            let restored = mask_map.unmask(&String::from_utf8_lossy(&resp_bytes));
-            resp_bytes = Bytes::from(restored);
+            resp_bytes = if is_event_stream(&resp_parts.headers) {
+                rewrite_sse(Action::Unmask(std::mem::take(&mut mask_map)), &resp_bytes)
+            } else {
+                Bytes::from(mask_map.unmask(&String::from_utf8_lossy(&resp_bytes)))
+            };
         }
     } else if let Some(dlp) = rt.dlp.as_ref() {
         // LLM edge DLP (gateway L3) — outbound completion (buffered path only; the streamed path scans
@@ -2234,18 +2226,30 @@ async fn handle_inner(
         // logs + counts. Runs after usage metering so token accounting reads the original `usage`.
         if dlp.scan_response() {
             let body_text = String::from_utf8_lossy(&resp_bytes);
-            let scan = dlp.scan_buffered(&body_text).await;
+            // An event stream held whole: its values are split over its events, so the texts they join
+            // up to are scanned too, written as JSON like the body.
+            let is_stream = is_event_stream(&resp_parts.headers);
+            let mut joined_text = String::new();
+            if is_stream {
+                let texts = crate::dlp_sse::joined_texts(&body_text);
+                if !texts.is_empty() {
+                    joined_text = serde_json::Value::from(texts).to_string();
+                }
+            }
+            let (scan, in_joined) = dlp.scan_buffered_with(&body_text, &joined_text).await;
             m.record_dlp_ner(&scan.ner);
             screened_partly = matches!(
                 scan.ner.status,
                 crate::dlp::NerStatus::Timeout | crate::dlp::NerStatus::Error
             );
-            let findings = scan.findings;
-            if !findings.is_empty() || scan.ner_unavailable_blocks {
-                for f in &findings {
-                    m.record_dlp_finding(f.category);
+            let ner_unavailable_blocks = scan.ner_unavailable_blocks;
+            let in_body = scan.findings;
+            let findings = counted_once(&in_body, &in_joined);
+            if !findings.is_empty() || ner_unavailable_blocks {
+                for category in &findings {
+                    m.record_dlp_finding(category);
                 }
-                let mode = if scan.ner_unavailable_blocks {
+                let mode = if ner_unavailable_blocks {
                     crate::dlp::DlpMode::Block
                 } else {
                     dlp.mode()
@@ -2270,7 +2274,17 @@ async fn handle_inner(
                     }
                     crate::dlp::DlpMode::Redact => {
                         warn!(findings = findings.len(), "DLP redacted response body");
-                        resp_bytes = Bytes::from(dlp.redact(&body_text, &findings));
+                        resp_bytes = if is_stream {
+                            Bytes::from(redact_stream(
+                                dlp,
+                                &body_text,
+                                in_body,
+                                &joined_text,
+                                in_joined,
+                            ))
+                        } else {
+                            Bytes::from(dlp.redact(&body_text, &in_body))
+                        };
                     }
                     crate::dlp::DlpMode::Report => {
                         warn!(
@@ -3197,6 +3211,67 @@ fn header_bytes(headers: &HeaderMap) -> usize {
         .sum()
 }
 
+/// The category of each value found in an event stream held whole. What its body shows whole is in
+/// the text its events join up to as well, so of each category the longer list counts.
+fn counted_once(
+    in_body: &[crate::dlp::Finding],
+    in_joined: &[crate::dlp::Finding],
+) -> Vec<&'static str> {
+    let mut counted: Vec<_> = in_body.iter().map(|f| f.category).collect();
+    let mut again = counted.clone();
+    for f in in_joined {
+        match again.iter().position(|c| *c == f.category) {
+            Some(i) => drop(again.swap_remove(i)),
+            None => counted.push(f.category),
+        }
+    }
+    counted
+}
+
+/// An event stream held whole, without what was found in it and in the text its events join up to.
+fn redact_stream(
+    dlp: &Arc<crate::dlp::DlpEngine>,
+    body: &str,
+    in_body: Vec<crate::dlp::Finding>,
+    joined: &str,
+    in_joined: Vec<crate::dlp::Finding>,
+) -> String {
+    // First the names the model found in one event; not yet the patterns, as a piece of a value may
+    // read as a whole one.
+    let by_pattern = |text: &str, found: Vec<crate::dlp::Finding>| -> (Vec<_>, Vec<_>) {
+        let patterns = dlp.scan_stream(text);
+        found.into_iter().partition(|f| {
+            let i = patterns.partition_point(|p| p.end <= f.start);
+            patterns.get(i).is_some_and(|p| p.start < f.end)
+        })
+    };
+    let (values, names) = by_pattern(body, in_body);
+    let split = by_pattern(joined, in_joined).1.len();
+    if split > names.len() {
+        warn!(
+            names = split - names.len(),
+            "DLP counted names split over stream events; they are not redacted"
+        );
+    }
+    let without_names = crate::dlp_sse::redact_lines(dlp, body, &names);
+    let out = rewrite_sse(Action::Redact(Arc::clone(dlp)), without_names.as_bytes());
+    let out = String::from_utf8_lossy(&out);
+    // What only the lines around it make a value (an ID after its word, in the event before).
+    let values: std::collections::HashSet<&str> =
+        values.iter().map(|f| &body[f.start..f.end]).collect();
+    let mut left = dlp.scan_stream(&out);
+    left.retain(|f| values.contains(&out[f.start..f.end]));
+    crate::dlp_sse::redact_lines(dlp, &out, &left)
+}
+
+/// A whole event stream, redacted or unmasked. Not counted: the caller scanned it.
+fn rewrite_sse(action: Action, body: &[u8]) -> Bytes {
+    let mut sse = SseDlp::new(action);
+    let mut out = sse.feed(body, &mut |_| ());
+    out.extend(sse.finish(&mut |_| ()));
+    Bytes::from(out)
+}
+
 /// True if the response is a Server-Sent Events stream (`Content-Type: text/event-stream`,
 /// ignoring any `; charset=…` parameter and leading whitespace). The signal we use to forward a
 /// response unbuffered when `validation.stream_passthrough` is on.
@@ -3518,7 +3593,7 @@ async fn proxy_upgrade(
 /// is sent, or earlier if the client disconnects mid-stream (we count what actually went out).
 /// Used for SSE passthrough: the body isn't buffered, so the exact byte count the buffered path
 /// takes up front can only be accumulated as frames flow.
-struct CountingBody<B> {
+struct CountingBody<B: HttpBody> {
     inner: B,
     metrics: Arc<Metrics>,
     /// Request (ingress) bytes, read when the response finishes: a streamed request body may still
@@ -3528,25 +3603,66 @@ struct CountingBody<B> {
     egress: usize,
     /// LLM token metering for a streamed response, when `[llm]` is on and this is an LLM request.
     llm: Option<LlmStreamMeter>,
-    /// Edge-DLP scanner for the streamed response (gateway L3): counts findings, and in
-    /// `redact` + `stream_redact` mode rewrites the emitted bytes (deterministic spans only).
-    dlp: Option<DlpStreamScanner>,
-    /// Reversible unmask over the streamed response (gateway L3): restores placeholders to the
-    /// caller's own values, carrying a boundary tail so a placeholder split across frames unmasks
-    /// whole. Present only when reversible masking is active; mutually exclusive with `dlp` redaction.
-    unmask: Option<UnmaskStreamState>,
-    /// A non-data (trailers) frame held back so the redaction flush is emitted *before* it, then
-    /// returned on the next poll. Keeps trailers last even when a buffered redaction tail remains.
-    pending: Option<Frame<Bytes>>,
+    /// DLP over the streamed response (gateway L3).
+    dlp: Option<StreamDlp>,
+    /// A non-data (trailers) frame, or the upstream's failure, held back so the redaction flush is
+    /// emitted *before* it, then returned on the next poll. Keeps it last even when a buffered
+    /// redaction tail remains.
+    pending: Option<Result<Frame<Bytes>, B::Error>>,
     /// The request this body answers: its consumer, whose bytes these are, and the access line
     /// this body writes when it ends.
     ctx: Option<Arc<RequestCtx>>,
 }
 
-/// Streaming reversible-unmask state: the per-request mask map + the held-back boundary tail.
-struct UnmaskStreamState {
-    map: crate::dlp::MaskMap,
-    carry: Vec<u8>,
+/// DLP over a streamed response.
+enum StreamDlp {
+    /// An event stream: its joined text, counted, redacted or unmasked.
+    Sse(Box<SseDlp>, Arc<Metrics>),
+    /// Any other bytes (gRPC), counted.
+    Bytes(DlpStreamScanner),
+}
+
+impl StreamDlp {
+    fn sse(action: Action, metrics: &Arc<Metrics>) -> StreamDlp {
+        StreamDlp::Sse(Box::new(SseDlp::new(action)), Arc::clone(metrics))
+    }
+
+    /// The bytes to send for `data`: none, when all of it has to wait.
+    fn feed(&mut self, data: Bytes) -> Bytes {
+        match self {
+            StreamDlp::Sse(sse, metrics) => {
+                let out = sse.feed(&data, &mut |c| metrics.record_dlp_finding(c));
+                if sse.reports() {
+                    data
+                } else {
+                    Bytes::from(out)
+                }
+            }
+            StreamDlp::Bytes(scanner) => {
+                scanner.record_only(&data);
+                data
+            }
+        }
+    }
+
+    /// What is still to send when the stream ends.
+    fn finish(&mut self) -> Bytes {
+        match self {
+            StreamDlp::Sse(sse, metrics) => {
+                let out = sse.finish(&mut |c| metrics.record_dlp_finding(c));
+                if sse.reports() {
+                    Bytes::new()
+                } else {
+                    Bytes::from(out)
+                }
+            }
+            StreamDlp::Bytes(_) => Bytes::new(),
+        }
+    }
+
+    fn holds(&self) -> bool {
+        matches!(self, StreamDlp::Sse(sse, _) if sse.holds())
+    }
 }
 
 /// Carry-buffer size for streaming DLP: the last bytes of each frame are kept and prepended to the
@@ -3554,23 +3670,18 @@ struct UnmaskStreamState {
 /// longest signature (private-key header, provider keys).
 const DLP_STREAM_CARRY: usize = 256;
 
-/// Scans a streamed response frame-by-frame for DLP findings, carrying a tail across frame
-/// boundaries so a split token is still caught. Uses the engine's **deterministic** scan only
-/// (`scan_stream`): the ML NER family never runs on the stream. In `report` mode it counts findings;
-/// in `redact` mode (when `[llm.dlp].stream_redact` is on) it rewrites the emitted bytes, holding back
-/// the boundary tail so a span straddling a frame is redacted whole on the next frame / final flush.
+/// Counts what DLP finds in a streamed response that is not an event stream, frame by frame, with a
+/// tail carried across frames so a split token is still caught. The engine's **deterministic** scan
+/// only (`scan_stream`): the ML NER family never runs on the stream.
 struct DlpStreamScanner {
     engine: Arc<crate::dlp::DlpEngine>,
     metrics: Arc<Metrics>,
-    /// True when the stream should be rewritten (redact mode + stream_redact), not merely counted.
-    redact: bool,
-    /// Report mode: trailing bytes of the previous frame, prepended to the next scan (split-token
-    /// detection). Redact mode: the un-emitted tail held back so a boundary-straddling span waits.
+    /// The end of what was scanned, prepended to the next scan.
     carry: Vec<u8>,
 }
 
 impl DlpStreamScanner {
-    /// Report mode: scan one frame (prepended with the carry), counting only findings that touch the
+    /// Scan one frame (prepended with the carry), counting only findings that touch the
     /// new data (so a span already counted from the carry isn't double-counted), then refresh the carry.
     fn record_only(&mut self, data: &[u8]) {
         let carry_len = self.carry.len();
@@ -3588,65 +3699,6 @@ impl DlpStreamScanner {
         // word (a bare MyKad or NIK).
         let keep = buf.len().min(DLP_STREAM_CARRY + crate::dlp::CONTEXT_HOLD);
         self.carry = buf.split_off(buf.len() - keep);
-    }
-
-    /// Redact mode: append `data` to the held-back carry, redact every deterministic span that ends
-    /// before the boundary tail, and return the bytes to emit now (the rest waits in `carry`). A span
-    /// straddling the boundary pulls the emit point back to its start so it is never split.
-    fn redact_frame(&mut self, data: &[u8]) -> Vec<u8> {
-        let mut buf = std::mem::take(&mut self.carry);
-        buf.extend_from_slice(data);
-        let text = String::from_utf8_lossy(&buf).into_owned();
-        let findings = self.engine.scan_stream(&text);
-        // Hold back the last DLP_STREAM_CARRY bytes; never emit past a span that crosses the boundary.
-        // Never emit past a span that crosses the boundary. A span held back is scanned again with
-        // the next frame, so hold the context window before it too: a span that needs a context
-        // word (a bare MyKad or NIK) is then found again. Repeat until no span crosses the point.
-        let mut emit_to = text.len().saturating_sub(DLP_STREAM_CARRY);
-        loop {
-            let before = emit_to;
-            for f in &findings {
-                if f.start < emit_to && f.end > emit_to {
-                    emit_to = f.start;
-                }
-            }
-            if let Some(start) = findings
-                .iter()
-                .filter(|f| f.end > emit_to)
-                .map(|f| f.start)
-                .min()
-            {
-                emit_to = emit_to.min(start.saturating_sub(crate::dlp::CONTEXT_HOLD));
-            }
-            if emit_to == before {
-                break;
-            }
-        }
-        while emit_to > 0 && !text.is_char_boundary(emit_to) {
-            emit_to -= 1;
-        }
-        let emit: Vec<crate::dlp::Finding> =
-            findings.into_iter().filter(|f| f.end <= emit_to).collect();
-        for f in &emit {
-            self.metrics.record_dlp_finding(f.category);
-        }
-        let out = self.engine.redact(&text[..emit_to], &emit).into_bytes();
-        self.carry = text.as_bytes()[emit_to..].to_vec();
-        out
-    }
-
-    /// Redact mode: at end-of-stream, redact and return whatever remains in the held-back tail.
-    fn flush(&mut self) -> Vec<u8> {
-        if self.carry.is_empty() {
-            return Vec::new();
-        }
-        let buf = std::mem::take(&mut self.carry);
-        let text = String::from_utf8_lossy(&buf).into_owned();
-        let findings = self.engine.scan_stream(&text);
-        for f in &findings {
-            self.metrics.record_dlp_finding(f.category);
-        }
-        self.engine.redact(&text, &findings).into_bytes()
     }
 }
 
@@ -3717,15 +3769,14 @@ impl Drop for ReservationGuard {
     }
 }
 
-impl<B> CountingBody<B> {
+impl<B: HttpBody> CountingBody<B> {
     fn new(
         inner: B,
         metrics: Arc<Metrics>,
         ingress: Arc<std::sync::atomic::AtomicUsize>,
         header_egress: usize,
         llm: Option<LlmStreamMeter>,
-        dlp: Option<DlpStreamScanner>,
-        unmask: Option<UnmaskStreamState>,
+        dlp: Option<StreamDlp>,
     ) -> Self {
         Self {
             inner,
@@ -3734,7 +3785,6 @@ impl<B> CountingBody<B> {
             egress: header_egress,
             llm,
             dlp,
-            unmask,
             pending: None,
             ctx: None,
         }
@@ -3747,6 +3797,11 @@ impl<B> CountingBody<B> {
             .store(true, std::sync::atomic::Ordering::Release);
         self.ctx = Some(ctx);
         self
+    }
+
+    /// What DLP held back, now that no more data comes.
+    fn held(&mut self) -> Bytes {
+        self.dlp.as_mut().map(StreamDlp::finish).unwrap_or_default()
     }
 
     /// Feed the bytes the client will actually receive to the stream's usage reader, so the usage
@@ -3768,6 +3823,7 @@ impl<B> CountingBody<B> {
 impl<B> HttpBody for CountingBody<B>
 where
     B: HttpBody<Data = Bytes> + Unpin,
+    B::Error: Unpin,
 {
     type Data = Bytes;
     type Error = B::Error;
@@ -3777,96 +3833,38 @@ where
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         let this = self.as_mut().get_mut();
-        // A trailers frame held back during a redaction flush is emitted now, before anything else.
-        if let Some(frame) = this.pending.take() {
-            return Poll::Ready(Some(Ok(frame)));
+        // What was held back during a redaction flush is emitted now, before anything else.
+        if let Some(last) = this.pending.take() {
+            return Poll::Ready(Some(last));
         }
-        match Pin::new(&mut this.inner).poll_frame(cx) {
-            Poll::Ready(Some(Ok(frame))) => {
-                // Only data frames are scanned/redacted; trailers and the like pass through — but in
-                // redact mode any buffered tail must be flushed *before* the trailers go out.
-                let data = match frame.into_data() {
-                    Ok(data) => data,
-                    Err(non_data) => {
-                        if let Some(scanner) = this.dlp.as_mut() {
-                            if scanner.redact {
-                                let out = scanner.flush();
-                                if !out.is_empty() {
-                                    let out = Bytes::from(out);
-                                    this.egress = this.egress.saturating_add(out.len());
-                                    this.push_meter(&out);
-                                    this.pending = Some(non_data); // emit trailers on the next poll
-                                    return Poll::Ready(Some(Ok(Frame::data(out))));
-                                }
-                            }
+        loop {
+            // Only data frames are read for DLP. What it holds back goes out before the trailers, or
+            // at the end (the next poll sees the end again, with nothing held).
+            let (out, then) = match Pin::new(&mut this.inner).poll_frame(cx) {
+                Poll::Ready(Some(Ok(frame))) => match frame.into_data() {
+                    Ok(data) => {
+                        let out = match this.dlp.as_mut() {
+                            Some(dlp) => dlp.feed(data),
+                            None => data,
+                        };
+                        if out.is_empty() {
+                            continue; // an empty frame, or all of it waits for more
                         }
-                        // Reversible unmask: flush the held-back tail before the trailers go out.
-                        if let Some(u) = this.unmask.as_mut() {
-                            let out = u.map.flush_unmask(&mut u.carry);
-                            if !out.is_empty() {
-                                let out = Bytes::from(out);
-                                this.egress = this.egress.saturating_add(out.len());
-                                this.push_meter(&out);
-                                this.pending = Some(non_data);
-                                return Poll::Ready(Some(Ok(Frame::data(out))));
-                            }
-                        }
-                        return Poll::Ready(Some(Ok(non_data)));
+                        (out, None)
                     }
-                };
-                // Reversible unmask (gateway L3): restore placeholders to the caller's own values,
-                // holding a boundary tail so a placeholder split across frames unmasks whole.
-                if let Some(u) = this.unmask.as_mut() {
-                    let out = Bytes::from(u.map.unmask_stream(&mut u.carry, &data));
-                    this.egress = this.egress.saturating_add(out.len());
-                    this.push_meter(&out);
-                    return Poll::Ready(Some(Ok(Frame::data(out))));
-                }
-                if this.dlp.as_ref().is_some_and(|s| s.redact) {
-                    // Redact mode: rewrite the emitted bytes (deterministic spans only). The emitted
-                    // length may differ from the input frame; account for the bytes the client gets.
-                    let out = Bytes::from(this.dlp.as_mut().unwrap().redact_frame(&data));
-                    this.egress = this.egress.saturating_add(out.len());
-                    this.push_meter(&out);
-                    Poll::Ready(Some(Ok(Frame::data(out))))
-                } else {
-                    this.egress = this.egress.saturating_add(data.len());
-                    this.push_meter(&data);
-                    // Report mode (or no redaction): count findings, pass the frame through unchanged.
-                    if let Some(scanner) = this.dlp.as_mut() {
-                        scanner.record_only(&data);
-                    }
-                    Poll::Ready(Some(Ok(Frame::data(data))))
-                }
+                    Err(trailers) => (this.held(), Some(Ok(trailers))),
+                },
+                Poll::Ready(None) => (this.held(), None),
+                Poll::Ready(Some(Err(e))) => (this.held(), Some(Err(e))),
+                Poll::Pending => return Poll::Pending,
+            };
+            if out.is_empty() {
+                return Poll::Ready(then);
             }
-            Poll::Ready(None) => {
-                // Upstream ended. In redact mode, flush the held-back tail as one final data frame
-                // (the next poll sees inner-end again and returns None).
-                if let Some(scanner) = this.dlp.as_mut() {
-                    if scanner.redact {
-                        let out = scanner.flush();
-                        if !out.is_empty() {
-                            let out = Bytes::from(out);
-                            this.egress = this.egress.saturating_add(out.len());
-                            this.push_meter(&out);
-                            return Poll::Ready(Some(Ok(Frame::data(out))));
-                        }
-                    }
-                }
-                // Reversible unmask: flush the held-back tail as one final data frame.
-                if let Some(u) = this.unmask.as_mut() {
-                    let out = u.map.flush_unmask(&mut u.carry);
-                    if !out.is_empty() {
-                        let out = Bytes::from(out);
-                        this.egress = this.egress.saturating_add(out.len());
-                        this.push_meter(&out);
-                        return Poll::Ready(Some(Ok(Frame::data(out))));
-                    }
-                }
-                Poll::Ready(None)
-            }
-            Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(e))),
-            Poll::Pending => Poll::Pending,
+            this.pending = then;
+            this.egress = this.egress.saturating_add(out.len());
+            this.push_meter(&out);
+            return Poll::Ready(Some(Ok(Frame::data(out))));
         }
     }
 
@@ -3875,15 +3873,8 @@ where
         if self.pending.is_some() {
             return false;
         }
-        if let Some(scanner) = self.dlp.as_ref() {
-            if scanner.redact && !scanner.carry.is_empty() {
-                return false;
-            }
-        }
-        if let Some(u) = self.unmask.as_ref() {
-            if !u.carry.is_empty() {
-                return false;
-            }
+        if self.dlp.as_ref().is_some_and(StreamDlp::holds) {
+            return false;
         }
         self.inner.is_end_stream()
     }
@@ -3893,8 +3884,13 @@ where
     }
 }
 
-impl<B> Drop for CountingBody<B> {
+impl<B: HttpBody> Drop for CountingBody<B> {
     fn drop(&mut self) {
+        // Cut short (the client left, the upstream failed): in report mode the text went out as it
+        // came, and what is in it is yet to be counted.
+        if matches!(&self.dlp, Some(StreamDlp::Sse(sse, _)) if sse.reports()) {
+            self.held();
+        }
         let ingress = self.ingress.load(std::sync::atomic::Ordering::Relaxed);
         self.metrics.add_usage_bytes(ingress, self.egress);
         if let Some(ctx) = &self.ctx {
@@ -5059,79 +5055,138 @@ mod tests {
         assert!(capture_for_span(None, body, 8).await.unwrap().len() < body.len());
     }
 
-    /// Drive a sequence of byte frames through a redact-mode `DlpStreamScanner` and return the
-    /// concatenated emitted output (frames + final flush) as a string.
-    fn run_stream_redact(frames: &[&[u8]]) -> String {
-        run_stream_redact_ids(frames, &[])
+    #[test]
+    fn a_value_is_counted_once_and_no_category_is_lost() {
+        let found = |categories: &[&'static str]| -> Vec<crate::dlp::Finding> {
+            let finding = |c: &&'static str| crate::dlp::Finding {
+                category: c,
+                start: 0,
+                end: 1,
+                score: 1.0,
+            };
+            categories.iter().map(finding).collect()
+        };
+        let count = |body: &[&'static str], joined: &[&'static str]| {
+            counted_once(&found(body), &found(joined))
+        };
+        assert_eq!(count(&["phone"], &["email"]), ["phone", "email"]);
+        assert_eq!(count(&["email"], &["email"]), ["email"]);
+        assert_eq!(
+            count(&["ssn", "email"], &["email", "email"]),
+            ["ssn", "email", "email"]
+        );
+        assert!(count(&[], &[]).is_empty());
     }
 
-    fn run_stream_redact_ids(frames: &[&[u8]], ids: &[&str]) -> String {
+    /// An upstream may say with its last bytes that they are the last. A server then asks for no
+    /// more, and what DLP has yet to count must not be lost.
+    #[tokio::test]
+    async fn a_report_counts_the_end_of_a_stream_that_ends_with_its_last_frame() {
         let engine = crate::dlp::DlpEngine::build(&crate::config::DlpCfg {
-            mode: "redact".into(),
-            stream_redact: true,
-            national_ids: ids.iter().map(|s| s.to_string()).collect(),
+            mode: "report".into(),
             ..Default::default()
         })
         .unwrap()
         .unwrap();
-        let mut scanner = DlpStreamScanner {
-            engine: Arc::new(engine),
-            metrics: Arc::new(Metrics::new()),
-            redact: true,
-            carry: Vec::new(),
-        };
-        let mut out = Vec::new();
-        for f in frames {
-            out.extend_from_slice(&scanner.redact_frame(f));
-        }
-        out.extend_from_slice(&scanner.flush());
-        String::from_utf8(out).unwrap()
-    }
-
-    #[test]
-    fn stream_redaction_redacts_pii_split_across_frames() {
-        // An email split across two SSE frames is still redacted whole (carry holds the boundary).
-        let out = run_stream_redact(&[b"hello jane.d", b"oe@example.com bye"]);
-        assert_eq!(out, "hello [REDACTED:email] bye");
-    }
-
-    #[test]
-    fn stream_redaction_holds_an_ids_context_word_with_it() {
-        // The ID crosses the point the first frame emits up to, its context word just before it:
-        // both are held back, so the next scan still sees `IC` and redacts the number.
-        let head = "x".repeat(300);
-        let tail = "y".repeat(250);
-        for ids in [["my_mykad"], ["id_nik"]] {
-            let (word, id) = if ids[0] == "my_mykad" {
-                ("IC", "880101145678")
-            } else {
-                ("NIK", "3201014501900001")
+        let metrics = Arc::new(Metrics::new());
+        let stream = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"mail jane.d\"}]}}]}\n\ndata: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"oe@example.com\"}]}}]}\n\n";
+        let mut body = CountingBody::new(
+            http_body_util::Full::new(Bytes::from(stream)),
+            Arc::clone(&metrics),
+            Arc::default(),
+            0,
+            None,
+            Some(StreamDlp::sse(Action::Report(Arc::new(engine)), &metrics)),
+        );
+        let mut sent = Vec::new();
+        while !body.is_end_stream() {
+            let Some(frame) = body.frame().await else {
+                break;
             };
-            let frame = format!("{head} {word} {id} {tail}");
-            for split in [frame.len(), frame.len() - 100] {
-                let (a, b) = frame.split_at(split);
-                let out = run_stream_redact_ids(&[a.as_bytes(), b.as_bytes()], &ids);
-                assert!(!out.contains(id), "{ids:?} split at {split}: {out}");
-                assert!(
-                    out.contains(&format!(" {word} [REDACTED:{}] ", ids[0])),
-                    "{out}"
-                );
-                assert!(out.starts_with(&head) && out.ends_with(&tail));
-            }
+            sent.extend(frame.unwrap().into_data().unwrap());
         }
+        assert_eq!(sent, stream.as_bytes());
+        let shown = metrics.render();
+        assert!(
+            shown.contains("edgeguard_llm_dlp_findings_total{category=\"email\"} 1"),
+            "{shown}"
+        );
     }
 
-    #[test]
-    fn stream_redaction_passes_clean_text_unchanged() {
-        let out = run_stream_redact(&[b"the quick brown ", b"fox jumps over the lazy dog"]);
-        assert_eq!(out, "the quick brown fox jumps over the lazy dog");
+    /// The client leaves, or the upstream fails: what was sent by then is counted.
+    #[tokio::test]
+    async fn a_report_counts_a_stream_that_is_cut_short() {
+        let engine = crate::dlp::DlpEngine::build(&crate::config::DlpCfg {
+            mode: "report".into(),
+            ..Default::default()
+        })
+        .unwrap()
+        .unwrap();
+        let metrics = Arc::new(Metrics::new());
+        let (mut tx, inner) = http_body_util::channel::Channel::<Bytes>::new(1);
+        let event = "data: {\"choices\":[{\"delta\":{\"content\":\"jane.doe@example.com\"}}]}\n\n";
+        tx.send_data(event.into()).await.unwrap();
+        let mut body = CountingBody::new(
+            inner,
+            Arc::clone(&metrics),
+            Arc::default(),
+            0,
+            None,
+            Some(StreamDlp::sse(Action::Report(Arc::new(engine)), &metrics)),
+        );
+        body.frame().await.unwrap().unwrap();
+        drop(body);
+        assert!(metrics
+            .render()
+            .contains("edgeguard_llm_dlp_findings_total{category=\"email\"} 1"));
     }
 
-    #[test]
-    fn stream_redaction_handles_pii_at_end_via_flush() {
-        // PII entirely within the final held-back tail is redacted by the end-of-stream flush.
-        let out = run_stream_redact(&[b"ssn 123-45-6789"]);
-        assert_eq!(out, "ssn [REDACTED:ssn]");
+    /// The upstream fails while text waits: it goes out, redacted, before the failure does.
+    #[tokio::test]
+    async fn what_waits_goes_out_before_the_upstreams_failure() {
+        let engine = crate::dlp::DlpEngine::build(&crate::config::DlpCfg {
+            mode: "redact".into(),
+            ..Default::default()
+        })
+        .unwrap()
+        .unwrap();
+        let event =
+            "data: {\"choices\":[{\"delta\":{\"content\":\"mail jane.doe@example.com\"}}]}\n\n";
+        let (mut tx, inner) = http_body_util::channel::Channel::<Bytes, &str>::new(2);
+        tx.send_data(event.into()).await.unwrap();
+        tx.abort("reset");
+        let metrics = Arc::new(Metrics::new());
+        let mut body = CountingBody::new(
+            inner,
+            Arc::clone(&metrics),
+            Arc::default(),
+            0,
+            None,
+            Some(StreamDlp::sse(Action::Redact(Arc::new(engine)), &metrics)),
+        );
+        let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert!(first.starts_with(b"data: {") && first.ends_with(b"\n\n"));
+        assert!(String::from_utf8_lossy(&first).contains("mail [REDACTED:email]"));
+        assert!(!body.is_end_stream());
+        assert_eq!(body.frame().await.unwrap().unwrap_err(), "reset");
+    }
+
+    #[tokio::test]
+    async fn an_empty_frame_does_not_end_a_streamed_body() {
+        let (mut tx, inner) = http_body_util::channel::Channel::<Bytes>::new(3);
+        for part in ["one", "", "two"] {
+            tx.send_data(part.into()).await.unwrap();
+        }
+        drop(tx);
+        let body = CountingBody::new(
+            inner,
+            Arc::new(Metrics::new()),
+            Arc::default(),
+            0,
+            None,
+            None,
+        );
+        assert_eq!(body.collect().await.unwrap().to_bytes(), "onetwo");
     }
 
     #[test]

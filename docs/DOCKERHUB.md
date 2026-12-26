@@ -42,8 +42,9 @@ identity provider.
 
 | Tag | Notes |
 |---|---|
-| `latest` | newest release (= `0.8.0`) |
-| `0.8` | newest `0.8.x` release (= `0.8.0`) |
+| `latest` | newest release (= `0.8.1`) |
+| `0.8` | newest `0.8.x` release (= `0.8.1`) |
+| `0.8.1` | Security and fix release: LLM redaction (`[llm.dlp]`) now catches a value split over the events of a streamed answer, in every mode, and a value at the start of a line, in requests and answers, streamed or not; egress mode resolves names from `/etc/hosts` where DNS does not answer |
 | `0.8.0` | Egress mode (experimental): a forward proxy that reaches only listed destinations; HTTP/2 over TLS, gRPC to upstreams, post-quantum key exchange on by default; an exact-match LLM response cache; `edgeguard check <url>`; named API keys; and a security fix, a crafted JSON body that could abort the process (**see the upgrade note**) |
 | `0.8.0-rc.1` | prerelease of 0.8.0, superseded by it |
 | `0.7` | newest `0.7.x` release (= `0.7.3`) |
@@ -62,7 +63,7 @@ identity provider.
 
 There is no `0.6.0` image (its hardening shipped in 0.7.0) and no `0.7.0-rc.2` or `0.8.0-rc.2` image.
 
-Pin a version in production: `mancube/eggrd:0.8.0`.
+Pin a version in production: `mancube/eggrd:0.8.1`.
 
 > **Upgrading from 0.7.3 to 0.8.0.** No config change is required. Unnamed API keys get a new consumer id once, in logs, metrics and usage reports; name them to keep ids stable. In managed mode, do not push named keys until every edge runs 0.8.0. `edgeguard_requests_total` no longer has `outcome="other"`: `ip_denied`, `cors_preflight` and `ws_upgrade` have their own. A trace the caller sampled is now recorded whatever `sample_rate` says (`tracing.follow_parent = false` for the old behaviour).
 

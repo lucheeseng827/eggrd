@@ -2843,7 +2843,7 @@ mod tests {
         // b and c tie at one each: the turn decides between them; a stays last choice.
         let picks: Vec<String> = firsts(&pool, 4);
         assert!(picks.iter().all(|p| p != "a:1"), "{picks:?}");
-        assert!(picks.contains(&"b:1".to_string()) && picks.contains(&"c:1".to_string()));
+        assert!(picks.iter().any(|i| i == "b:1") && picks.iter().any(|i| i == "c:1"));
 
         // Finished requests are no longer counted.
         drop(busy);
@@ -2863,7 +2863,7 @@ mod tests {
         let _two = pool.start(&pool.targets[0]);
         // 3/3 against 1/1: a tie, taken in turn.
         let picks = firsts(&pool, 2);
-        assert!(picks.contains(&"b:1".to_string()), "{picks:?}");
+        assert!(picks.iter().any(|i| i == "b:1"), "{picks:?}");
         let _three = pool.start(&pool.targets[0]);
         assert_eq!(bases(&pool)[0], "http://b:1", "4/3 is over 1/1");
     }

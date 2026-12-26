@@ -6,10 +6,45 @@ All notable changes to EdgeGuard are documented here. The format is based on
 
 ## [Unreleased]
 
-- **Known limitation, LLM DLP on streamed answers:** a value split across two token deltas is not
-  caught in any `[llm.dlp]` mode, and `reversible` placeholders split that way are not restored.
-  Found in the 0.8.0 field run; the README and CONFIG said it was covered. Buffered answers are not
-  affected.
+## [0.8.1] — 2026-12-26
+
+A security fix for LLM redaction on streamed answers, and one for egress mode, both found by running
+0.8.0 in the field. No config change is needed.
+
+### Security
+
+- **`[llm.dlp]` missed values split over the events of a streamed answer**, in every mode, on every
+  release that has it. Models stream a few characters an event, so most values are split: an email or
+  a card number could reach the client in `redact` (with `stream_redact`) and `block`, was not counted
+  in `report`, and a `reversible` placeholder was not restored. The README said such values were
+  caught. The text the events join up to is now scanned too. If you cannot upgrade yet, refuse
+  requests with `"stream": true`; `block` mode does not help. Still not covered, streamed or not:
+  `logprobs`, which repeat the answer a token at a time for a client that asks for them.
+- **`[llm.dlp]` missed values at the start of a line**, in requests and answers, streamed or not, on
+  every release that has it. JSON writes a line break as `\n`, and the scan read the `n` as part of the
+  next word: a card number, an SSN, a key or an ID there was not found (`\t` and escaped letters such as
+  `\u00e9` did the same), and an email was redacted with the `n`, which left invalid JSON. The scan now
+  reads what the escapes stand for. A `custom_patterns` entry that asks for a backslash still reads
+  the bytes of the body, and a streamed text as JSON writes it.
+
+### Changed
+
+- With `stream_redact = true`, a stream runs up to 256 bytes of text behind the model (before, 256
+  bytes of the stream itself, about one event), so a short answer arrives at its end.
+- An event that is rewritten may have its JSON members in another order. The others keep their bytes.
+- A redacted event stays JSON: a number that reads as a card number is replaced by a string (before, by
+  bare text, which broke the event).
+- A `ping` event that comes while text waits goes out after it. A comment line goes out at once in its
+  place, so that the connection does not look idle.
+
+### Fixed
+
+- **Egress mode:** a name that only `/etc/hosts` knows (`extra_hosts`, `hostAliases`) resolves on a
+  network where no DNS server answers. The first lookup used up the whole `connect_timeout`; the
+  hosts file is now read after half of that.
+
+### Also in this release
+
 - **Monitoring bundle 1.10.0:** a new Egress dashboard (`edgeguard-egress.json`); on the LLM
   dashboard, the response cache and the name model; on API usage, TLS key-exchange groups (post-quantum
   or classical) and log and trace shipping; on Overview, CSP reports dropped or not forwarded.

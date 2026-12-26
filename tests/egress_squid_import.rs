@@ -332,10 +332,10 @@ refresh_pattern .               0       20%     4320
     );
     let e = &cfg.egress;
     // localhost and localnet merged: one client set for every destination.
-    assert!(e.sources.contains(&"127.0.0.1/32".to_string()));
-    assert!(e.sources.contains(&"::1/128".to_string()));
-    assert!(e.sources.contains(&"10.0.0.0/8".to_string()));
-    assert!(e.sources.contains(&"0.0.0.1/32".to_string()));
+    assert!(e.sources.iter().any(|i: &String| i == "127.0.0.1/32"));
+    assert!(e.sources.iter().any(|i: &String| i == "::1/128"));
+    assert!(e.sources.iter().any(|i: &String| i == "10.0.0.0/8"));
+    assert!(e.sources.iter().any(|i: &String| i == "0.0.0.1/32"));
     assert!(e.public_only);
     // Anywhere, by CONNECT to 443.
     assert_eq!(e.ports, [443]);

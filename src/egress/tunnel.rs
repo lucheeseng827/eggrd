@@ -330,28 +330,46 @@ pub(crate) async fn connect(
 /// The absolute name (`name.`) is asked first, so a resolver's search domains (Kubernetes'
 /// `ndots:5` among them) are not tried ahead of the name the list matched. glibc does not look
 /// an absolute name up in `/etc/hosts`, so when that finds nothing the name is asked as given,
-/// and an entry there (`hostAliases`, `--add-host`) still resolves. That second answer may come
-/// from a search domain, which is safe for the same reason any answer is: the caller checks every
-/// address under `public_only` (a private one is refused unless a `cidr` lists it) and connects
-/// only to the addresses it checked.
+/// and an entry there (`hostAliases`, `--add-host`) still resolves. That second answer may come from
+/// a search domain, which is safe for the same reason any answer is: the caller checks every address
+/// under `public_only` (a private one is refused unless a `cidr` lists it) and connects only to the
+/// addresses it checked. When the first lookup has no answer after half of the time left (no DNS
+/// server may be there at all), the hosts file alone is read: a search domain never gets ahead of an
+/// answer that is only slow.
 pub(crate) async fn resolve(
     resolver: &dyn super::Resolver,
     name: &str,
     port: u16,
     deadline: Deadline,
 ) -> Result<Vec<SocketAddr>, String> {
-    let absolute = format!("{name}.");
-    let first = match tokio::time::timeout_at(deadline, resolver.lookup(&absolute, port)).await {
-        Ok(Ok(addrs)) if !addrs.is_empty() => return Ok(addrs),
-        Ok(Ok(_)) => format!("{name} has no addresses"),
-        Ok(Err(e)) => format!("could not resolve {name}: {e}"),
-        Err(_) => return Err(format!("resolving {name} timed out")),
+    let found = |answer: std::io::Result<Vec<SocketAddr>>| match answer {
+        Ok(addrs) if !addrs.is_empty() => Ok(addrs),
+        Ok(_) => Err(format!("{name} has no addresses")),
+        Err(e) => Err(format!("could not resolve {name}: {e}")),
     };
-    match tokio::time::timeout_at(deadline, resolver.lookup(name, port)).await {
-        Ok(Ok(addrs)) if !addrs.is_empty() => Ok(addrs),
-        Ok(_) => Err(first),
-        Err(_) => Err(format!("resolving {name} timed out")),
-    }
+    let now = Deadline::now();
+    let half = now + deadline.saturating_duration_since(now) / 2;
+    let lookups = async {
+        let fqdn = format!("{name}.");
+        let mut absolute = resolver.lookup(&fqdn, port);
+        let answer = match tokio::time::timeout_at(half, &mut absolute).await {
+            Ok(answer) => answer,
+            Err(_) => {
+                let hosts = resolver.hosts(name, port).await;
+                if !hosts.is_empty() {
+                    return Ok(hosts);
+                }
+                absolute.await
+            }
+        };
+        match found(answer) {
+            Ok(addrs) => Ok(addrs),
+            Err(why) => found(resolver.lookup(name, port).await).map_err(|_| why),
+        }
+    };
+    tokio::time::timeout_at(deadline, lookups)
+        .await
+        .unwrap_or_else(|_| Err(format!("resolving {name} timed out")))
 }
 
 /// The reason phrase of a `200` to `CONNECT`, as Squid (and most forward proxies) send it.
@@ -1025,6 +1043,63 @@ mod tests {
             err.contains("192.0.2.2:443") && err.contains("refused"),
             "{err}"
         );
+    }
+
+    /// No DNS server answers, and the hosts file has the name as given: it still resolves in time.
+    #[tokio::test]
+    async fn a_hosts_file_name_resolves_where_dns_does_not_answer() {
+        struct HostsOnly;
+        impl super::super::Resolver for HostsOnly {
+            fn lookup<'a>(
+                &'a self,
+                host: &'a str,
+                port: u16,
+            ) -> super::super::BoxFuture<'a, std::io::Result<Vec<SocketAddr>>> {
+                let _ = (host, port);
+                Box::pin(std::future::pending())
+            }
+
+            fn hosts<'a>(
+                &'a self,
+                host: &'a str,
+                port: u16,
+            ) -> super::super::BoxFuture<'a, Vec<SocketAddr>> {
+                let known = host == "meta.test";
+                let addr = SocketAddr::from(([127, 0, 0, 1], port));
+                Box::pin(async move { known.then_some(addr).into_iter().collect() })
+            }
+        }
+        let deadline = Deadline::now() + Duration::from_millis(400);
+        let addrs = resolve(&HostsOnly, "meta.test", 443, deadline).await;
+        assert_eq!(addrs.unwrap(), ["127.0.0.1:443".parse().unwrap()]);
+        let deadline = Deadline::now() + Duration::from_millis(100);
+        let err = resolve(&HostsOnly, "gone.test", 443, deadline).await;
+        assert_eq!(err.unwrap_err(), "resolving gone.test timed out");
+    }
+
+    /// The first DNS server is down, and the answer comes from the second, after half of the time.
+    #[tokio::test]
+    async fn a_slow_absolute_answer_is_still_the_one_taken() {
+        struct Slow;
+        impl super::super::Resolver for Slow {
+            fn lookup<'a>(
+                &'a self,
+                host: &'a str,
+                port: u16,
+            ) -> super::super::BoxFuture<'a, std::io::Result<Vec<SocketAddr>>> {
+                Box::pin(async move {
+                    // A search domain has an answer for every name, and a fast one.
+                    if host != "api.test." {
+                        return Ok(vec![SocketAddr::from(([10, 0, 0, 1], port))]);
+                    }
+                    tokio::time::sleep(Duration::from_millis(600)).await;
+                    Ok(vec![SocketAddr::from(([127, 0, 0, 1], port))])
+                })
+            }
+        }
+        let deadline = Deadline::now() + Duration::from_millis(1000);
+        let addrs = resolve(&Slow, "api.test", 443, deadline).await;
+        assert_eq!(addrs.unwrap(), ["127.0.0.1:443".parse().unwrap()]);
     }
 
     /// The system resolver path for a name only `/etc/hosts` knows, which glibc does not search

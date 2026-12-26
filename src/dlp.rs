@@ -33,14 +33,14 @@
 //!
 //! The engine here is pure (no I/O on the deterministic path): [`scan`](DlpEngine::scan) returns the
 //! findings and [`redact`](DlpEngine::redact) rewrites them. The proxy applies it to the inbound
-//! request body and the (buffered) response body; streaming responses are scanned frame-by-frame with
-//! a carry buffer so a secret split across two SSE frames is still caught.
+//! request body and the (buffered) response body; a streamed answer is scanned on the text
+//! its events join up to (`dlp_sse`), so a value split over several is still caught.
 //!
 //! All regexes are the linear-time `regex` crate (no backtracking), so a crafted payload can't cause
 //! catastrophic blowup — the same ReDoS-safety the WAF relies on.
 
 use std::collections::hash_map::RandomState;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasher;
 #[cfg(feature = "ner")]
 use std::sync::Arc;
@@ -167,6 +167,9 @@ struct Detector {
     /// A match counts only when this matches the [`CONTEXT_WINDOW`] bytes before it (a word such
     /// as `NIK` or `IC`): for ID shapes too plain to flag on their own, such as a bare digit run.
     context: Option<Regex>,
+    /// A custom pattern that asks for a backslash is written for the bytes of the body, escapes and
+    /// all, and reads those.
+    escapes: bool,
 }
 
 /// How far before a match a detector's context word is looked for, in bytes. A streaming scanner
@@ -306,6 +309,7 @@ impl DlpEngine {
                 re,
                 validator,
                 context: context.map(context_re).transpose()?,
+                escapes: category == "custom" && pat.contains(r"\\"),
             });
             Ok(())
         };
@@ -592,78 +596,109 @@ impl DlpEngine {
         self.scan_inner(text, false)
     }
 
+    /// [`scan_stream`](Self::scan_stream) for a text taken out of a JSON body, so that it finds what a
+    /// scan of the body would: the text is read as JSON writes it.
+    pub(crate) fn scan_text(&self, text: &str) -> Vec<Finding> {
+        if text.chars().all(|c| json_len(c) == c.len_utf8()) {
+            return self.scan_stream(text);
+        }
+        let mut findings = self.scan_stream(&serde_json::Value::from(text).to_string());
+        for f in &mut findings {
+            // Without the first quote.
+            (f.start, f.end) = (f.start.saturating_sub(1), f.end - 1);
+        }
+        from_json_offsets(text, &mut findings);
+        findings
+    }
+
     /// Scan a buffered body for the proxy: the deterministic families inline (they are fast and
     /// linear-time), and the NER model, when loaded, on the blocking pool — never on the async
     /// request thread — within `[llm.dlp.ner]`'s `max_concurrent` slots and `timeout_ms`. A model that
     /// times out or fails adds no findings; [`BufferedScan::ner_unavailable_blocks`] says whether the
     /// operator asked for that to block instead.
     pub async fn scan_buffered(&self, text: &str) -> BufferedScan {
+        self.scan_buffered_with(text, "").await.0
+    }
+
+    /// [`scan_buffered`](Self::scan_buffered) for a body and what it says besides, `more`, whose
+    /// findings come second. The model reads the two in one run: one slot, one time limit.
+    pub(crate) async fn scan_buffered_with(
+        &self,
+        text: &str,
+        more: &str,
+    ) -> (BufferedScan, Vec<Finding>) {
         let mut raw = self.scan_inner_raw(text, false);
-        let ner = self.ner_off_thread(text, &mut raw).await;
+        let mut in_more = self.scan_inner_raw(more, false);
+        let ner = self
+            .ner_off_thread([text, more], [&mut raw, &mut in_more])
+            .await;
         let ner_unavailable_blocks =
             self.ner_fail_closed() && matches!(ner.status, NerStatus::Timeout | NerStatus::Error);
-        BufferedScan {
+        let scan = BufferedScan {
             findings: merge_findings(raw),
             ner,
             ner_unavailable_blocks,
-        }
+        };
+        (scan, merge_findings(in_more))
     }
 
     #[cfg(feature = "ner")]
-    async fn ner_off_thread(&self, text: &str, raw: &mut Vec<Finding>) -> NerRun {
+    async fn ner_off_thread(&self, texts: [&str; 2], raw: [&mut Vec<Finding>; 2]) -> NerRun {
         let Some(ner) = self.ner.clone() else {
             return NerRun::OFF;
         };
         let started = std::time::Instant::now();
-        let owned = text.to_owned();
+        let owned = texts.map(str::to_owned);
         let det = Arc::clone(&ner);
+        // What each text gave, as soon as it did: the second one's trouble does not undo the first.
+        let results = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let done = Arc::clone(&results);
         let run = async move {
             // The permit moves into the blocking task, so a run that outlives the timeout keeps its
             // slot until it actually ends: `max_concurrent` bounds model runs, not waiting requests.
             let permit = det.slots.clone().acquire_owned().await.ok()?;
             tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                ner_scan_text(&det, &owned)
+                for (i, text) in owned.iter().enumerate() {
+                    if i == 0 || !text.is_empty() {
+                        let result = ner_scan_text(&det, text)?;
+                        done.lock().expect("ner results poisoned").push(result);
+                    }
+                }
+                Ok::<(), anyhow::Error>(())
             })
             .await
             .ok()
         };
         let outcome = tokio::time::timeout(ner.timeout, run).await;
-        let seconds = started.elapsed().as_secs_f64();
-        match outcome {
-            Ok(Some(Ok((found, scan)))) => {
-                raw.extend(found);
-                NerRun {
-                    status: NerStatus::Ran,
-                    seconds,
-                    windows: scan.windows,
-                    truncated: scan.truncated,
-                }
-            }
+        let status = match outcome {
+            Ok(Some(Ok(()))) => NerStatus::Ran,
             Ok(Some(Err(e))) => {
                 tracing::warn!(error = %e, "DLP NER scan failed; deterministic findings only");
-                NerRun {
-                    status: NerStatus::Error,
-                    seconds,
-                    ..NerRun::OFF
-                }
+                NerStatus::Error
             }
             // The semaphore was closed or the blocking task panicked.
-            Ok(None) => NerRun {
-                status: NerStatus::Error,
-                seconds,
-                ..NerRun::OFF
-            },
-            Err(_) => NerRun {
-                status: NerStatus::Timeout,
-                seconds,
-                ..NerRun::OFF
-            },
+            Ok(None) => NerStatus::Error,
+            Err(_) => NerStatus::Timeout,
+        };
+        let mut run = NerRun {
+            status,
+            seconds: started.elapsed().as_secs_f64(),
+            ..NerRun::OFF
+        };
+        let results = results
+            .lock()
+            .map_or_else(|_| Vec::new(), |mut results| std::mem::take(&mut *results));
+        for (raw, (found, scan)) in raw.into_iter().zip(results) {
+            raw.extend(found);
+            run.windows += scan.windows;
+            run.truncated |= scan.truncated;
         }
+        run
     }
 
     #[cfg(not(feature = "ner"))]
-    async fn ner_off_thread(&self, _text: &str, _raw: &mut Vec<Finding>) -> NerRun {
+    async fn ner_off_thread(&self, _texts: [&str; 2], _raw: [&mut Vec<Finding>; 2]) -> NerRun {
         NerRun::OFF
     }
 
@@ -673,8 +708,83 @@ impl DlpEngine {
 
     fn scan_inner_raw(&self, text: &str, run_ner: bool) -> Vec<Finding> {
         let mut raw: Vec<Finding> = Vec::new();
-        for d in &self.detectors {
+        let json = matches!(
+            text.trim_start().as_bytes().first(),
+            Some(b'{' | b'[' | b'"')
+        );
+        match Unescaped::of(text, json) {
+            None => self.pattern_findings(text, |_| true, &mut raw),
+            Some(plain) => {
+                self.pattern_findings(&plain.text, |d| !d.escapes, &mut raw);
+                for f in &mut raw {
+                    f.start = plain.raw_offset(f.start);
+                    f.end = plain.raw_offset(f.end);
+                }
+                self.as_sent_findings(text, json, &plain, &mut raw);
+            }
+        }
+        if run_ner {
+            self.ner_findings(text, &mut raw);
+        }
+        raw
+    }
+
+    /// What the bytes of a body with escapes say besides `raw`, which is what `plain` says: the
+    /// patterns that ask for a backslash, and all of them where an escape may be none.
+    fn as_sent_findings(&self, text: &str, json: bool, plain: &Unescaped, raw: &mut Vec<Finding>) {
+        let mut as_sent = Vec::new();
+        self.detector_findings(text, |d| d.escapes, &mut as_sent);
+        let asked = as_sent.len();
+        if plain.unsure {
+            self.pattern_findings(text, |d| !d.escapes, &mut as_sent);
+        }
+        let starts: HashSet<usize> = raw.iter().map(|f| f.start).collect();
+        for (i, mut f) in as_sent.into_iter().enumerate() {
+            let one = |(from, _)| json && text.as_bytes()[from + 1] != b'\\';
+            if i >= asked && plain.escape_around(f.start).is_some_and(one) {
+                continue; // One backslash in JSON: an escape for sure.
+            }
+            plain.take_escapes_whole(&mut f, &starts);
+            if f.start < f.end {
+                raw.push(f);
+            }
+        }
+    }
+
+    /// Everything but the name model, on `text` as it stands.
+    fn pattern_findings(
+        &self,
+        text: &str,
+        which: impl Fn(&Detector) -> bool,
+        raw: &mut Vec<Finding>,
+    ) {
+        self.detector_findings(text, which, raw);
+        if let Some(ac) = &self.gazetteer {
+            for m in ac.find_iter(text) {
+                raw.push(Finding {
+                    category: "gazetteer",
+                    start: m.start(),
+                    end: m.end(),
+                    score: 1.0,
+                });
+            }
+        }
+        if let Some((min_len, threshold)) = self.entropy {
+            self.entropy_findings(text, min_len, threshold, raw);
+        }
+    }
+
+    fn detector_findings(
+        &self,
+        text: &str,
+        which: impl Fn(&Detector) -> bool,
+        raw: &mut Vec<Finding>,
+    ) {
+        for d in self.detectors.iter().filter(|d| which(d)) {
             for m in d.re.find_iter(text) {
+                if m.is_empty() {
+                    continue; // A custom pattern such as `\bx*` matches nothing at every word.
+                }
                 if let Some(v) = d.validator {
                     if !v(m.as_str()) {
                         continue;
@@ -693,23 +803,6 @@ impl DlpEngine {
                 });
             }
         }
-        if let Some(ac) = &self.gazetteer {
-            for m in ac.find_iter(text) {
-                raw.push(Finding {
-                    category: "gazetteer",
-                    start: m.start(),
-                    end: m.end(),
-                    score: 1.0,
-                });
-            }
-        }
-        if let Some((min_len, threshold)) = self.entropy {
-            self.entropy_findings(text, min_len, threshold, &mut raw);
-        }
-        if run_ner {
-            self.ner_findings(text, &mut raw);
-        }
-        raw
     }
 
     /// Append NER spans to `raw`, on the calling thread. A no-op unless the `ner` feature is compiled
@@ -935,6 +1028,149 @@ fn map_joined_span(
         }
     }
     out
+}
+
+/// What was found in `text`, and what its pieces showed each by itself, which may have cut an escape.
+pub(crate) fn with_pieces(
+    text: &str,
+    mut findings: Vec<Finding>,
+    alone: impl Iterator<Item = Finding>,
+) -> Vec<Finding> {
+    let plain = Unescaped::of(text, true);
+    let starts: HashSet<usize> = findings.iter().map(|f| f.start).collect();
+    for mut f in alone {
+        if let Some(plain) = &plain {
+            plain.take_escapes_whole(&mut f, &starts);
+        }
+        if f.start < f.end {
+            findings.push(f);
+        }
+    }
+    merge_findings(findings)
+}
+
+/// How many bytes JSON takes to write `c` in a string.
+fn json_len(c: char) -> usize {
+    match c {
+        '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+        c if c < ' ' => 6,
+        c => c.len_utf8(),
+    }
+}
+
+/// Take `findings` in `text` as JSON writes it (in order, none overlapping) to `text` itself.
+pub(crate) fn from_json_offsets(text: &str, findings: &mut Vec<Finding>) {
+    let (mut at, mut i) = (0, 0);
+    let mut chars = text.chars().peekable();
+    for f in findings.iter_mut() {
+        while let Some(c) = chars.next_if(|c| at + json_len(*c) <= f.start) {
+            (at, i) = (at + json_len(c), i + c.len_utf8());
+        }
+        f.start = i;
+        while let Some(c) = chars.next_if(|_| at < f.end) {
+            (at, i) = (at + json_len(c), i + c.len_utf8());
+        }
+        f.end = i;
+    }
+    findings.retain(|f| f.start < f.end);
+}
+
+/// A body with its JSON escapes read (`\n`, `\"`, `\u0040`, …), as the patterns see it. In the bytes
+/// of a body the `n` of `\n` stands right before the next line's first word: `\n4111 …` is no card
+/// number and `\njane@example.com` is an email that starts with `n`. JSON within JSON (a tool call's
+/// `arguments`) escapes the backslashes again, so any number of them before the letter is one escape.
+struct Unescaped {
+    text: String,
+    escapes: Vec<Escape>,
+    /// Whether an escape before a letter may be none: `\\n` is a line break in JSON within JSON, and a
+    /// backslash and an `n` in JSON; so is `\n` in a text that is not JSON.
+    unsure: bool,
+}
+
+/// Where an escape, or backslashes that are none, is in the body, and where it ends in the text.
+struct Escape {
+    from: usize,
+    to: usize,
+    text_end: usize,
+}
+
+impl Unescaped {
+    /// `None` when `body` has no backslash, and so reads as it stands.
+    fn of(body: &str, json: bool) -> Option<Unescaped> {
+        let mut at = body.find('\\')?;
+        let mut text = String::with_capacity(body.len());
+        let mut escapes = Vec::new();
+        let mut unsure = false;
+        let mut copied = 0;
+        loop {
+            text.push_str(&body[copied..at]);
+            let rest = body[at..].trim_start_matches('\\');
+            let letter = body.len() - rest.len();
+            let (c, len) = match rest.as_bytes().first() {
+                Some(b'n') => ('\n', 1),
+                Some(b'r') => ('\r', 1),
+                Some(b't') => ('\t', 1),
+                Some(b'b') => ('\u{8}', 1),
+                Some(b'f') => ('\u{c}', 1),
+                Some(b'"') => ('"', 1),
+                Some(b'/') => ('/', 1),
+                // Half of a surrogate pair is no character, and no pattern asks for the whole one.
+                Some(b'u') => match rest.get(1..5).map(|hex| u32::from_str_radix(hex, 16)) {
+                    Some(Ok(c)) => (char::from_u32(c).unwrap_or(char::REPLACEMENT_CHARACTER), 5),
+                    _ => ('\\', 0),
+                },
+                _ => ('\\', 0),
+            };
+            text.push(c);
+            copied = letter + len;
+            unsure |= len > 0 && !matches!(c, '"' | '/') && (!json || letter - at > 1);
+            escapes.push(Escape {
+                from: at,
+                to: copied,
+                text_end: text.len(),
+            });
+            match body[copied..].find('\\') {
+                Some(i) => at = copied + i,
+                None => break,
+            }
+        }
+        text.push_str(&body[copied..]);
+        Some(Unescaped {
+            text,
+            escapes,
+            unsure,
+        })
+    }
+
+    /// The body offset of the character that starts at `i` in `text`, or of its end.
+    fn raw_offset(&self, i: usize) -> usize {
+        match self.escapes.partition_point(|e| e.text_end <= i) {
+            0 => i,
+            n => self.escapes[n - 1].to + (i - self.escapes[n - 1].text_end),
+        }
+    }
+
+    /// Let `f`, found in the body without a thought to its escapes, not start or end within one.
+    /// `starts`: where what was found with them read starts.
+    fn take_escapes_whole(&self, f: &mut Finding, starts: &HashSet<usize>) {
+        if let Some((from, to)) = self.escape_around(f.start) {
+            // `\\njane@…`: a line break and `jane@…`, or a backslash and `njane@…`. The first is far
+            // more common, and costs no more than the `n` when it is wrong. Where only the second is a
+            // value, the backslashes go with it: one left over may be bad JSON.
+            f.start = if starts.contains(&to) { to } else { from };
+        }
+        if let Some((_, to)) = self.escape_around(f.end) {
+            f.end = to;
+        }
+    }
+
+    /// The escape that body offset `i` is in the middle of: where it starts and ends in the body.
+    fn escape_around(&self, i: usize) -> Option<(usize, usize)> {
+        let e = self
+            .escapes
+            .get(self.escapes.partition_point(|e| e.to <= i))?;
+        (e.from < i).then_some((e.from, e.to))
+    }
 }
 
 /// One piece of text the NER model reads: decoded text, and where each of its bytes came from in
@@ -1404,51 +1640,30 @@ impl MaskMap {
         out
     }
 
-    /// Streaming unmask: append `data` to the held-back `carry`, unmask everything up to any trailing
-    /// incomplete placeholder, and return the bytes to emit now. The dangling tail (a placeholder that
-    /// may finish in the next frame) stays in `carry`. When the map is empty this is a pass-through, so
-    /// a non-reversible stream pays nothing.
-    pub fn unmask_stream(&self, carry: &mut Vec<u8>, data: &[u8]) -> Vec<u8> {
-        if self.is_empty() {
-            let mut out = std::mem::take(carry);
-            out.extend_from_slice(data);
-            return out;
+    /// Each known placeholder in `text`, as its span and the original value (as the request's JSON had
+    /// it, so escapes and all).
+    pub(crate) fn placeholders<'a>(&'a self, text: &str) -> Vec<(usize, usize, &'a str)> {
+        let mut found = Vec::new();
+        let mut at = 0;
+        while let Some(i) = text[at..].find(MASK_PREFIX) {
+            let start = at + i;
+            let Some(len) = text[start..].find(MASK_SUFFIX) else {
+                break;
+            };
+            let end = start + len + MASK_SUFFIX.len_utf8();
+            if let Some(original) = self.to_original.get(&text[start..end]) {
+                found.push((start, end, original.as_str()));
+            }
+            at = end;
         }
-        let mut buf = std::mem::take(carry);
-        buf.extend_from_slice(data);
-        // Decode only the valid UTF-8 prefix: a multibyte character split across frames leaves a
-        // dangling, incomplete sequence at the end of `buf`. Lossy-decoding straight away would
-        // turn it into U+FFFD before the rest of its bytes arrive; instead hold those raw bytes in
-        // `carry` alongside any incomplete placeholder tail.
-        let valid_up_to = match std::str::from_utf8(&buf) {
-            Ok(s) => s.len(),
-            Err(e) => e.valid_up_to(),
-        };
-        let text =
-            std::str::from_utf8(&buf[..valid_up_to]).expect("valid_up_to is a UTF-8 boundary");
-        let hold = Self::incomplete_tail(text).unwrap_or(text.len());
-        let emit = self.unmask(&text[..hold]);
-        let carry_from = hold;
-        *carry = buf[carry_from..].to_vec();
-        emit.into_bytes()
-    }
-
-    /// End-of-stream flush: unmask and return whatever is still held in `carry` (a never-closed
-    /// `<edgeguard-…` tail is emitted verbatim).
-    pub fn flush_unmask(&self, carry: &mut Vec<u8>) -> Vec<u8> {
-        if carry.is_empty() {
-            return Vec::new();
-        }
-        let buf = std::mem::take(carry);
-        let text = String::from_utf8_lossy(&buf).into_owned();
-        self.unmask(&text).into_bytes()
+        found
     }
 
     /// The byte index from which a trailing, still-incomplete placeholder begins — the point a
     /// streaming unmasker must hold back so a token split across frames is unmasked whole. `None` when
     /// the buffer has no dangling placeholder tail. Bounded by [`MAX_PLACEHOLDER_BYTES`]: a `<edgeguard-`
     /// that runs longer than any real placeholder without closing is treated as literal content.
-    fn incomplete_tail(text: &str) -> Option<usize> {
+    pub(crate) fn incomplete_tail(text: &str) -> Option<usize> {
         // Case 1: a full `<edgeguard-` opened near the end but not yet closed by `>`.
         if let Some(pos) = text.rfind(MASK_PREFIX) {
             if !text[pos..].contains(MASK_SUFFIX) && text.len() - pos <= MAX_PLACEHOLDER_BYTES {
@@ -2436,56 +2651,6 @@ mod tests {
         assert_eq!(map.unmask("nothing here"), "nothing here");
     }
 
-    #[test]
-    fn streaming_unmask_handles_placeholder_split_across_frames() {
-        let mut map = MaskMap::default();
-        let ph = map.placeholder_for("email", "alice@example.com");
-        assert_eq!(ph, "<edgeguard-email-0>");
-
-        // Split the reply mid-placeholder across three frames.
-        let reply = "contact <edgeguard-email-0> today";
-        let (a, b) = reply.split_at(15); // "contact <edgeg" | "uard-email-0> today"
-        let (b1, b2) = b.split_at(6); //  "uard-e" | "mail-0> today"
-
-        let mut carry = Vec::new();
-        let mut out = Vec::new();
-        out.extend(map.unmask_stream(&mut carry, a.as_bytes()));
-        out.extend(map.unmask_stream(&mut carry, b1.as_bytes()));
-        out.extend(map.unmask_stream(&mut carry, b2.as_bytes()));
-        out.extend(map.flush_unmask(&mut carry));
-        assert_eq!(
-            String::from_utf8(out).unwrap(),
-            "contact alice@example.com today"
-        );
-    }
-
-    #[test]
-    fn streaming_unmask_is_passthrough_for_empty_map() {
-        let map = MaskMap::default();
-        let mut carry = Vec::new();
-        let out = map.unmask_stream(&mut carry, b"plain <edgeguard-ish text");
-        assert_eq!(out, b"plain <edgeguard-ish text");
-        assert!(carry.is_empty(), "empty map must not hold anything back");
-    }
-
-    #[test]
-    fn streaming_unmask_does_not_hold_unbounded_literal_prefix() {
-        // A literal `<edgeguard-` that never closes must not grow the carry without bound: once the
-        // window exceeds MAX_PLACEHOLDER_BYTES it is treated as content and emitted.
-        let mut map = MaskMap::default();
-        let _ = map.placeholder_for("email", "x@y.co");
-        let long = format!("<edgeguard-{}", "a".repeat(MAX_PLACEHOLDER_BYTES + 20));
-        let mut carry = Vec::new();
-        let out = map.unmask_stream(&mut carry, long.as_bytes());
-        // Most of it is emitted (not held); the carry stays small.
-        assert!(!out.is_empty());
-        assert!(
-            carry.len() <= MAX_PLACEHOLDER_BYTES,
-            "carry={}",
-            carry.len()
-        );
-    }
-
     // ---- NER reads a JSON body's string values (gateway L3) -----------------------------------
 
     #[test]
@@ -2706,6 +2871,25 @@ mod tests {
         }
     }
 
+    /// The text a stream joins up to is read second: when that takes too long, the names found in the
+    /// body still count.
+    #[cfg(feature = "ner")]
+    #[tokio::test]
+    async fn a_second_text_that_times_out_does_not_undo_the_first() {
+        let e = ner_engine("report", |c| {
+            c.ner.timeout_ms = 400;
+            c.ner.max_windows = 0;
+            c.ner.on_unavailable = "block".into();
+        });
+        let more = "bob wrote ".repeat(60_000);
+        let (scan, _) = e
+            .scan_buffered_with(r#"{"content":"alice wrote"}"#, &more)
+            .await;
+        assert_eq!(scan.ner.status, NerStatus::Timeout);
+        assert!(scan.ner_unavailable_blocks);
+        assert!(scan.findings.iter().any(|f| f.category == "person"));
+    }
+
     #[cfg(feature = "ner")]
     #[tokio::test]
     async fn a_scan_waiting_for_a_slot_runs_once_it_is_free() {
@@ -2750,6 +2934,138 @@ mod tests {
             cfg.ner.labels = vec!["O".into(), "B-PER".into()];
             tweak(&mut cfg);
             assert!(DlpEngine::build(&cfg).is_err());
+        }
+    }
+
+    /// Values at the start of a line, in JSON and in JSON within JSON.
+    #[test]
+    fn a_value_right_after_an_escape_is_found_whole() {
+        let e = DlpEngine::build(&DlpCfg {
+            mode: "redact".into(),
+            national_ids: vec!["my_mykad".into()],
+            custom_patterns: vec![r"\bEMP-\d{4}\b".into(), r"C:\\\\secret".into()],
+            ..Default::default()
+        })
+        .unwrap()
+        .unwrap();
+        let values = [
+            ("jane.doe@example.com", "email"),
+            ("4111 1111 1111 1111", "credit_card"),
+            ("123-45-6789", "ssn"),
+            (concat!("AKIA", "IOSFODNN7EXAMPLE"), "aws_key"),
+            ("EMP-1234", "custom"),
+        ];
+        for (value, category) in values {
+            for before in ["Hi\n", "Hi\r\n", "Hi\t", "\"", "a \\ ", "\u{e9}\u{1f600}\n"] {
+                let said = format!("{before}{value}\nbye");
+                let want = format!("{before}[REDACTED:{category}]\nbye");
+                let args = serde_json::json!({ "to": said }).to_string();
+                let body = serde_json::json!({"content": said, "arguments": args});
+                let ascii: String = body
+                    .to_string()
+                    .chars()
+                    .map(|c| match c {
+                        '@' => r"\u0040".to_owned(),
+                        c if c.is_ascii() => c.to_string(),
+                        c => {
+                            let mut units = [0; 2];
+                            let units = c.encode_utf16(&mut units).iter();
+                            units.map(|u| format!("\\u{u:04x}")).collect()
+                        }
+                    })
+                    .collect();
+                for body in [body.to_string(), ascii] {
+                    let findings = e.scan_stream(&body);
+                    assert_eq!(findings.len(), 2, "{body}: {findings:?}");
+                    let out: serde_json::Value =
+                        serde_json::from_str(&e.redact(&body, &findings)).unwrap();
+                    assert_eq!(out["content"], want);
+                    let args: serde_json::Value =
+                        serde_json::from_str(out["arguments"].as_str().unwrap()).unwrap();
+                    assert_eq!(args["to"], want);
+                }
+            }
+        }
+        // The word that makes a number an ID is on the line before.
+        assert_eq!(e.scan_stream(r#"{"a":"IC:\n880101145678"}"#).len(), 1);
+        // A pattern that asks for backslashes reads the body as it is.
+        let body = r#"{"a":"C:\\secret\n"}"#;
+        assert_eq!(
+            e.redact(body, &e.scan_stream(body)),
+            r#"{"a":"[REDACTED:custom]\n"}"#
+        );
+        // Not an escape: nothing is taken for one, at the end of the text either.
+        for text in [r"\", r"a\u12", r"\ué000 x", r"\q jane@example.com \\"] {
+            let found = e.scan_stream(text);
+            assert_eq!(found.len(), usize::from(text.contains('@')), "{text}");
+        }
+    }
+
+    /// `\\n` in a body: a line break if the string is JSON itself, else a backslash and an `n`.
+    #[test]
+    fn a_value_after_a_backslash_is_found() {
+        let e = DlpEngine::build(&DlpCfg {
+            mode: "redact".into(),
+            gazetteer_terms: vec!["nancy".into(), "Falcon".into()],
+            custom_patterns: vec![r"C:\\\\secret".into(), r"\\token".into()],
+            ..Default::default()
+        })
+        .unwrap()
+        .unwrap();
+        for (said, want) in [
+            (r"CORP\nancy did", "CORP[REDACTED:gazetteer] did"),
+            // The `n` is taken for a line break's.
+            (r"CORP\nick@example.com", r"CORP\n[REDACTED:email]"),
+            (r"C:\temp\Falcon", r"C:\temp\[REDACTED:gazetteer]"),
+            ("a\nnancy", "a\n[REDACTED:gazetteer]"),
+            (r"C:\secret plan", "[REDACTED:custom] plan"),
+            // One backslash of the two that JSON writes: the pair goes.
+            (r"C:\token", "C:[REDACTED:custom]"),
+        ] {
+            let body = serde_json::json!({ "content": said }).to_string();
+            let out = e.redact(&body, &e.scan_stream(&body));
+            let out: serde_json::Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(out["content"], want);
+            // The text by itself, taken out of the body.
+            assert_eq!(e.redact(said, &e.scan_text(said)), want);
+        }
+        // One backslash in JSON is a line break and nothing else; in a text it may not be.
+        assert!(e.scan_stream(r#"{"a":"x\nancy"}"#).is_empty());
+        let log = r"seen CORP\nancy";
+        assert_eq!(
+            e.redact(log, &e.scan_stream(log)),
+            "seen CORP[REDACTED:gazetteer]"
+        );
+    }
+
+    #[test]
+    fn a_text_is_scanned_as_its_body_would_be() {
+        let e = engine("redact");
+        for before in ["", "é\n", "\"q\" \u{1}", "\t\\\r\n", r"\n", "😀\\"] {
+            for after in ["", "\n", "\" é", "\\", "\u{1f}x"] {
+                let said = format!("{before}123-45-6789{after} mail jane@example.com{after}");
+                let body = serde_json::json!([said]).to_string();
+                let body = e.redact(&body, &e.scan_stream(&body));
+                let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+                let text = e.redact(&said, &e.scan_text(&said));
+                assert_eq!(body[0], text.as_str(), "{said:?}");
+                assert_eq!(text.matches("[REDACTED:").count(), 2, "{said:?}: {text:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_pattern_that_matches_nothing_finds_nothing_there() {
+        let e = DlpEngine::build(&DlpCfg {
+            mode: "redact".into(),
+            custom_patterns: vec![r"\bx*".into()],
+            ..Default::default()
+        })
+        .unwrap()
+        .unwrap();
+        for said in ["", "\n", "a\nxx\n", "\"é\\", "a xx b"] {
+            let want = said.replace("xx", "[REDACTED:custom]");
+            assert_eq!(e.redact(said, &e.scan_text(said)), want, "{said:?}");
         }
     }
 }

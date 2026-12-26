@@ -33,7 +33,7 @@ It is the missing front door for apps that were generated (vibe-coded) without o
 the request path (auth, rate-limit, validation) and the response path (CSP/HSTS/cookie
 hardening) in a single static binary.
 
-**Status: released.** The current release is **0.8.0**. Each tagged release publishes:
+**Status: released.** The current release is **0.8.1**. Each tagged release publishes:
 - the multi-arch image `mancube/eggrd` (`linux/amd64`, `linux/arm64`), tagged `X.Y.Z`, `X.Y` and
   `latest`;
 - the `eggrd` crate on [crates.io](https://crates.io/crates/eggrd), with its `edgeguard-ner`
@@ -48,7 +48,7 @@ crate yet.
 ```bash
 cargo install eggrd && edgeguard init && edgeguard doctor
 # or
-docker run -p 8080:8080 mancube/eggrd:0.8.0
+docker run -p 8080:8080 mancube/eggrd:0.8.1
 ```
 
 From 0.8.0, each release also carries static Linux binaries (x86_64 and
@@ -56,7 +56,7 @@ aarch64, musl): the same file the image ships, each with a `.sha256` and a Sigst
 by the release workflow.
 
 ```bash
-v=0.8.0 t=x86_64-unknown-linux-musl   # or aarch64-unknown-linux-musl
+v=0.8.1 t=x86_64-unknown-linux-musl   # or aarch64-unknown-linux-musl
 f=eggrd-$v-$t.tar.gz
 for x in "$f" "$f.sha256" "$f.sigstore.json"; do
   curl -fsSLO "https://github.com/lucheeseng827/eggrd/releases/download/v$v/$x"
@@ -1116,13 +1116,14 @@ gazetteer_terms = ["Project Apollo", "Acme Corp"]   # dictionary deny-list (Aho-
   canonicalized value (formatting like `123-45-6789` vs `123 45 6789` collapses to one token) so the
   same value redacts identically for the life of the process — correlatable without exposing it, and
   the SipHash key never leaves the box, so the token can't be brute-forced back to low-entropy PII.
-- **Streaming.** Streamed completions are scanned as raw bytes with a 256-byte carry buffer, so a
-  value cut by a network read is still caught. **Known limitation (0.8.0): a value split across two
-  token deltas is not.** Each piece sits in its own `data: {…}` frame, and the scan does not join
-  the deltas. Models stream a few characters per delta, so do not rely on DLP for a streamed
-  answer in any mode (`report`, `redact`, `block`, or `reversible`, whose placeholders then reach
-  the client unrestored). Where it matters, refuse or avoid `"stream": true`. With `stream_redact = true` (redact mode), the
-  stream is also **rewritten** — deterministic spans only; the ML NER family never runs on the stream.
+- **Streaming.** A model streams a few characters an event, so a value is usually split over several.
+  The text the events add to one place of the answer (a choice's `content`, a tool call's
+  `arguments`, …) is joined and scanned as one, for the event shapes of OpenAI (Chat, Responses,
+  completions), Anthropic, Gemini, Cohere and the servers that copy them. By default a stream is only
+  counted. With `stream_redact = true` (redact mode) it is also **rewritten**, and then runs behind
+  the model: the last 256 bytes of text wait, since a value may be starting in them, so a short answer
+  arrives at its end. Deterministic spans only; the ML NER family never runs on a live stream, and
+  on one held whole (`stream_passthrough = false`) a name split over events is counted, not rewritten.
   In `block` mode a `text/event-stream` response can't fail closed frame-by-frame (a stream can't be
   un-sent), so it is **buffered and judged whole** like any other response — block trades streaming for
   the fail-closed guarantee, while `report`/`redact` keep streaming.
@@ -1184,27 +1185,27 @@ sequenceDiagram
 ```
 
 **Streaming call flow** (outbound SSE, `redact` mode with `stream_redact = true`). `CountingBody::poll_frame`
-drives a `DlpStreamScanner` per frame; a boundary tail is held in a 256-byte carry so a span cut
-by a read boundary is rewritten whole (not one split across token deltas: see the limitation above), and `flush` empties that carry before trailers / end-of-stream:
+gives each frame to an `SseDlp`, which joins the text of the events and returns those whose text is
+decided; `finish` returns the rest before trailers / end-of-stream:
 
 ```mermaid
 sequenceDiagram
     autonumber
     participant Client
     participant Body as CountingBody::poll_frame
-    participant Scan as DlpStreamScanner
+    participant Scan as SseDlp
     participant Engine as DlpEngine::scan_stream
 
     loop each SSE data frame
-        Note right of Scan: report-only mode calls record_only(bytes) — counts, no rewrite
-        Body->>Scan: redact_frame(bytes)
-        Scan->>Engine: scan_stream(carry + frame) — deterministic only, no NER
+        Note right of Scan: when only counting, the frame goes on unchanged
+        Body->>Scan: feed(bytes)
+        Scan->>Scan: add each event's text to its channel
+        Scan->>Engine: scan_stream(channel text) — deterministic only, no NER
         Engine-->>Scan: Vec<Finding>
-        Scan->>Scan: rewrite spans, hold boundary tail in carry
-        Scan-->>Body: emit redacted bytes
-        Body-->>Client: forward frame
+        Scan-->>Body: events whose text is decided, values replaced
+        Body-->>Client: forward them, in order
     end
-    Body->>Scan: flush() — before any trailers / at end-of-stream
+    Body->>Scan: finish() — before any trailers / at end-of-stream
     Scan-->>Body: final redacted tail
     Body-->>Client: forward tail, then trailers
 ```

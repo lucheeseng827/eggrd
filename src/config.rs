@@ -427,8 +427,8 @@ pub struct DlpCfg {
     /// Scan the (buffered) response body and, in report mode, streamed frames. Default true.
     pub scan_response: bool,
     /// In `redact` mode, also rewrite *streamed* SSE frames (not just buffered bodies). Deterministic
-    /// detectors only — NER never runs on the stream. Off by default: streaming redaction can only
-    /// rewrite spans the carry buffer fully contains, so enable it deliberately. See [`crate::dlp`].
+    /// detectors only — NER never runs on the stream. Off by default: the stream then runs 256 bytes of
+    /// text behind the model, since a value may be starting in them. See [`crate::dlp`].
     pub stream_redact: bool,
     /// **Reversible masking** (`redact` mode only). When on, an inbound finding is replaced with a
     /// stable placeholder token (`<edgeguard-<cat>-<n>>`) instead of an irreversible `[REDACTED]`

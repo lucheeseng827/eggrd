@@ -373,6 +373,11 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub trait Resolver: Send + Sync {
     fn lookup<'a>(&'a self, host: &'a str, port: u16)
         -> BoxFuture<'a, io::Result<Vec<SocketAddr>>>;
+
+    /// What the hosts file says of a name, no DNS server asked. Empty when it says nothing.
+    fn hosts<'a>(&'a self, _host: &'a str, _port: u16) -> BoxFuture<'a, Vec<SocketAddr>> {
+        Box::pin(std::future::ready(Vec::new()))
+    }
 }
 
 /// The system resolver (`getaddrinfo`), as the reverse proxy's `check` uses it.
@@ -387,6 +392,25 @@ impl Resolver for SystemResolver {
     ) -> BoxFuture<'a, io::Result<Vec<SocketAddr>>> {
         Box::pin(async move { Ok(tokio::net::lookup_host((host, port)).await?.collect()) })
     }
+
+    fn hosts<'a>(&'a self, host: &'a str, port: u16) -> BoxFuture<'a, Vec<SocketAddr>> {
+        Box::pin(async move {
+            let file = tokio::fs::read_to_string("/etc/hosts").await;
+            let file = file.unwrap_or_default();
+            hosts_entries(&file, host)
+                .map(|ip| SocketAddr::new(ip, port))
+                .collect()
+        })
+    }
+}
+
+/// The addresses a hosts file has for `name`.
+fn hosts_entries<'a>(file: &'a str, name: &'a str) -> impl Iterator<Item = std::net::IpAddr> + 'a {
+    file.lines().filter_map(move |line| {
+        let mut words = line.split('#').next()?.split_whitespace();
+        let ip = words.next()?.parse().ok()?;
+        words.any(|w| w.eq_ignore_ascii_case(name)).then_some(ip)
+    })
 }
 
 /// What the egress listener's handler holds.
@@ -764,6 +788,17 @@ pub(crate) fn refused(refusal: Refusal, destination: &str) -> Response<Body> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hosts_file_is_read_by_name_and_alias() {
+        let file = "# names\n127.0.0.1\tlocalhost\n::1 localhost ip6-localhost # v6\n\n10.1.2.3 Meta.test meta # api.test\nbad api.test\n";
+        let of =
+            |name| -> Vec<String> { hosts_entries(file, name).map(|ip| ip.to_string()).collect() };
+        assert_eq!(of("localhost"), ["127.0.0.1", "::1"]);
+        assert_eq!(of("meta.test"), ["10.1.2.3"]);
+        assert_eq!(of("meta"), ["10.1.2.3"]);
+        assert!(of("api.test").is_empty() && of("10.1.2.3").is_empty());
+    }
     use crate::config::EgressEntryCfg;
 
     fn cfg(f: impl FnOnce(&mut Config)) -> Config {

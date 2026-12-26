@@ -2529,6 +2529,36 @@ async fn dlp_ner_redacts_a_name_past_the_first_window() {
     assert!(ok_scans > 0, "{}", m.body);
 }
 
+/// A stream held whole is read by the model with the text its events join up to, in one run: a name
+/// split over two events is found, and one free slot is enough.
+#[cfg(feature = "ner")]
+#[tokio::test]
+async fn dlp_ner_reads_a_stream_and_its_text_in_one_run() {
+    let first = b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"I am Ali\"}}]}\n\n";
+    let second = b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ce Smith\"}}]}\n\n";
+    let up = spawn_chunked_upstream(Duration::ZERO, "text/event-stream", first, second).await;
+    let mut cfg = dlp_cfg(format!("http://{up}"), "block");
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/edgeguard-ner/tests/fixtures/");
+    cfg.llm.dlp.scan_request = false;
+    cfg.llm.dlp.ner.enabled = true;
+    cfg.llm.dlp.ner.model_path = format!("{dir}tiny-ner.onnx");
+    cfg.llm.dlp.ner.tokenizer_path = format!("{dir}tiny-tokenizer.json");
+    cfg.llm.dlp.ner.labels = vec!["O".into(), "B-PER".into(), "I-PER".into()];
+    cfg.llm.dlp.ner.max_seq_len = 32;
+    cfg.llm.dlp.ner.max_concurrent = 1;
+    let proxy = spawn_proxy(cfg).await;
+    let body = Bytes::from_static(br#"{"model":"gpt-4o","messages":[]}"#);
+    let r = send(proxy, "POST", "/v1/chat/completions", None, body).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
+    let m = send(proxy, "GET", "/__edgeguard/metrics", None, Bytes::new()).await;
+    for line in [
+        "edgeguard_llm_dlp_findings_total{category=\"person\"} 1",
+        "edgeguard_llm_dlp_ner_scans_total{outcome=\"ok\"} 1",
+    ] {
+        assert!(m.body.lines().any(|l| l == line), "{line}: {}", m.body);
+    }
+}
+
 #[tokio::test]
 async fn dlp_blocks_inbound_request_with_secret() {
     let up = spawn_echo_body_upstream().await;
@@ -2764,6 +2794,76 @@ async fn dlp_reversible_masks_at_provider_and_unmasks_to_client() {
         "irreversible tag: {}",
         r.body
     );
+}
+
+/// A streamed answer whose email is split over two deltas, in every way eggrd can handle a stream:
+/// passed through event by event, or held whole.
+#[tokio::test]
+async fn dlp_catches_a_value_split_over_two_deltas() {
+    let first = b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"mail jane.d\"}}]}\n\n";
+    let second =
+        b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"oe@example.com now\"}}]}\n\ndata: [DONE]\n\n";
+    let up = spawn_chunked_upstream(Duration::ZERO, "text/event-stream", first, second).await;
+    for (mode, passthrough) in [
+        ("redact", true),
+        ("redact", false),
+        ("block", true),
+        ("block", false),
+        ("report", true),
+        ("report", false),
+    ] {
+        let mut cfg = dlp_cfg(format!("http://{up}"), mode);
+        cfg.llm.dlp.stream_redact = true;
+        cfg.validation.stream_passthrough = passthrough;
+        let proxy = spawn_proxy(cfg).await;
+        let body = Bytes::from_static(br#"{"model":"gpt-4o","stream":true,"messages":[]}"#);
+        let r = send(proxy, "POST", "/v1/chat/completions", None, body).await;
+        let case = format!("{mode}, passthrough {passthrough}: {}", r.body);
+        match mode {
+            "block" => assert_eq!(r.status, StatusCode::FORBIDDEN, "{case}"),
+            "redact" => {
+                assert!(r.body.contains("mail [REDACTED:email]"), "{case}");
+                assert!(!r.body.contains("oe@example.com"), "{case}");
+                assert!(r.body.ends_with("data: [DONE]\n\n"), "{case}");
+            }
+            _ => assert!(r.body.contains("oe@example.com now"), "{case}"),
+        }
+        let m = send(proxy, "GET", "/__edgeguard/metrics", None, Bytes::new()).await;
+        assert!(
+            m.body
+                .contains("edgeguard_llm_dlp_findings_total{category=\"email\"} 1"),
+            "{case}"
+        );
+    }
+}
+
+/// A stream held whole: a value split over its events and one whole in an event, after a letter, go
+/// together, and a number outside the text leaves the event JSON.
+#[tokio::test]
+async fn dlp_redacts_all_it_found_in_a_stream_held_whole() {
+    let first = b"data: {\"text\":\"done\"}\n\ndata: {\"text\":\"123-45-6789\"}\n\ndata: {\"text\":\" mail jane.d\"}\n\n";
+    let second = b"data: {\"text\":\"oe@example.com now\"}\n\ndata: IC\n\ndata: 880101145678\n\ndata: [DONE]\n\n";
+    let split = spawn_chunked_upstream(Duration::ZERO, "text/event-stream", first, second).await;
+    let number = b"data: {\"at\": 4111111111111111, \"text\":\"hi\"}\n\n";
+    let (a, b) = number.split_at(9);
+    let number = spawn_chunked_upstream(Duration::ZERO, "text/event-stream", a, b).await;
+    for up in [split, number] {
+        let mut cfg = dlp_cfg(format!("http://{up}"), "redact");
+        cfg.llm.dlp.national_ids = vec!["my_mykad".into()];
+        let proxy = spawn_proxy(cfg).await;
+        let body = Bytes::from_static(br#"{"model":"gpt-4o","messages":[]}"#);
+        let r = send(proxy, "POST", "/v1/chat/completions", None, body).await;
+        for value in ["123-45-6789", "oe@", "880101145678", "4111111111111111"] {
+            assert!(!r.body.contains(value), "{value}: {}", r.body);
+        }
+        for event in r.body.lines().filter_map(|l| l.strip_prefix("data: {")) {
+            let event = format!("{{{event}");
+            assert!(
+                serde_json::from_str::<serde_json::Value>(&event).is_ok(),
+                "{event}"
+            );
+        }
+    }
 }
 
 /// Reversible unmasking works on the **streamed** path too, reassembling a placeholder split across

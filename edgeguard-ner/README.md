@@ -3,7 +3,7 @@
 The optional **pure-Rust ONNX NER layer** for [EdgeGuard](https://crates.io/crates/eggrd)'s
 edge DLP (gateway L3). It runs a small token-classification (BIO) model to catch the PII
 entities regex can't — `person`, `address`, `org` — and returns spans with **byte offsets
-into the original text**, ready to splice into the same redaction pipeline as EdgeGuard's
+into the original text**, reading text of any length in overlapping windows, ready to splice into the same redaction pipeline as EdgeGuard's
 signature / gazetteer / entropy detectors.
 
 It exists as a **separate crate behind a feature** so that EdgeGuard's default build stays a
@@ -28,7 +28,7 @@ Alpha. The API below is small and stable; the model/tokenizer are supplied by yo
 
 ```toml
 [dependencies]
-edgeguard-ner = { version = "0.1", features = ["onnx"] }
+edgeguard-ner = { version = "0.2", features = ["onnx"] }
 ```
 
 Without the `onnx` feature the crate still compiles, but `NerEngine::load` returns an error —
@@ -43,6 +43,8 @@ let engine = NerEngine::load(NerConfig {
     // labels[class_id] -> BIO label, in the model's output-class order.
     labels: vec!["O".into(), "B-PER".into(), "I-PER".into(), "B-ORG".into(), "I-ORG".into()],
     max_seq_len: 256,
+    // Longer text is read in windows; past this many, the last ones (0 = no limit).
+    max_windows: 8,
 })?;
 
 for span in engine.scan("Contact Jane Doe at Acme Corp.") {
@@ -55,8 +57,17 @@ for span in engine.scan("Contact Jane Doe at Acme Corp.") {
 ### Contract
 
 - **`NerConfig`** — paths to the ONNX model + HF tokenizer, the per-class `labels` list in
-  model id order, and `max_seq_len` (longer inputs are truncated for the model; the tail still
-  falls to EdgeGuard's deterministic detectors).
+  model id order, `max_seq_len` (tokens per model run, special tokens included), and
+  `max_windows` (most model runs per scan; `0` = no limit).
+- **Windows** — text longer than one window is read in windows of `max_seq_len` tokens, each
+  overlapping the next by a quarter. A token keeps the prediction from the window where it sat
+  furthest from an edge, so an entity cut by one window's edge is read whole in the next. Past
+  `max_windows`, the **last** windows are read (in a chat request the newest message is last).
+  Any truncation or padding set in `tokenizer.json` is turned off at load, so it cannot hide the
+  tail. A model exported with a fixed sequence length gets each window padded to that length
+  (attention mask `0` on the padding), and the window is capped at it.
+- **`NerEngine::try_scan`** returns a `NerScan`: the spans plus `tokens`, `windows` and
+  `truncated`, or the model/tokenizer error.
 - **`NerSpan { label, start, end, score }`** — `start`/`end` are byte offsets into the original
   text; `label` is the entity core (`PER`, `ORG`, …); `score` is the winning class's softmax
   probability, so callers can threshold low-confidence spans.
@@ -69,8 +80,9 @@ tag always starts a new entity; `[CLS]`/`[SEP]`/padding tokens never become span
 
 ## Model
 
-Bring any token-classification ONNX export (DeBERTa / BERT-NER class; a GLiNER export works
-too) plus its HuggingFace `tokenizer.json`. The engine feeds `input_ids` + `attention_mask`
+Bring any token-classification (BIO) ONNX export (DeBERTa / BERT / XLM-R NER class) plus its
+HuggingFace `tokenizer.json`. Span-based models such as GLiNER take different inputs and are not
+supported. The engine feeds `input_ids` + `attention_mask`
 (and `token_type_ids` when the model has three inputs) in the conventional HF order.
 
 ## License

@@ -33,7 +33,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result};
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, Request, Uri};
 use tokio::sync::watch;
 use tracing::{info, warn};
@@ -59,6 +59,13 @@ pub struct Target {
     /// `check_host`: where its health check goes instead of the URL's host, as a URL writes it (an
     /// IPv6 address in brackets).
     pub check_host: Option<String>,
+}
+
+impl Target {
+    /// The connector this target is, for `connector://<name>`.
+    pub fn connector(&self) -> Option<&str> {
+        crate::connect::target_name(&self.base)
+    }
 }
 
 /// `balance`: how a pool picks among its targets in rotation.
@@ -183,6 +190,8 @@ pub enum CheckKind {
     Http,
     /// A TCP connection to the target's host and port.
     Tcp,
+    /// `grpc.health.v1.Health/Check` over HTTP/2, passing on `SERVING`.
+    Grpc,
 }
 
 /// How much of a check's answer `expect_body` looks through.
@@ -217,6 +226,8 @@ pub struct HealthCheck {
     pub port: Option<u16>,
     /// `scheme`: `"http"` or `"https"`, when not the target's own.
     pub scheme: Option<&'static str>,
+    /// `service`: what a gRPC check asks the health of; empty for the whole server.
+    pub service: String,
 }
 
 /// What a check's body must hold.
@@ -254,6 +265,16 @@ impl HealthCheck {
             CheckKind::Http => format!("{} {port}{}{over}", self.method, self.path),
             CheckKind::Tcp if port.is_empty() => "tcp".into(),
             CheckKind::Tcp => format!("tcp {port}"),
+            CheckKind::Grpc => {
+                let mut label = String::from("grpc");
+                if !port.is_empty() {
+                    label = format!("{label} {port}");
+                }
+                if !self.service.is_empty() {
+                    label = format!("{label} {:?}", self.service);
+                }
+                label + &over
+            }
         }
     }
 
@@ -386,6 +407,8 @@ pub struct Pool {
     pub targets: Vec<Target>,
     /// Built from `targets`: health is kept and acted on.
     managed: bool,
+    /// One of `targets` is a connector's: see [`Pool::readmit_connectors`].
+    connectors: bool,
     pub balance: Balance,
     /// Round-robin's turn: which target in rotation the next request starts from.
     turn: AtomicUsize,
@@ -401,6 +424,8 @@ pub struct Pool {
     /// What `balance = "hash"` hashes; `None` for any other balance.
     pub hash_on: Option<HashOn>,
     sticky: Option<Sticky>,
+    /// `protocol = "http2"`: requests go to the targets over HTTP/2.
+    pub http2: bool,
 }
 
 /// Why a target was ejected: the `reason` of `edgeguard_upstream_ejections_total`.
@@ -434,6 +459,7 @@ impl Pool {
             route: crate::metrics::DEFAULT_ROUTE.to_string(),
             targets: vec![target(base, false)],
             managed: false,
+            connectors: false,
             balance: Balance::Priority,
             turn: AtomicUsize::new(0),
             health_check: None,
@@ -444,6 +470,7 @@ impl Pool {
             eject_lock: Mutex::new(()),
             hash_on: None,
             sticky: None,
+            http2: false,
         }
     }
 
@@ -457,6 +484,13 @@ impl Pool {
             cfg.target.is_empty() || cfg.targets.is_empty(),
             "upstreams[] (path {path:?}) sets both target and targets: one upstream, or a pool"
         );
+        let http2 = match cfg.protocol.trim() {
+            "http1" => false,
+            "http2" => true,
+            other => anyhow::bail!(
+                "upstreams[] (path {path:?}) protocol = {other:?}: expected \"http1\" or \"http2\""
+            ),
+        };
         if cfg.targets.is_empty() {
             anyhow::ensure!(
                 !cfg.target.is_empty(),
@@ -487,8 +521,13 @@ impl Pool {
                     cfg.target
                 );
             }
+            anyhow::ensure!(
+                !(http2 && crate::connect::target_name(&cfg.target).is_some()),
+                "upstreams[] (path {path:?}): a connector:// target cannot take protocol = \"http2\""
+            );
             let mut single = Pool::single(&cfg.target);
             single.route = route.to_string();
+            single.http2 = http2;
             return Ok(single);
         }
         let balance = match cfg.balance.as_str() {
@@ -599,6 +638,17 @@ impl Pool {
             }
             targets.push(t);
         }
+        // A connector is checked by its tunnel, not by asking it for a path: a check sent another
+        // way would find nothing at connector://<name>.
+        if cfg.health_check != crate::config::HealthCheckCfg::default() {
+            if let Some(t) = targets.iter().find(|t| t.connector().is_some()) {
+                anyhow::bail!(
+                    "upstreams[] (path {path:?}) checks its targets' health, but {} is a \
+                     connector, which 0.8 does not check: drop health_check or the connector",
+                    t.label
+                );
+            }
+        }
         let duration = |name: &str, value: &str| -> Result<Duration> {
             let d = parse_duration(value)
                 .with_context(|| format!("upstreams[] (path {path:?}) {name} = {value:?}"))?;
@@ -612,11 +662,21 @@ impl Pool {
         let kind = match hc.kind.as_str() {
             "http" => CheckKind::Http,
             "tcp" => CheckKind::Tcp,
+            "grpc" => CheckKind::Grpc,
             other => anyhow::bail!(
-                "upstreams[] (path {path:?}) health_check.type = {other:?}: expected \"http\" or \
-                 \"tcp\""
+                "upstreams[] (path {path:?}) health_check.type = {other:?}: expected \"http\", \
+                 \"tcp\" or \"grpc\""
             ),
         };
+        anyhow::ensure!(
+            kind != CheckKind::Grpc || http2,
+            "upstreams[] (path {path:?}) health_check.type = \"grpc\" needs protocol = \"http2\": \
+             gRPC is spoken over HTTP/2"
+        );
+        anyhow::ensure!(
+            kind == CheckKind::Grpc || hc.service.is_empty(),
+            "upstreams[] (path {path:?}) health_check.service needs type = \"grpc\""
+        );
         // Settings only an HTTP check with a path uses.
         let http_only = [
             ("expect_body", !hc.expect_body.is_empty()),
@@ -625,6 +685,24 @@ impl Pool {
             ("headers", !hc.headers.is_empty()),
             ("scheme", !hc.scheme.is_empty()),
         ];
+        if kind == CheckKind::Grpc {
+            // A gRPC check asks a fixed method and reads its status: these would be ignored.
+            let set = [
+                ("path", !hc.path.is_empty()),
+                ("expect_status", hc.expect_status != "200-399"),
+                ("expect_body", !hc.expect_body.is_empty()),
+                ("expect_body_regex", !hc.expect_body_regex.is_empty()),
+                ("method", hc.method.trim() != "GET"),
+            ]
+            .into_iter()
+            .find(|(_, set)| *set);
+            if let Some((setting, _)) = set {
+                anyhow::bail!(
+                    "upstreams[] (path {path:?}) health_check.{setting} does nothing with type = \
+                     \"grpc\", which asks grpc.health.v1.Health/Check"
+                );
+            }
+        }
         if kind == CheckKind::Tcp {
             // A TCP check sends nothing and reads nothing: these would be ignored.
             let set = [
@@ -654,7 +732,7 @@ impl Pool {
             None
         } else {
             anyhow::ensure!(
-                kind == CheckKind::Tcp || hc.path.starts_with('/'),
+                kind != CheckKind::Http || hc.path.starts_with('/'),
                 "upstreams[] (path {path:?}) health_check.path must start with '/' (got {:?})",
                 hc.path
             );
@@ -703,6 +781,7 @@ impl Pool {
                     names.dedup();
                     names
                 },
+                service: hc.service.clone(),
             })
         };
         if let Some(t) = targets.iter().find(|t| t.check_host.is_some()) {
@@ -732,10 +811,16 @@ impl Pool {
             };
             (base, max)
         };
+        let connectors = targets.iter().any(|t| t.connector().is_some());
+        anyhow::ensure!(
+            !(http2 && connectors),
+            "upstreams[] (path {path:?}): a connector:// target cannot take protocol = \"http2\""
+        );
         Ok(Pool {
             route: route.to_string(),
             targets,
             managed: true,
+            connectors,
             balance,
             turn: AtomicUsize::new(0),
             health_check,
@@ -746,7 +831,58 @@ impl Pool {
             eject_lock: Mutex::new(()),
             hash_on,
             sticky,
+            http2,
         })
+    }
+
+    /// The connector this pool's only target is, when it is one.
+    pub fn sole_connector(&self) -> Option<&str> {
+        match self.targets.as_slice() {
+            [only] => only.connector(),
+            _ => None,
+        }
+    }
+
+    /// Put back in rotation each connector target ejected because its connector was away, once
+    /// `connected` says it is back. Nothing else would: no health check reaches a connector, and
+    /// waiting out `eject_for` (up to `eject_for_max` after ejections in a row) would leave the
+    /// requests with a `backup` that long. Away means the failure that ejected it found no open
+    /// connection for the connector ([`Pool::connector_failed`]), so one open now is a newer one.
+    /// Any other ejection stands: a connection that failed while open, or `5xx` answers (a
+    /// connection says nothing of the app behind it). Reads one atomic per connector target
+    /// unless one is out.
+    pub fn readmit_connectors(&self, connected: impl Fn(&str) -> bool) {
+        if !self.connectors {
+            return;
+        }
+        let mut now = None;
+        for target in &self.targets {
+            let Some(name) = target.connector() else {
+                continue;
+            };
+            let health = &target.health;
+            let until = health.ejected_until.load(Ordering::Acquire);
+            if until == 0
+                || until <= *now.get_or_insert_with(now_ms)
+                || health.ejected_reason() != Some(Ejection::ConnectError)
+                || !health.connector_away.load(Ordering::Relaxed)
+                || !connected(name)
+            {
+                continue;
+            }
+            // Only the first of the requests that find it back says so.
+            if health
+                .ejected_until
+                .compare_exchange(until, 0, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                info!(
+                    route = %self.route,
+                    upstream = %target.label,
+                    "connector connected again: its target is back in rotation"
+                );
+            }
+        }
     }
 
     /// The first target's base URL.
@@ -970,6 +1106,15 @@ impl Pool {
         );
     }
 
+    /// [`Pool::connect_failed`] for a connector's target, which notes whether the request found
+    /// no open connection for the connector (`away`): only then does [`Pool::readmit_connectors`]
+    /// take it back when the connector connects again.
+    pub(crate) fn connector_failed(&self, target: &Target, error: &str, away: bool) {
+        // Before the ejection it may cause, whose release of `ejected_until` publishes it.
+        target.health.connector_away.store(away, Ordering::Relaxed);
+        self.connect_failed(target, error);
+    }
+
     /// A request could not connect to `target`; `error` is why, for the log.
     pub(crate) fn connect_failed(&self, target: &Target, error: &str) {
         if !self.managed {
@@ -1083,6 +1228,7 @@ impl Pool {
             "route": self.route,
             "path": path,
             "pool": self.managed,
+            "protocol": if self.http2 { "http2" } else { "http1" },
             "targets": targets,
         });
         if self.managed {
@@ -1096,7 +1242,9 @@ impl Pool {
                 "type": match hc.kind {
                     CheckKind::Http => "http",
                     CheckKind::Tcp => "tcp",
+                    CheckKind::Grpc => "grpc",
                 },
+                "service": hc.service,
                 "path": hc.path,
                 "interval_s": hc.interval.as_secs_f64(),
                 "timeout_s": hc.timeout.as_secs_f64(),
@@ -1122,7 +1270,9 @@ impl Pool {
     /// Take over the health of the targets `old` shares with this pool, so a reload keeps it.
     /// Without active checks, a failed check's verdict is not kept: nothing would ever undo it.
     pub(crate) fn carry_health_from(&mut self, old: &Pool) {
-        if !(self.managed && old.managed) {
+        // A pool that changed protocol is a new data path: what HTTP/1.1 said of a target says
+        // nothing of HTTP/2 to it, and a check still in flight on the old one must not steer it.
+        if !(self.managed && old.managed) || self.http2 != old.http2 {
             return;
         }
         for t in &mut self.targets {
@@ -1298,6 +1448,11 @@ fn weighted_turn(tier: &[&Target], turn: usize) -> usize {
 
 /// An upstream URL: `http://` or `https://`, with a host.
 pub(crate) fn check_url(url: &str) -> Result<()> {
+    // `connector://<name>`: the connector of that name ([`crate::connect`]), nothing more.
+    if let Some(name) = crate::connect::target_name(url) {
+        return crate::connect::check_name(name)
+            .with_context(|| format!("{url:?}: connector://<name>, with no port, path or query"));
+    }
     // Errors name the URL without its credentials: they reach the startup error and `doctor`.
     let shown = crate::redact::userinfo(url);
     let uri: axum::http::Uri = url
@@ -1375,6 +1530,9 @@ pub struct TargetHealth {
     ejected_until: AtomicU64,
     /// The last ejection's [`Ejection`], as its discriminant; `0` before any.
     ejected_reason: AtomicU8,
+    /// A connector's target: its last failed connection found no open connection for the
+    /// connector ([`crate::connect::NotConnected`]). See [`Pool::readmit_connectors`].
+    connector_away: AtomicBool,
     /// Ejections so far, by [`Ejection::index`].
     ejections: [AtomicU64; 2],
     /// The next check is due at this [`now_ms`].
@@ -1402,6 +1560,7 @@ impl Default for TargetHealth {
             last_ejection_ms: AtomicU64::new(0),
             ejected_until: AtomicU64::new(0),
             ejected_reason: AtomicU8::new(0),
+            connector_away: AtomicBool::new(false),
             ejections: [AtomicU64::new(0), AtomicU64::new(0)],
             next_check: AtomicU64::new(0),
             checking: AtomicBool::new(false),
@@ -1561,6 +1720,7 @@ pub fn spawn_health_checks(
 ) -> tokio::task::JoinHandle<()> {
     let runtime = Arc::clone(&state.runtime);
     let client = state.client.clone();
+    let h2_client = state.h2_client.clone();
     let connector = state.connector.clone();
     tokio::spawn(async move {
         let mut shutdown = Some(shutdown);
@@ -1580,15 +1740,21 @@ pub fn spawn_health_checks(
                             // client would look it up by the address it dials and get the
                             // defaults. A target that is not `https://` has no TLS settings of
                             // its own, so a check over https to it takes those of where it dials.
+                            // A pool spoken to in HTTP/2 is checked in HTTP/2 too.
                             let checked_at = hc.base_for(target);
-                            let client = if checked_at != *target.base
-                                && target.base.starts_with("https://")
-                                && checked_at.starts_with("https://")
-                            {
-                                hyper_util::client::legacy::Client::builder(
+                            let client = if check_takes_target_tls(&target.base, &checked_at) {
+                                let connector = connector.with_tls_of(&target.base);
+                                let mut builder = hyper_util::client::legacy::Client::builder(
                                     hyper_util::rt::TokioExecutor::new(),
-                                )
-                                .build(connector.with_tls_of(&target.base))
+                                );
+                                if pool.http2 {
+                                    builder.http2_only(true);
+                                    builder.build(connector.http2())
+                                } else {
+                                    builder.build(connector)
+                                }
+                            } else if pool.http2 {
+                                h2_client.clone()
                             } else {
                                 client.clone()
                             };
@@ -1640,12 +1806,14 @@ async fn check(
     let what = match hc.kind {
         CheckKind::Http => format!("{at}{}", hc.path),
         CheckKind::Tcp => format!("tcp {at}"),
+        CheckKind::Grpc => format!("grpc {at}"),
     };
     let host = hc.host_header_for(&target, &base);
     let checking = async {
         match hc.kind {
             CheckKind::Http => check_http(&client, &base, host, &hc).await,
             CheckKind::Tcp => check_tcp(&base).await,
+            CheckKind::Grpc => check_grpc(&client, &base, host, &hc).await,
         }
     };
     let result = match tokio::time::timeout(hc.timeout, checking).await {
@@ -1747,6 +1915,152 @@ async fn check_http(
     }
 }
 
+/// The gRPC health protocol's method, as a path.
+const GRPC_HEALTH_CHECK: &str = "/grpc.health.v1.Health/Check";
+
+/// Ask `grpc.health.v1.Health/Check` for the check's `service`: the call must end with
+/// `grpc-status: 0` and answer `SERVING`. Anything else fails, `NOT_SERVING` included, and a
+/// server that does not know the service (`grpc-status: 5`) or the health protocol
+/// (`grpc-status: 12`) says so.
+async fn check_grpc(
+    client: &crate::proxy::UpstreamClient,
+    base: &str,
+    host: Option<HeaderValue>,
+    hc: &HealthCheck,
+) -> Result<String, String> {
+    use http_body_util::BodyExt;
+    let mut req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("{base}{GRPC_HEALTH_CHECK}"))
+        .body(Body::from(grpc_health_request(&hc.service)))
+        .map_err(|e| format!("not a valid URL: {e}"))?;
+    *req.headers_mut() = hc.headers.clone();
+    let headers = req.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/grpc"),
+    );
+    headers.insert(header::TE, HeaderValue::from_static("trailers"));
+    if let Some(host) = host {
+        headers.entry(header::HOST).or_insert(host);
+    }
+    let resp = client
+        .request(req)
+        .await
+        .map_err(|e| crate::upstream::error_chain(&e))?;
+    let status = resp.status().as_u16();
+    if status != 200 {
+        return Err(format!("answered HTTP {status}, not a gRPC answer"));
+    }
+    let (parts, body) = resp.into_parts();
+    let body = http_body_util::Limited::new(body, CHECK_BODY_LIMIT)
+        .collect()
+        .await
+        .map_err(|e| format!("the answer failed: {e}"))?;
+    // A call that fails at once may send its status in the headers alone ("Trailers-Only").
+    let trailers = body.trailers().cloned().unwrap_or_default();
+    let field = |name: &str| {
+        trailers
+            .get(name)
+            .or_else(|| parts.headers.get(name))
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned)
+    };
+    match field("grpc-status").as_deref() {
+        Some("0") => {}
+        Some(code) => {
+            let message = field("grpc-message").unwrap_or_default();
+            return Err(format!("grpc-status {code} {message}")
+                .trim_end()
+                .to_string());
+        }
+        None => return Err("the answer has no grpc-status".into()),
+    }
+    match grpc_serving_status(&body.to_bytes())? {
+        1 => Ok("SERVING".into()),
+        2 => Err("NOT_SERVING".into()),
+        3 => Err("SERVICE_UNKNOWN".into()),
+        0 => Err("UNKNOWN".into()),
+        other => Err(format!("status {other}")),
+    }
+}
+
+/// A `HealthCheckRequest { service }` as a gRPC message: the 5-byte prefix (not compressed, then
+/// the length) and the protobuf, field 1 as a string, left out when empty.
+fn grpc_health_request(service: &str) -> Bytes {
+    let mut message = Vec::new();
+    if !service.is_empty() {
+        message.push(0x0a);
+        put_varint(&mut message, service.len() as u64);
+        message.extend_from_slice(service.as_bytes());
+    }
+    let mut framed = Vec::with_capacity(5 + message.len());
+    framed.push(0);
+    framed.extend_from_slice(&(message.len() as u32).to_be_bytes());
+    framed.extend_from_slice(&message);
+    Bytes::from(framed)
+}
+
+fn put_varint(out: &mut Vec<u8>, mut n: u64) {
+    while n >= 0x80 {
+        out.push((n as u8) | 0x80);
+        n >>= 7;
+    }
+    out.push(n as u8);
+}
+
+fn take_varint(buf: &mut &[u8]) -> Option<u64> {
+    let mut n = 0u64;
+    for shift in (0..64).step_by(7) {
+        let (&byte, rest) = buf.split_first()?;
+        *buf = rest;
+        n |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Some(n);
+        }
+    }
+    None
+}
+
+/// The `status` of the one `HealthCheckResponse` in a gRPC answer's body: field 1, a varint.
+/// Fields it does not know are skipped, as protobuf asks; absent, it is `0` (`UNKNOWN`).
+fn grpc_serving_status(body: &[u8]) -> Result<u64, String> {
+    let bad = |why: &str| format!("not a HealthCheckResponse: {why}");
+    let [compressed, l0, l1, l2, l3, rest @ ..] = body else {
+        return Err(bad("no message"));
+    };
+    if *compressed != 0 {
+        return Err(bad("compressed, though none was asked for"));
+    }
+    let len = u32::from_be_bytes([*l0, *l1, *l2, *l3]) as usize;
+    let mut message = rest.get(..len).ok_or_else(|| bad("cut short"))?;
+    // A unary answer is one message: bytes after it mean a broken server or a broken hop.
+    if rest.len() > len {
+        return Err(bad("more than one message"));
+    }
+    let mut status = 0;
+    while !message.is_empty() {
+        let key = take_varint(&mut message).ok_or_else(|| bad("a broken field"))?;
+        match (key >> 3, key & 7) {
+            (1, 0) => status = take_varint(&mut message).ok_or_else(|| bad("a broken status"))?,
+            (_, 0) => {
+                take_varint(&mut message).ok_or_else(|| bad("a broken field"))?;
+            }
+            (_, 1) => message = message.get(8..).ok_or_else(|| bad("a broken field"))?,
+            (_, 2) => {
+                let n = take_varint(&mut message).ok_or_else(|| bad("a broken field"))?;
+                message = usize::try_from(n)
+                    .ok()
+                    .and_then(|n| message.get(n..))
+                    .ok_or_else(|| bad("a broken field"))?;
+            }
+            (_, 5) => message = message.get(4..).ok_or_else(|| bad("a broken field"))?,
+            _ => return Err(bad("a field of an unknown wire type")),
+        }
+    }
+    Ok(status)
+}
+
 /// Connect to the host and port of `base` (the target's, or its check port), and hang up.
 async fn check_tcp(base: &str) -> Result<String, String> {
     let (host, port) = host_port(base)?;
@@ -1754,6 +2068,13 @@ async fn check_tcp(base: &str) -> Result<String, String> {
         .await
         .map(|_| "connected".to_string())
         .map_err(|e| format!("connecting: {e}"))
+}
+
+/// Whether a health check of the target at `base`, sent to `checked_at`, needs a client with the
+/// target's own TLS settings: it goes elsewhere (another port or host) and both are `https://`,
+/// in any case (the scheme is case-insensitive, and [`rebase`] writes it in lower case).
+fn check_takes_target_tls(base: &str, checked_at: &str) -> bool {
+    checked_at != base && crate::outbound::is_https(base) && crate::outbound::is_https(checked_at)
 }
 
 /// `base` with its scheme, port and host replaced where given, credentials and path kept. The
@@ -1932,6 +2253,23 @@ mod tests {
         format!("{:#}", Pool::from_route(&cfg, "api").unwrap_err())
     }
 
+    /// An `https://` target's check that goes elsewhere keeps the target's TLS settings, whatever
+    /// the case of its scheme; one that goes to the target itself, or over plain http, does not.
+    #[test]
+    fn a_check_elsewhere_keeps_an_https_targets_tls_in_any_case() {
+        let to = |base: &str, port| rebase(base, None, Some(port), None).unwrap();
+        for base in ["https://api.internal", "HTTPS://api.internal"] {
+            assert!(check_takes_target_tls(base, &to(base, 9443)), "{base}");
+            assert!(!check_takes_target_tls(base, base), "{base}");
+        }
+        let plain = "http://api.internal";
+        assert!(!check_takes_target_tls(plain, &to(plain, 9443)));
+        let to_https = rebase(plain, Some("https"), None, None).unwrap();
+        assert!(
+            !check_takes_target_tls(plain, &to_https),
+            "it has no TLS settings of its own"
+        );
+    }
     #[test]
     fn a_pool_or_a_target_but_not_both_and_each_url_once() {
         let both = UpstreamRoute {
@@ -2374,6 +2712,45 @@ mod tests {
     }
 
     #[test]
+    fn a_connector_target_ejected_while_away_is_back_when_the_connector_is() {
+        let pool = five_xx_pool(&["connector://orders", "http://b:1"], &[], 1);
+        let (c, b) = (&pool.targets[0], &pool.targets[1]);
+        pool.connector_failed(c, "no connector is connected as \"orders\"", true);
+        pool.connect_failed(b, "refused");
+        pool.readmit_connectors(|_| false);
+        assert!(!c.health.is_in_rotation(), "still away: still out");
+        pool.readmit_connectors(|name| name == "orders");
+        assert!(c.health.is_in_rotation(), "connected again: back");
+        assert!(!b.health.is_in_rotation(), "only a connector's target");
+        assert_eq!(c.health.ejections(Ejection::ConnectError), 1);
+
+        // Failed while a connection was open (its TLS broke, say): no newer connection is implied
+        // by one being open now, so it waits out eject_for.
+        pool.connector_failed(c, "tls: bad record", false);
+        assert_eq!(c.health.ejected_reason(), Some(Ejection::ConnectError));
+        pool.readmit_connectors(|_| true);
+        assert!(!c.health.is_in_rotation(), "it was not away: it stays out");
+        // Away again, then back.
+        c.health.ejected_until.store(0, Ordering::Release);
+        pool.connector_failed(c, "no connector is connected as \"orders\"", true);
+        pool.readmit_connectors(|_| true);
+        assert!(c.health.is_in_rotation());
+
+        // Out for 5xx answers: a connection says nothing of the app, so it stays out.
+        pool.answered(b, 200);
+        pool.answered(c, 502);
+        assert_eq!(c.health.ejected_reason(), Some(Ejection::Http5xx));
+        pool.readmit_connectors(|_| true);
+        assert!(!c.health.is_in_rotation());
+
+        // A pool without a connector reads nothing.
+        let plain = five_xx_pool(&["http://a:1", "http://b:1"], &[], 1);
+        plain.connect_failed(&plain.targets[0], "refused");
+        plain.readmit_connectors(|_| panic!("asked about a connector it does not have"));
+        assert!(!plain.targets[0].health.is_in_rotation());
+    }
+
+    #[test]
     fn an_ejected_target_is_back_only_on_an_answer_below_500() {
         let pool = five_xx_pool(&["http://a:1", "http://b:1"], &[], 1);
         let (a, b) = (&pool.targets[0], &pool.targets[1]);
@@ -2604,6 +2981,7 @@ mod tests {
             header_names: Vec::new(),
             port: None,
             scheme: None,
+            service: String::new(),
         };
         let h = TargetHealth::default();
         assert_eq!(h.checked(false, &hc), None);
@@ -2649,6 +3027,24 @@ mod tests {
             "kept: still ejected"
         );
         assert!(Arc::ptr_eq(&new.targets[1].health, &old.targets[0].health));
+    }
+
+    #[test]
+    fn a_reload_that_changes_protocol_starts_health_over() {
+        let spoken = |protocol: &str| UpstreamRoute {
+            protocol: protocol.into(),
+            ..route(&["http://a:1", "http://b:1"])
+        };
+        let old = Pool::from_route(&spoken("http1"), "api").unwrap();
+        old.connect_failed(&old.targets[0], "refused");
+        let mut new = Pool::from_route(&spoken("http2"), "api").unwrap();
+        new.carry_health_from(&old);
+        assert!(new.targets[0].health.is_in_rotation());
+        assert!(!Arc::ptr_eq(&new.targets[0].health, &old.targets[0].health));
+        // The same protocol again keeps it, as any reload does.
+        let mut same = Pool::from_route(&spoken("http1"), "api").unwrap();
+        same.carry_health_from(&old);
+        assert!(!same.targets[0].health.is_in_rotation());
     }
 
     #[test]
@@ -3734,7 +4130,7 @@ mod tests {
             ..Default::default()
         }));
         assert!(
-            e.contains("health_check.type = \"udp\": expected \"http\" or \"tcp\""),
+            e.contains("health_check.type = \"udp\": expected \"http\", \"tcp\" or \"grpc\""),
             "{e}"
         );
         let e = err(with(HealthCheckCfg {
@@ -3771,5 +4167,169 @@ mod tests {
             ..route(&[])
         };
         assert!(err(single).contains("health_check needs a pool"));
+    }
+
+    fn grpc_route(protocol: &str, hc: HealthCheckCfg) -> UpstreamRoute {
+        UpstreamRoute {
+            path: "/".into(),
+            targets: vec!["http://a.test:50051".into(), "http://b.test:50051".into()],
+            protocol: protocol.into(),
+            health_check: hc,
+            ..UpstreamRoute::default()
+        }
+    }
+
+    fn grpc_check(service: &str) -> HealthCheckCfg {
+        HealthCheckCfg {
+            kind: "grpc".into(),
+            service: service.into(),
+            ..HealthCheckCfg::default()
+        }
+    }
+
+    #[test]
+    fn protocol_picks_http2_and_refuses_what_it_does_not_know() {
+        let pool = |p: &str| Pool::from_route(&grpc_route(p, HealthCheckCfg::default()), "r");
+        assert!(!pool("http1").unwrap().http2);
+        assert!(pool("http2").unwrap().http2);
+        let default = UpstreamRoute {
+            path: "/".into(),
+            target: "http://a.test".into(),
+            ..UpstreamRoute::default()
+        };
+        assert!(
+            !Pool::from_route(&default, "r").unwrap().http2,
+            "http1 by default"
+        );
+        let err = pool("h2").err().unwrap().to_string();
+        assert!(err.contains("expected \"http1\" or \"http2\""), "{err}");
+        let single = UpstreamRoute {
+            path: "/".into(),
+            target: "http://a.test:50051".into(),
+            protocol: "http2".into(),
+            ..UpstreamRoute::default()
+        };
+        assert!(Pool::from_route(&single, "r").unwrap().http2);
+        let connector = UpstreamRoute {
+            target: "connector://site-a".into(),
+            ..single
+        };
+        let err = Pool::from_route(&connector, "r").err().unwrap().to_string();
+        assert!(err.contains("connector:// target cannot take"), "{err}");
+    }
+
+    #[test]
+    fn a_grpc_check_needs_http2_and_takes_only_its_own_settings() {
+        let pool =
+            Pool::from_route(&grpc_route("http2", grpc_check("orders.v1.Orders")), "r").unwrap();
+        let hc = pool
+            .health_check
+            .as_ref()
+            .expect("a grpc check needs no path");
+        assert_eq!(hc.kind, CheckKind::Grpc);
+        assert_eq!(hc.label(), "grpc \"orders.v1.Orders\"");
+        let on_port = HealthCheckCfg {
+            port: 9000,
+            ..grpc_check("")
+        };
+        let pool = Pool::from_route(&grpc_route("http2", on_port), "r").unwrap();
+        assert_eq!(pool.health_check.as_ref().unwrap().label(), "grpc :9000");
+
+        let err = |protocol: &str, hc: HealthCheckCfg| {
+            Pool::from_route(&grpc_route(protocol, hc), "r")
+                .expect_err("refused")
+                .to_string()
+        };
+        assert!(err("http1", grpc_check("")).contains("needs protocol = \"http2\""));
+        for (setting, hc) in [
+            (
+                "path",
+                HealthCheckCfg {
+                    path: "/h".into(),
+                    ..grpc_check("")
+                },
+            ),
+            (
+                "expect_status",
+                HealthCheckCfg {
+                    expect_status: "200".into(),
+                    ..grpc_check("")
+                },
+            ),
+            (
+                "expect_body",
+                HealthCheckCfg {
+                    expect_body: "ok".into(),
+                    ..grpc_check("")
+                },
+            ),
+            (
+                "method",
+                HealthCheckCfg {
+                    method: "HEAD".into(),
+                    ..grpc_check("")
+                },
+            ),
+        ] {
+            let e = err("http2", hc);
+            assert!(
+                e.contains(&format!("health_check.{setting} does nothing")),
+                "{e}"
+            );
+        }
+        let http_with_service = HealthCheckCfg {
+            path: "/h".into(),
+            service: "x".into(),
+            ..HealthCheckCfg::default()
+        };
+        assert!(err("http2", http_with_service).contains("service needs type = \"grpc\""));
+    }
+
+    #[test]
+    fn grpc_health_messages_encode_and_decode() {
+        assert_eq!(&grpc_health_request("")[..], &[0, 0, 0, 0, 0]);
+        assert_eq!(
+            &grpc_health_request("ab")[..],
+            &[0, 0, 0, 0, 4, 0x0a, 2, b'a', b'b']
+        );
+        let long = "s".repeat(200);
+        let framed = grpc_health_request(&long);
+        assert_eq!(&framed[..8], &[0, 0, 0, 0, 203, 0x0a, 0xc8, 0x01]);
+
+        let answer = |message: &[u8]| {
+            let mut body = vec![0];
+            body.extend_from_slice(&(message.len() as u32).to_be_bytes());
+            body.extend_from_slice(message);
+            grpc_serving_status(&body)
+        };
+        assert_eq!(answer(&[0x08, 1]), Ok(1), "SERVING");
+        assert_eq!(answer(&[0x08, 2]), Ok(2), "NOT_SERVING");
+        assert_eq!(answer(&[]), Ok(0), "absent is UNKNOWN");
+        // Fields it does not know, of every wire type, are skipped.
+        assert_eq!(
+            answer(&[
+                0x10, 0x96, 0x01, 0x1a, 2, b'h', b'i', 0x25, 0, 0, 0, 0, 0x29, 0, 0, 0, 0, 0, 0, 0,
+                0, 0x08, 1
+            ]),
+            Ok(1)
+        );
+        assert!(answer(&[0x08]).is_err(), "a status cut short");
+        assert!(
+            answer(&[0x1a, 9, b'x']).is_err(),
+            "a field longer than the message"
+        );
+        assert!(
+            grpc_serving_status(&[0, 0, 0, 0, 9, 0x08]).is_err(),
+            "a message cut short"
+        );
+        assert!(
+            grpc_serving_status(&[1, 0, 0, 0, 2, 0x08, 1]).is_err(),
+            "compressed"
+        );
+        assert!(grpc_serving_status(&[]).is_err(), "no message");
+        assert!(
+            grpc_serving_status(&[0, 0, 0, 0, 2, 0x08, 1, 0xff]).is_err(),
+            "bytes after the message"
+        );
     }
 }

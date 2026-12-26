@@ -1,10 +1,13 @@
-# eggrd 0.7 in front of a pool that mixes on-prem and cloud targets, with mutual TLS to the cloud
-# target, an egress proxy for everything the edge calls itself, and ACME through that proxy.
-# Passes `edgeguard doctor` with 0 errors on 0.7.0 (with the PKI files in /pki).
+# eggrd in front of a pool that mixes on-prem and cloud targets, with mutual TLS to the cloud
+# target, an egress proxy for everything the edge calls itself, and ACME through that proxy. It
+# uses 0.7 features only; the reference runs it on 0.8 (a build of the tree, as the proxy needs).
+# Passes `edgeguard doctor` with 0 errors on 0.7.0 and on a 0.8 build of the tree (with the PKI
+# files in /pki).
 #
 # Names (all placeholders): onprem-a / onprem-b.example.internal on the local network, plain HTTP;
 # cloud.example.internal, TLS with a client certificate required; its management interface as
-# cloud-mgmt.example.internal; the egress proxy egress:3128; the ACME CA (Pebble, in the test).
+# cloud-mgmt.example.internal; the egress proxy egress:3128 (a second eggrd, in egress mode:
+# ../egress/edgeguard.toml); the ACME CA (Pebble, in the test).
 
 [server]
 port = 443

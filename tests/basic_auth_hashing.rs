@@ -81,7 +81,7 @@ async fn get(client: &reqwest::Client, edge: SocketAddr, password: Option<&str>)
 
 /// How long one wrong password takes to refuse here, alone: one hash.
 async fn one_hash(edge: SocketAddr) -> Duration {
-    let answer = get(&reqwest::Client::new(), edge, Some("warm-up")).await;
+    let answer = get(&edgeguard::tls::reqwest_client(), edge, Some("warm-up")).await;
     assert_eq!(answer.status, 401);
     answer.took
 }
@@ -100,7 +100,7 @@ async fn health_stays_fast_while_passwords_are_hashed() {
         .map(|client| {
             let stop = Arc::clone(&stop);
             tokio::spawn(async move {
-                let http = reqwest::Client::new();
+                let http = edgeguard::tls::reqwest_client();
                 let mut hashed = 0;
                 for guess in 0.. {
                     if stop.load(Ordering::Relaxed) {
@@ -121,7 +121,7 @@ async fn health_stays_fast_while_passwords_are_hashed() {
 
     // Let the hashes get going, then time health checks among them.
     tokio::time::sleep(hash / 2).await;
-    let http = reqwest::Client::new();
+    let http = edgeguard::tls::reqwest_client();
     let mut worst = Duration::ZERO;
     for _ in 0..10 {
         let started = Instant::now();
@@ -158,7 +158,7 @@ async fn a_password_past_the_slots_is_answered_503_at_once() {
 
     // Six different wrong passwords at once, with one slot: one is hashed, the rest are not. The
     // clients are built first, since building one (its TLS roots) costs more than a 503 should.
-    let clients: Vec<_> = (0..6).map(|_| reqwest::Client::new()).collect();
+    let clients: Vec<_> = (0..6).map(|_| edgeguard::tls::reqwest_client()).collect();
     let burst: Vec<_> = clients
         .into_iter()
         .enumerate()
@@ -225,7 +225,9 @@ async fn a_page_of_requests_with_one_password_all_get_in_on_one_hash() {
 
     let page: Vec<_> = (0..30)
         .map(|_| {
-            tokio::spawn(async move { get(&reqwest::Client::new(), edge, Some("hunter2")).await })
+            tokio::spawn(async move {
+                get(&edgeguard::tls::reqwest_client(), edge, Some("hunter2")).await
+            })
         })
         .collect();
     for request in page {
@@ -233,7 +235,7 @@ async fn a_page_of_requests_with_one_password_all_get_in_on_one_hash() {
     }
 
     // Remembered: the next request is not hashed again.
-    let again = get(&reqwest::Client::new(), edge, Some("hunter2")).await;
+    let again = get(&edgeguard::tls::reqwest_client(), edge, Some("hunter2")).await;
     assert_eq!(again.status, 200);
     assert!(
         again.took < hash / 4,
@@ -241,9 +243,14 @@ async fn a_page_of_requests_with_one_password_all_get_in_on_one_hash() {
         again.took
     );
     // Without credentials, or with the wrong ones, still refused.
-    assert_eq!(get(&reqwest::Client::new(), edge, None).await.status, 401);
     assert_eq!(
-        get(&reqwest::Client::new(), edge, Some("hunter3"))
+        get(&edgeguard::tls::reqwest_client(), edge, None)
+            .await
+            .status,
+        401
+    );
+    assert_eq!(
+        get(&edgeguard::tls::reqwest_client(), edge, Some("hunter3"))
             .await
             .status,
         401

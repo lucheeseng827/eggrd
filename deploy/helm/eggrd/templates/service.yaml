@@ -1,0 +1,30 @@
+# The public Service: the world's ports to the pod's. Never the admin port.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "eggrd.fullname" . }}
+  labels:
+    {{- include "eggrd.labels" . | nindent 4 }}
+  {{- with .Values.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.service.type }}
+  {{- with .Values.service.loadBalancerClass }}
+  loadBalancerClass: {{ . }}
+  {{- end }}
+  {{- with .Values.service.externalTrafficPolicy }}
+  externalTrafficPolicy: {{ . }}
+  {{- end }}
+  {{- with .Values.service.loadBalancerSourceRanges }}
+  loadBalancerSourceRanges:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  selector:
+    {{- include "eggrd.selectorLabels" . | nindent 4 }}
+  ports:
+    - { name: https, port: {{ int .Values.service.ports.https }}, targetPort: https, protocol: TCP }
+    {{- if include "eggrd.redirect" . }}
+    - { name: http, port: {{ int .Values.service.ports.http }}, targetPort: http, protocol: TCP }
+    {{- end }}

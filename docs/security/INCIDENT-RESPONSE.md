@@ -262,8 +262,8 @@ Lockdown (only known ranges may connect, for SEV1 on an internal tool):
 [access]
 allow = ["192.0.2.0/24", "10.20.0.0/16"]
 ```
-Refused requests are `403` with `outcome: ip_denied` (counted as `other` in
-`edgeguard_requests_total` in 0.7). The list keys on the resolved client address, so it is only as
+Refused requests are `403` with `outcome: ip_denied`, and
+`edgeguard_requests_total{outcome="ip_denied"}` from 0.8.0 (`other` in 0.7). The list keys on the resolved client address, so it is only as
 good as EG-HARD-040/041/044. Build the list from the log ("deny-list candidates" query).
 
 **No automatic ban in 0.7.** For a ban that follows the attacker: a fail2ban-style job that runs the
@@ -571,13 +571,29 @@ whether it stays.
 used, with more `bytes_out`; a secret-scanning alert; the key found in a public repository.
 
 **Contain.**
-1. API key: remove it from `EDGEGUARD_API_KEYS_FILE`, touch `edgeguard.toml` (0.21 s); issue the
-   client a new one. The access log names it as `apikey:<16 hex>`, a 64-bit hash of the key. To get
-   the leaked key's id: put that key in a staging edge's `EDGEGUARD_API_KEYS_FILE` (an edge that
-   does not hold the key answers 401 and logs no principal), send one request with it, and read
-   `principal` from the record. Measured: the same key gave the same id on 0.7.0-rc.1, 0.7.0 and a
-   rebuild of main with a newer Rust toolchain (rustc 1.99.1); 0.5 does not log principals at all.
-   Prefer a staging edge on the version the incident ran (EG-HARD-104).
+1. API key: remove or replace it where it is actually set: `auth.api_keys` in `edgeguard.toml`;
+   `EDGEGUARD_API_KEYS` or `EDGEGUARD_API_KEYS_FILE`; `EDGEGUARD_NAMED_API_KEYS` or
+   `EDGEGUARD_NAMED_API_KEYS_FILE`; in managed mode, the control plane's policy (a pushed
+   `[auth]` replaces all of the edge's own). For a key in the environment, change the variable or
+   file, then touch `edgeguard.toml` (0.21 s): the key file alone triggers no reload.
+   - **With `egress.auth = "basic"`, a key that has an `[[egress.principal]]` entry**
+     (`apikey:<name>`, or `apikey:<16 hex>` for an unnamed key): remove the key and its entry in
+     the same change, or replace the secret under the same name and keep the entry. Removing
+     only the key leaves an entry that names no key, and eggrd refuses that config: the reload
+     fails, the running config is kept, and **the leaked key stays live**.
+   - Containment is done only once the change is confirmed in force: `config reloaded` in the
+     log, not `config reload failed; keeping previous config` (or `doctor` on the new config
+     reports 0 errors; a key revoked in the control plane's policy arrives at the edge's next
+     pull), and then a request with the old key is refused (401, or 407 on the egress listener).
+
+   Issue the client a new key. Keep a key's name only when replacing its compromised secret with
+   a new one (change `key`, keep `name`); otherwise remove both. The access log names
+   it as `apikey:<name>` for a named key, else `apikey:<16 hex>`. On a version with named keys the
+   16 hex are the first 8 bytes of the key's SHA-256: `printf %s "$KEY" | sha256sum | cut -c1-16`.
+   On an earlier one they were a 64-bit `DefaultHasher` value: to get that id, put the key in a
+   staging edge of the version the incident ran (in `EDGEGUARD_API_KEYS_FILE`; an edge that does
+   not hold the key answers 401 and logs no principal), send one request with it, and read
+   `principal` from the record. 0.5 does not log principals at all (EG-HARD-104).
 2. JWT HS256 secret: a new secret in `EDGEGUARD_JWT_SECRET_FILE`, then touch `edgeguard.toml` (0.25 s); every token is invalid, clients must re-authenticate.
    Asymmetric keys: rotate at the IdP and publish the new JWKS; eggrd picks it up within
    `jwks_cache_secs`, or at once on a config reload.

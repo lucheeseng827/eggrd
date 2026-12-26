@@ -1,0 +1,15 @@
+# Egress mode on: two replicas behind one egress Service, for the k3s pod network's workloads, a
+# few listed destinations (one by address, on its own ports), and a parent-less, credential-less
+# proxy. With ci/default.yaml's TLS and WAF.
+upstream: http://web.app.svc.cluster.local:8080
+replicaCount: 2
+egress:
+  enabled: true
+  sources: ["10.42.0.0/16"]
+  allow:
+    - { host: ".pypi.org" }
+    - { host: "files.pythonhosted.org" }
+    - { host: "*.github.com", ports: [443] }
+    - { cidr: "203.0.113.0/24", ports: [443, 8443] }
+  maxTunnels: 1024
+  idleTimeout: "2m"

@@ -30,8 +30,8 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, Result};
 use argon2::password_hash::{Output, SaltString};
 use argon2::{Argon2, PasswordHash, PasswordVerifier};
-use ring::hmac;
-use ring::rand::{SecureRandom, SystemRandom};
+use aws_lc_rs::hmac;
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use tokio::sync::{watch, Semaphore};
 
 /// How long a password that checked out is believed without hashing it again.
@@ -58,7 +58,10 @@ pub enum Check {
 /// A credential's digest: what the cache and the in-flight checks are keyed by.
 type Tag = [u8; 32];
 
-/// The Basic-auth password checks of one runtime (one config); see the module docs.
+/// The Basic-auth password checks of one runtime (one config); see the module docs. The reverse
+/// proxy's Basic auth and the egress listener's `Proxy-Authorization` each have their own, so a
+/// flood on one never takes the other's slots.
+#[derive(Clone)]
 pub struct PasswordChecks {
     inner: Arc<Inner>,
 }

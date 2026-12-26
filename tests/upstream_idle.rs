@@ -71,14 +71,15 @@ async fn get(edge: SocketAddr) {
 #[tokio::test]
 async fn an_idle_upstream_connection_is_closed_after_the_idle_timeout() {
     let (up, ports) = upstream().await;
-    let edge = edge(up, "400ms").await;
+    // A timeout well clear of the back-to-back gap, so a slow runner does not expire it between.
+    let edge = edge(up, "1500ms").await;
     get(edge).await;
     // Back to back, the pooled connection is reused...
     tokio::time::sleep(Duration::from_millis(100)).await;
     get(edge).await;
     assert_eq!(ports.lock().unwrap().len(), 1, "one connection while busy");
     // ...and once idle past the timeout, it is gone: the next request dials again.
-    tokio::time::sleep(Duration::from_millis(900)).await;
+    tokio::time::sleep(Duration::from_millis(2500)).await;
     get(edge).await;
     assert_eq!(
         ports.lock().unwrap().len(),

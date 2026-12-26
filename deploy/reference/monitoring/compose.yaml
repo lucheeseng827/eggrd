@@ -1,5 +1,5 @@
-# eggrd 0.7 reference: Prometheus + Grafana with monitoring bundle 1.6.2 (../../../monitoring),
-# plus this setup's dashboard and alerts for the 0.7 listener series, against a live 0.7.0 edge
+# eggrd 0.7 reference: Prometheus + Grafana with the monitoring bundle (../../../monitoring),
+# plus this setup's dashboard and alert for the 0.7 listener series, against a live 0.7.0 edge
 # with traffic. See README.md; ./smoke.sh runs and checks it.
 #
 # To monitor your own edges, keep prometheus + grafana and point prometheus/prometheus.yml at

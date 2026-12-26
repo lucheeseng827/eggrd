@@ -35,7 +35,7 @@ impl AlertRuntime {
         let client = if enabled {
             crate::outbound::builder(&cfg.outbound, "alerts", cfg.webhook_url.trim())?.0
         } else {
-            reqwest::Client::builder()
+            crate::tls::reqwest_builder()
         }
         .timeout(Duration::from_millis(cfg.timeout_ms.max(1)))
         .build()

@@ -1,0 +1,60 @@
+# EKS behind an AWS Application Load Balancer, made by the AWS Load Balancer Controller from the
+# chart's Ingress: the ALB terminates the client's TLS and redirects :80 itself, appends the
+# client to X-Forwarded-For (eggrd takes the entry one from the right, the ALB's view), and sends
+# to the pods over HTTPS. The settings of deploy/reference/aws-alb (append mode), as values.
+#
+#   helm install eggrd deploy/helm/eggrd -f deploy/helm/eggrd/examples/aws-alb.yaml \
+#     --set upstream=http://web.app.svc.cluster.local:8080
+#
+# Set the ALB's subnets' CIDRs (trustedForwarders, the NetworkPolicy) and its ACM certificate.
+allowedHosts: ["app.example.com"]
+
+ports:
+  # The ALB redirects :80 itself.
+  http: 0
+
+tls:
+  # The ALB does not verify its targets' certificates; a real one from a Secret works as well.
+  mode: selfSigned
+
+forwarding:
+  trustForwardedFor: true
+  hops: 1
+  # The ALB's subnets: X-Forwarded-For is believed only on connections from them.
+  trustedForwarders: ["10.0.0.0/24", "10.0.1.0/24"]
+
+ingress:
+  enabled: true
+  className: alb
+  annotations:
+    alb.ingress.kubernetes.io/scheme: internet-facing
+    alb.ingress.kubernetes.io/target-type: ip
+    alb.ingress.kubernetes.io/listen-ports: '[{"HTTP":80},{"HTTPS":443}]'
+    alb.ingress.kubernetes.io/ssl-redirect: "443"
+    alb.ingress.kubernetes.io/certificate-arn: arn:aws:acm:us-east-1:111122223333:certificate/00000000-0000-0000-0000-000000000000
+    alb.ingress.kubernetes.io/ssl-policy: ELBSecurityPolicy-TLS13-1-2-2021-06
+    alb.ingress.kubernetes.io/backend-protocol: HTTPS
+    # /ready on the admin port, over HTTP: 503 from the moment a pod drains.
+    alb.ingress.kubernetes.io/healthcheck-protocol: HTTP
+    alb.ingress.kubernetes.io/healthcheck-port: "9090"
+    alb.ingress.kubernetes.io/healthcheck-path: /__edgeguard/ready
+    alb.ingress.kubernetes.io/target-group-attributes: deregistration_delay.timeout_seconds=30
+    alb.ingress.kubernetes.io/load-balancer-attributes: routing.http.xff_header_processing.mode=append,routing.http.drop_invalid_header_fields.enabled=true
+  hosts:
+    - host: app.example.com
+      paths: ["/"]
+
+drain:
+  delaySeconds: 25
+  timeoutSeconds: 25
+  marginSeconds: 10
+
+networkPolicy:
+  enabled: true
+  ingressFrom:
+    - ipBlock: { cidr: 10.0.0.0/24 }
+    - ipBlock: { cidr: 10.0.1.0/24 }
+  adminFrom:
+    - ipBlock: { cidr: 10.0.0.0/24 }
+    - ipBlock: { cidr: 10.0.1.0/24 }
+    - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: monitoring } }

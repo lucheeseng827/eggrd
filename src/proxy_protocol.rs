@@ -11,6 +11,13 @@
 //! with one is refused: it is a client choosing its own address. One that does not is served as
 //! it is, so health checks and other direct callers keep working. Only the bytes needed to tell
 //! are read, and a connection without a header gets them back untouched.
+//!
+//! A v2 header may carry TLVs after the addresses. Two are read, and attached to each of the
+//! connection's requests as a [`ProxyTlvs`] extension and the access line's `proxy` field:
+//! `PP2_TYPE_SSL` (a TLS-terminating balancer saying how the client connected, and whether its
+//! certificate verified) and AWS's VPC endpoint id (`PP2_TYPE_AWS`, subtype
+//! `PP2_SUBTYPE_AWS_VPCE_ID`: the PrivateLink endpoint the connection came through). The rest are
+//! skipped.
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -101,6 +108,50 @@ pub struct Accepted {
     pub outcome: Outcome,
     pub client: SocketAddr,
     pub rest: Vec<u8>,
+    /// What the header's TLVs said, when it named a client and said anything this edge reads.
+    /// Only the public listener passes it on to requests; the redirect and admin listeners
+    /// read the client's address alone.
+    pub tlvs: Option<std::sync::Arc<ProxyTlvs>>,
+}
+
+/// What a trusted balancer's PROXY v2 TLVs said about the client's connection to it. Attached to
+/// every request on the connection as an extension, and logged as the access line's `proxy`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProxyTlvs {
+    /// `PP2_TYPE_SSL` (`0x20`): how the client connected to the balancer, which terminated TLS.
+    pub ssl: Option<ProxySsl>,
+    /// `PP2_TYPE_AWS` (`0xEA`) with `PP2_SUBTYPE_AWS_VPCE_ID` (`0x01`): the VPC endpoint the
+    /// connection reached an NLB through, e.g. `vpce-0123456789abcdef0`.
+    pub aws_vpce_id: Option<String>,
+}
+
+impl ProxyTlvs {
+    fn is_empty(&self) -> bool {
+        self.ssl.is_none() && self.aws_vpce_id.is_none()
+    }
+}
+
+/// `PP2_TYPE_SSL`'s value: its `client` flags, its `verify` result, and the sub-TLVs a balancer
+/// sends with them (each `None` when not sent).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProxySsl {
+    /// `PP2_CLIENT_SSL`: the client connected over TLS.
+    pub tls: bool,
+    /// `PP2_CLIENT_CERT_CONN` or `PP2_CLIENT_CERT_SESS`: it presented a certificate, on this
+    /// connection or the TLS session it resumed.
+    pub client_cert: bool,
+    /// The balancer verified that certificate: one was presented and `verify` is `0`.
+    pub verified: bool,
+    /// `PP2_SUBTYPE_SSL_VERSION`, e.g. `TLSv1.3`.
+    pub version: Option<String>,
+    /// `PP2_SUBTYPE_SSL_CN`: the client certificate's subject common name.
+    pub cn: Option<String>,
+    /// `PP2_SUBTYPE_SSL_CIPHER`, e.g. `TLS_AES_128_GCM_SHA256`.
+    pub cipher: Option<String>,
+    /// `PP2_SUBTYPE_SSL_SIG_ALG`: the certificate's signature algorithm.
+    pub sig_alg: Option<String>,
+    /// `PP2_SUBTYPE_SSL_KEY_ALG`: the certificate's key algorithm.
+    pub key_alg: Option<String>,
 }
 
 impl ProxyProtocol {
@@ -162,6 +213,7 @@ impl ProxyProtocol {
             outcome,
             client: peer,
             rest: Vec::new(),
+            tlvs: None,
         };
         Ok(match header {
             Header::None => Accepted {
@@ -172,6 +224,7 @@ impl ProxyProtocol {
                 },
                 client: peer,
                 rest,
+                tlvs: None,
             },
             _ if !trusted => refuse(Outcome::Untrusted),
             Header::Invalid(_) => refuse(Outcome::Invalid),
@@ -179,11 +232,13 @@ impl ProxyProtocol {
                 outcome: Outcome::Local,
                 client: peer,
                 rest,
+                tlvs: None,
             },
-            Header::Proxy(client) => Accepted {
+            Header::Proxy(client, tlvs) => Accepted {
                 outcome: Outcome::Proxied,
                 client,
                 rest,
+                tlvs: (!tlvs.is_empty()).then(|| std::sync::Arc::new(tlvs)),
             },
         })
     }
@@ -216,8 +271,8 @@ pub(crate) enum Header {
     None,
     /// A header naming no client.
     Local,
-    /// A header naming this client.
-    Proxy(SocketAddr),
+    /// A header naming this client, with what its TLVs said (always empty from v1).
+    Proxy(SocketAddr, ProxyTlvs),
     /// A header, or the start of one, that does not parse.
     Invalid(&'static str),
 }
@@ -314,7 +369,7 @@ fn parse_v1(buf: &[u8]) -> Parse {
         [proto @ ("TCP4" | "TCP6"), src, _dst, sport, _dport] => {
             match (src.parse::<IpAddr>(), sport.parse::<u16>()) {
                 (Ok(ip), Ok(port)) if ip.is_ipv4() == (*proto == "TCP4") => {
-                    Header::Proxy(SocketAddr::new(ip, port))
+                    Header::Proxy(SocketAddr::new(ip, port), ProxyTlvs::default())
                 }
                 _ => Header::Invalid("a v1 header with a bad address or port"),
             }
@@ -325,7 +380,7 @@ fn parse_v1(buf: &[u8]) -> Parse {
 }
 
 /// The 16-byte v2 preamble — signature, version and command, family and transport, length — then
-/// the addresses and any TLVs, which are skipped.
+/// the addresses and any TLVs, of which [`parse_tlvs`] reads those this edge uses.
 fn parse_v2(buf: &[u8]) -> Parse {
     let len = usize::from(u16::from_be_bytes([buf[14], buf[15]]));
     let used = 16 + len;
@@ -346,19 +401,24 @@ fn parse_v2(buf: &[u8]) -> Parse {
         // PROXY over AF_INET: src, dst, sport, dport.
         (1, 1) if addrs.len() >= 12 => {
             let ip = Ipv4Addr::new(addrs[0], addrs[1], addrs[2], addrs[3]);
-            Header::Proxy(SocketAddr::new(
-                IpAddr::V4(ip),
-                u16::from_be_bytes([addrs[8], addrs[9]]),
-            ))
+            let client = SocketAddr::new(IpAddr::V4(ip), u16::from_be_bytes([addrs[8], addrs[9]]));
+            match parse_tlvs(&addrs[12..]) {
+                Ok(tlvs) => Header::Proxy(client, tlvs),
+                Err(why) => Header::Invalid(why),
+            }
         }
         // AF_INET6.
         (1, 2) if addrs.len() >= 36 => {
             let mut octets = [0u8; 16];
             octets.copy_from_slice(&addrs[..16]);
-            Header::Proxy(SocketAddr::new(
+            let client = SocketAddr::new(
                 IpAddr::V6(Ipv6Addr::from(octets)),
                 u16::from_be_bytes([addrs[32], addrs[33]]),
-            ))
+            );
+            match parse_tlvs(&addrs[36..]) {
+                Ok(tlvs) => Header::Proxy(client, tlvs),
+                Err(why) => Header::Invalid(why),
+            }
         }
         // AF_UNSPEC or AF_UNIX: no address this edge could use; the connection's own stands.
         (1, 0 | 3) => Header::Local,
@@ -366,6 +426,77 @@ fn parse_v2(buf: &[u8]) -> Parse {
         _ => Header::Invalid("a v2 header with an unknown command or family"),
     };
     Parse::Done(header, used)
+}
+
+/// The longest text value kept from a TLV (a common name, a cipher, a VPC endpoint id); longer
+/// ones are cut, so a balancer cannot grow every access record.
+const MAX_TLV_TEXT: usize = 256;
+/// `PP2_TYPE_SSL`.
+const PP2_TYPE_SSL: u8 = 0x20;
+/// `PP2_TYPE_AWS`, and its VPC endpoint id subtype.
+const PP2_TYPE_AWS: u8 = 0xea;
+const PP2_SUBTYPE_AWS_VPCE_ID: u8 = 0x01;
+
+/// Split `buf` into TLVs: a type byte, a 2-byte length, then that many bytes. One that runs past
+/// the end is an error: the header is not what its sender meant.
+fn tlvs(mut buf: &[u8]) -> Result<Vec<(u8, &[u8])>, &'static str> {
+    let mut out = Vec::new();
+    while !buf.is_empty() {
+        let [kind, l0, l1, rest @ ..] = buf else {
+            return Err("a v2 TLV cut short");
+        };
+        let len = usize::from(u16::from_be_bytes([*l0, *l1]));
+        let value = rest
+            .get(..len)
+            .ok_or("a v2 TLV that runs past the header")?;
+        out.push((*kind, value));
+        buf = &rest[len..];
+    }
+    Ok(out)
+}
+
+/// The TLVs after a v2 header's addresses: `PP2_TYPE_SSL` and AWS's VPC endpoint id are read,
+/// the first of each counting; any other is skipped. A text value is cut to `MAX_TLV_TEXT`
+/// bytes: each is copied into every access record of the connection, and a TLV may be 64 KiB.
+fn parse_tlvs(buf: &[u8]) -> Result<ProxyTlvs, &'static str> {
+    let text = |v: &[u8]| String::from_utf8_lossy(&v[..v.len().min(MAX_TLV_TEXT)]).into_owned();
+    let mut out = ProxyTlvs::default();
+    for (kind, value) in tlvs(buf)? {
+        match kind {
+            PP2_TYPE_SSL if out.ssl.is_none() => {
+                let [client, v0, v1, v2, v3, subs @ ..] = value else {
+                    return Err("a v2 SSL TLV shorter than its flags");
+                };
+                let verify = u32::from_be_bytes([*v0, *v1, *v2, *v3]);
+                let client_cert = client & 0x06 != 0;
+                let mut ssl = ProxySsl {
+                    tls: client & 0x01 != 0,
+                    client_cert,
+                    verified: client_cert && verify == 0,
+                    ..ProxySsl::default()
+                };
+                for (sub, v) in tlvs(subs).map_err(|_| "a v2 SSL sub-TLV that runs past it")? {
+                    let slot = match sub {
+                        0x21 => &mut ssl.version,
+                        0x22 => &mut ssl.cn,
+                        0x23 => &mut ssl.cipher,
+                        0x24 => &mut ssl.sig_alg,
+                        0x25 => &mut ssl.key_alg,
+                        _ => continue,
+                    };
+                    slot.get_or_insert_with(|| text(v));
+                }
+                out.ssl = Some(ssl);
+            }
+            PP2_TYPE_AWS if out.aws_vpce_id.is_none() => {
+                if let [PP2_SUBTYPE_AWS_VPCE_ID, id @ ..] = value {
+                    out.aws_vpce_id = Some(text(id));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -418,10 +549,16 @@ mod tests {
     async fn v1_headers() {
         let (h, rest) =
             read(b"PROXY TCP4 203.0.113.7 10.0.0.1 51234 443\r\nGET / HTTP/1.1\r\n").await;
-        assert_eq!(h, Header::Proxy("203.0.113.7:51234".parse().unwrap()));
+        assert_eq!(
+            h,
+            Header::Proxy("203.0.113.7:51234".parse().unwrap(), ProxyTlvs::default())
+        );
         assert_eq!(rest, b"GET / HTTP/1.1\r\n", "what follows is replayed");
         let (h, _) = read(b"PROXY TCP6 2001:db8::7 2001:db8::1 51234 443\r\n").await;
-        assert_eq!(h, Header::Proxy("[2001:db8::7]:51234".parse().unwrap()));
+        assert_eq!(
+            h,
+            Header::Proxy("[2001:db8::7]:51234".parse().unwrap(), ProxyTlvs::default())
+        );
         assert_eq!(read(b"PROXY UNKNOWN\r\n").await.0, Header::Local);
         for bad in [
             &b"PROXY TCP4 2001:db8::7 10.0.0.1 1 2\r\n"[..],
@@ -444,7 +581,10 @@ mod tests {
         let mut bytes = v2(1, 1, &inet([203, 0, 113, 7], 51234));
         bytes.extend_from_slice(b"\x16\x03\x01");
         let (h, rest) = read(&bytes).await;
-        assert_eq!(h, Header::Proxy("203.0.113.7:51234".parse().unwrap()));
+        assert_eq!(
+            h,
+            Header::Proxy("203.0.113.7:51234".parse().unwrap(), ProxyTlvs::default())
+        );
         assert_eq!(rest, b"\x16\x03\x01");
 
         let mut six = [0u8; 36];
@@ -452,14 +592,14 @@ mod tests {
         six[32..34].copy_from_slice(&4321u16.to_be_bytes());
         assert_eq!(
             read(&v2(1, 2, &six)).await.0,
-            Header::Proxy("[2001:db8::7]:4321".parse().unwrap())
+            Header::Proxy("[2001:db8::7]:4321".parse().unwrap(), ProxyTlvs::default())
         );
-        // TLVs after the addresses (AWS's VPC endpoint id) are skipped.
+        // An AWS TLV of another subtype than the VPC endpoint id (here `v`, 0x76) says nothing.
         let mut tlv = inet([198, 51, 100, 9], 80);
         tlv.extend_from_slice(&[0xea, 0x00, 0x04, b'v', b'p', b'c', b'e']);
         assert_eq!(
             read(&v2(1, 1, &tlv)).await.0,
-            Header::Proxy("198.51.100.9:80".parse().unwrap())
+            Header::Proxy("198.51.100.9:80".parse().unwrap(), ProxyTlvs::default())
         );
         assert_eq!(
             read(&v2(0, 1, &inet([1, 2, 3, 4], 5))).await.0,
@@ -565,6 +705,190 @@ mod tests {
         assert_eq!(
             outcome(&admin, trusted, b"PROXY HTTP/1.1\r\n").await,
             Outcome::Invalid
+        );
+    }
+
+    /// An AWS NLB's header for a connection through a PrivateLink endpoint, byte for byte as AWS
+    /// documents it: v2 `PROXY` over TCP/IPv4, the client 10.10.1.77:49152 and the NLB's
+    /// listener 10.0.4.20:443, then the `0xEA` TLV whose value is subtype `0x01` and the endpoint
+    /// id. Built from AWS's description of the layout, not captured from a live NLB.
+    const NLB_VPCE: &[u8] = &[
+        // Signature.
+        0x0d, 0x0a, 0x0d, 0x0a, 0x00, 0x0d, 0x0a, 0x51, 0x55, 0x49, 0x54, 0x0a,
+        // v2 PROXY; AF_INET, STREAM; 12 bytes of addresses + 3 + 23 of TLV = 38.
+        0x21, 0x11, 0x00, 0x26, // 10.10.1.77 -> 10.0.4.20, 49152 -> 443.
+        0x0a, 0x0a, 0x01, 0x4d, 0x0a, 0x00, 0x04, 0x14, 0xc0, 0x00, 0x01, 0xbb,
+        // PP2_TYPE_AWS, length 23, PP2_SUBTYPE_AWS_VPCE_ID, "vpce-08d2bf15fac5001c9".
+        0xea, 0x00, 0x17, 0x01, b'v', b'p', b'c', b'e', b'-', b'0', b'8', b'd', b'2', b'b', b'f',
+        b'1', b'5', b'f', b'a', b'c', b'5', b'0', b'0', b'1', b'c', b'9',
+    ];
+
+    #[tokio::test]
+    async fn an_nlb_header_names_its_vpc_endpoint() {
+        let mut bytes = NLB_VPCE.to_vec();
+        bytes.extend_from_slice(b"GET / HTTP/1.1\r\n");
+        let (h, rest) = read(&bytes).await;
+        assert_eq!(
+            h,
+            Header::Proxy(
+                "10.10.1.77:49152".parse().unwrap(),
+                ProxyTlvs {
+                    ssl: None,
+                    aws_vpce_id: Some("vpce-08d2bf15fac5001c9".into()),
+                }
+            )
+        );
+        assert_eq!(rest, b"GET / HTTP/1.1\r\n");
+
+        let pp = ProxyProtocol::from_cfg(true, &["10.0.0.0/8".into()])
+            .unwrap()
+            .unwrap();
+        let mut io = NLB_VPCE;
+        let accepted = pp
+            .accept(&mut io, "10.0.4.9:3000".parse().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(accepted.outcome, Outcome::Proxied);
+        assert_eq!(
+            accepted
+                .tlvs
+                .as_deref()
+                .and_then(|t| t.aws_vpce_id.as_deref()),
+            Some("vpce-08d2bf15fac5001c9")
+        );
+    }
+
+    /// One TLV.
+    fn tlv(kind: u8, value: &[u8]) -> Vec<u8> {
+        let mut t = vec![kind];
+        t.extend_from_slice(&(value.len() as u16).to_be_bytes());
+        t.extend_from_slice(value);
+        t
+    }
+
+    /// `PP2_TYPE_SSL` as HAProxy's `send-proxy-v2-ssl-cn` sends it: the flags, `verify`, then the
+    /// version and common name sub-TLVs.
+    fn ssl(client: u8, verify: u32, subs: &[(u8, &str)]) -> Vec<u8> {
+        let mut v = vec![client];
+        v.extend_from_slice(&verify.to_be_bytes());
+        for (sub, text) in subs {
+            v.extend(tlv(*sub, text.as_bytes()));
+        }
+        tlv(0x20, &v)
+    }
+
+    #[tokio::test]
+    async fn an_ssl_tlv_says_how_the_client_connected() {
+        let header = |tlvs: &[u8]| {
+            let mut a = inet([203, 0, 113, 7], 51234);
+            a.extend_from_slice(tlvs);
+            v2(1, 1, &a)
+        };
+        let tlvs_of = |h: Header| match h {
+            Header::Proxy(_, tlvs) => tlvs,
+            other => panic!("{other:?}"),
+        };
+        // TLS with a client certificate the balancer verified, among other TLVs (ALPN, a NOOP
+        // pad, a CRC32C) that are skipped.
+        let mut t = tlv(0x01, b"h2");
+        t.extend(tlv(0x04, &[0; 3]));
+        t.extend(ssl(
+            0x01 | 0x02,
+            0,
+            &[
+                (0x21, "TLSv1.3"),
+                (0x22, "client-7"),
+                (0x23, "TLS_AES_128_GCM_SHA256"),
+                (0x24, "ECDSA-SHA256"),
+                (0x25, "EC256"),
+                (0x2f, "unknown"),
+            ],
+        ));
+        t.extend(tlv(0x03, &[0; 4]));
+        let got = tlvs_of(read(&header(&t)).await.0);
+        assert_eq!(
+            got.ssl,
+            Some(ProxySsl {
+                tls: true,
+                client_cert: true,
+                verified: true,
+                version: Some("TLSv1.3".into()),
+                cn: Some("client-7".into()),
+                cipher: Some("TLS_AES_128_GCM_SHA256".into()),
+                sig_alg: Some("ECDSA-SHA256".into()),
+                key_alg: Some("EC256".into()),
+            })
+        );
+        assert_eq!(got.aws_vpce_id, None);
+
+        // A certificate that failed verification, on a resumed session.
+        let got = tlvs_of(read(&header(&ssl(0x01 | 0x04, 1, &[]))).await.0)
+            .ssl
+            .unwrap();
+        assert!(got.tls && got.client_cert && !got.verified);
+        // No certificate: `verify` is 0, but nothing was verified.
+        let got = tlvs_of(read(&header(&ssl(0x01, 0, &[]))).await.0)
+            .ssl
+            .unwrap();
+        assert!(got.tls && !got.client_cert && !got.verified);
+        // The first of each TLV counts.
+        let mut twice = ssl(0x01, 0, &[(0x21, "TLSv1.3")]);
+        twice.extend(ssl(0x00, 0, &[(0x21, "TLSv1.2")]));
+        let got = tlvs_of(read(&header(&twice)).await.0).ssl.unwrap();
+        assert_eq!(got.version.as_deref(), Some("TLSv1.3"));
+        // An AWS TLV of another subtype names no endpoint.
+        let got = tlvs_of(read(&header(&tlv(0xea, &[0x02, 1, 2]))).await.0);
+        assert_eq!(got, ProxyTlvs::default());
+        // A long name is cut, so it cannot grow every record of the connection.
+        let long = "c".repeat(4000);
+        let got = tlvs_of(read(&header(&ssl(0x01, 0, &[(0x22, &long)]))).await.0)
+            .ssl
+            .unwrap();
+        assert_eq!(got.cn.as_deref(), Some(&long[..MAX_TLV_TEXT]));
+    }
+
+    #[tokio::test]
+    async fn a_tlv_that_runs_past_the_header_makes_it_invalid() {
+        let header = |tlvs: &[u8]| {
+            let mut a = inet([203, 0, 113, 7], 51234);
+            a.extend_from_slice(tlvs);
+            v2(1, 1, &a)
+        };
+        let invalid = |h: Header| matches!(h, Header::Invalid(_));
+        // A TLV claiming 9 bytes with 2 left.
+        assert!(invalid(
+            read(&header(&[0xea, 0x00, 0x09, 0x01, b'v'])).await.0
+        ));
+        // A TLV header cut short.
+        assert!(invalid(read(&header(&[0x20, 0x00])).await.0));
+        // An SSL TLV too short for its flags, and one whose sub-TLV runs past it.
+        assert!(invalid(read(&header(&tlv(0x20, &[0x01, 0, 0]))).await.0));
+        assert!(invalid(
+            read(&header(&tlv(
+                0x20,
+                &[0x01, 0, 0, 0, 0, 0x22, 0x00, 0x09, b'x']
+            )))
+            .await
+            .0
+        ));
+        // Over IPv6 too.
+        let mut a = vec![0x20; 16];
+        a.extend_from_slice(&[0; 16]);
+        a.extend_from_slice(&[0, 80, 0, 80]);
+        a.extend_from_slice(&[0xea, 0x00, 0x09]);
+        assert!(invalid(read(&v2(1, 2, &a)).await.0));
+        // From a peer it does not trust, TLVs or not, the header is refused before they matter.
+        let pp = ProxyProtocol::from_cfg(true, &["10.0.0.0/8".into()])
+            .unwrap()
+            .unwrap();
+        let mut io = NLB_VPCE;
+        let accepted = pp
+            .accept(&mut io, "192.0.2.1:3000".parse().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            (accepted.outcome, accepted.tlvs),
+            (Outcome::Untrusted, None)
         );
     }
 }

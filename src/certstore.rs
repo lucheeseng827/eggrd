@@ -545,7 +545,7 @@ fn load_pair(cert_path: &str, key_path: &str) -> Result<Live> {
     let key = crate::tls::load_key(key_path)?;
     let info = CertInfo::from_der(&certs[0])
         .with_context(|| format!("reading the validity of the certificate in {cert_path}"))?;
-    let signing = rustls::crypto::ring::sign::any_supported_type(&key)
+    let signing = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key)
         .with_context(|| format!("unsupported private key type in {key_path}"))?;
     let key = CertifiedKey::new(certs, signing);
     match key.keys_match() {
@@ -885,13 +885,25 @@ impl Renewer {
                         self.store.record_renewal("acme", "ok", None);
                         Ok(Check::Renewed)
                     }
-                    Ok(crate::acme::Issuance::Deferred { retry_at_unix, .. }) => {
+                    Ok(crate::acme::Issuance::Deferred {
+                        retry_at_unix,
+                        source,
+                        ..
+                    }) => {
                         warn!(
                             retry_at_unix,
+                            source = source.label(),
                             days_left = info.days_left(now),
-                            "ACME renewal deferred by the issuance budget; still serving the current certificate"
+                            "ACME renewal deferred; still serving the current certificate"
                         );
-                        self.store.record_renewal("acme", "deferred", None);
+                        // A refusal is the one deferral the operator must act on (this edge's
+                        // credential), so it is named where `/__edgeguard/tls` shows it.
+                        let why = (source == crate::acme::DeferSource::Refused).then(|| {
+                            "the control plane refused this edge a fleet ACME lease (401/403): \
+                             check its edge_token and, if required, its client certificate"
+                                .to_string()
+                        });
+                        self.store.record_renewal("acme", "deferred", why);
                         Ok(Check::Deferred)
                     }
                     Err(e) => {

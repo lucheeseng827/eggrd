@@ -155,14 +155,24 @@ pub struct TcpPeer(pub SocketAddr);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TlsVersion(pub &'static str);
 
+/// The key-exchange group a request's TLS connection negotiated, attached beside [`TlsVersion`]:
+/// one of [`crate::tls::TLS_GROUPS`] (`"X25519MLKEM768"` when it was post-quantum).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TlsGroup(pub &'static str);
+
 /// What a TLS connection attaches to each of its requests.
 struct TlsConn {
     version: Option<TlsVersion>,
+    group: Option<TlsGroup>,
     client_cert: Option<Arc<crate::client_auth::ClientCert>>,
 }
 
 /// Why a TLS handshake failed, as counted in [`ListenerStats::tls_failures`].
 pub const TLS_FAILURE_REASONS: [&str; 3] = ["client_cert", "timeout", "other"];
+
+/// The protocol versions a successful handshake negotiates, as counted in
+/// [`ListenerStats::tls_versions`] and named in the access log (rustls offers no other).
+pub const TLS_VERSIONS: [&str; 2] = ["TLSv1.2", "TLSv1.3"];
 
 /// Live connection counts for one listener.
 #[derive(Debug, Default)]
@@ -182,6 +192,11 @@ pub struct ListenerStats {
     no_client_hello: AtomicU64,
     /// Handshakes that ended, successful or not: the failures above are a subset.
     tls_handshakes: AtomicU64,
+    /// Successful handshakes by the version they negotiated, parallel to [`TLS_VERSIONS`].
+    tls_versions: [AtomicU64; 2],
+    /// Successful handshakes by the key-exchange group they negotiated, parallel to
+    /// [`crate::tls::TLS_GROUPS`].
+    tls_groups: [AtomicU64; 4],
     /// Requests still being answered. See [`InFlight`].
     in_flight: AtomicUsize,
     /// Set once the listener reads PROXY protocol headers.
@@ -232,6 +247,19 @@ impl ListenerStats {
     /// handshake deadline is a `timeout` failure, and counted.
     pub fn tls_handshakes(&self) -> u64 {
         self.tls_handshakes.load(Ordering::Relaxed)
+    }
+
+    /// Successful handshakes by the protocol version negotiated, for each of [`TLS_VERSIONS`] in
+    /// that order: how many clients still need TLS 1.2 before it is turned off.
+    pub fn tls_versions(&self) -> [u64; 2] {
+        std::array::from_fn(|i| self.tls_versions[i].load(Ordering::Relaxed))
+    }
+
+    /// Successful handshakes by the key-exchange group negotiated, for each of
+    /// [`crate::tls::TLS_GROUPS`] in that order: how many clients got the post-quantum
+    /// `X25519MLKEM768`, and how many a classical group.
+    pub fn tls_groups(&self) -> [u64; 4] {
+        std::array::from_fn(|i| self.tls_groups[i].load(Ordering::Relaxed))
     }
 
     /// Requests on this listener still being answered: from the request's head until hyper has
@@ -443,8 +471,8 @@ pub async fn serve(
             let mut stream = stream;
             let accepted_at = tokio::time::Instant::now();
             // The client this connection is served as, and what was read past its PROXY header.
-            let (client, mut rest) = match &proxy_protocol {
-                None => (peer, Vec::new()),
+            let (client, mut rest, tlvs) = match &proxy_protocol {
+                None => (peer, Vec::new(), None),
                 Some(pp) => {
                     // A balancer sends the header as soon as it connects. With the header-read
                     // timeout off, the handshake's bound still keeps a silent peer from staying.
@@ -477,7 +505,7 @@ pub async fn serve(
                         debug!(%peer, result = accepted.outcome.label(), "closed: PROXY protocol header refused");
                         return;
                     }
-                    (accepted.client, accepted.rest)
+                    (accepted.client, accepted.rest, accepted.tlvs)
                 }
             };
             // One `header_read_timeout` covers the PROXY header and the first request head
@@ -530,6 +558,7 @@ pub async fn serve(
                     serve_connection(
                         stream,
                         peer,
+                        tlvs,
                         tower_service,
                         head_timeouts,
                         None,
@@ -562,12 +591,30 @@ pub async fn serve(
                     // Read the client's certificate once, here: rustls has verified it, and it
                     // cannot change for the life of the connection. Likewise the version.
                     let session = tls_stream.get_ref().1;
+                    let version = match session.protocol_version() {
+                        Some(rustls::ProtocolVersion::TLSv1_3) => Some(TlsVersion("TLSv1.3")),
+                        Some(rustls::ProtocolVersion::TLSv1_2) => Some(TlsVersion("TLSv1.2")),
+                        _ => None,
+                    };
+                    if let Some(i) = version
+                        .as_ref()
+                        .and_then(|v| TLS_VERSIONS.iter().position(|n| *n == v.0))
+                    {
+                        stats.tls_versions[i].fetch_add(1, Ordering::Relaxed);
+                    }
+                    let group = session
+                        .negotiated_key_exchange_group()
+                        .and_then(|g| crate::tls::group_name(g.name()))
+                        .map(TlsGroup);
+                    if let Some(i) = group
+                        .as_ref()
+                        .and_then(|g| crate::tls::TLS_GROUPS.iter().position(|n| *n == g.0))
+                    {
+                        stats.tls_groups[i].fetch_add(1, Ordering::Relaxed);
+                    }
                     let tls = TlsConn {
-                        version: match session.protocol_version() {
-                            Some(rustls::ProtocolVersion::TLSv1_3) => Some(TlsVersion("TLSv1.3")),
-                            Some(rustls::ProtocolVersion::TLSv1_2) => Some(TlsVersion("TLSv1.2")),
-                            _ => None,
-                        },
+                        version,
+                        group,
                         client_cert: session
                             .peer_certificates()
                             .and_then(|chain| chain.first())
@@ -576,6 +623,7 @@ pub async fn serve(
                     serve_connection(
                         tls_stream,
                         peer,
+                        tlvs,
                         tower_service,
                         head_timeouts,
                         Some(tls),
@@ -611,12 +659,15 @@ pub async fn serve(
 /// Serve one connection with hyper: under the header-read timeout when one is set, and shutting
 /// down gracefully (finish the in-flight request, then close) when `drain` flips. `head_timeouts`
 /// is `None` when `header_read_timeout` is off. `peer` is the
-/// TCP peer, attached to every request as [`TcpPeer`]. On a TLS connection, the version and any
-/// verified client certificate are attached too. Each request is counted in `stats`' in-flight
+/// TCP peer, attached to every request as [`TcpPeer`], and `tlvs` what its PROXY header's TLVs
+/// said, attached as an `Arc<ProxyTlvs>` when there is anything. On a TLS connection, the version
+/// and any verified client certificate are attached too. Each request is counted in `stats`' in-flight
 /// count until hyper has taken the end of its response body.
+#[allow(clippy::too_many_arguments)]
 async fn serve_connection<I>(
     mut io: I,
     peer: SocketAddr,
+    tlvs: Option<Arc<crate::proxy_protocol::ProxyTlvs>>,
     service: AddExtension<Router, ConnectInfo<SocketAddr>>,
     head_timeouts: Option<HeadTimeouts>,
     tls: Option<TlsConn>,
@@ -681,9 +732,15 @@ async fn serve_connection<I>(
         seen.store(true, Ordering::Release);
         let in_flight = InFlight::start(&stats);
         request.extensions_mut().insert(TcpPeer(peer));
+        if let Some(tlvs) = &tlvs {
+            request.extensions_mut().insert(Arc::clone(tlvs));
+        }
         if let Some(tls) = &tls {
             if let Some(version) = tls.version {
                 request.extensions_mut().insert(version);
+            }
+            if let Some(group) = tls.group {
+                request.extensions_mut().insert(group);
             }
             if let Some(cert) = &tls.client_cert {
                 request.extensions_mut().insert(Arc::clone(cert));

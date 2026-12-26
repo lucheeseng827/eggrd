@@ -15,47 +15,129 @@ use std::time::Duration;
 
 use crate::upstream::UpstreamResult;
 
-/// Request `outcome` label values. These mirror the `outcome` field already emitted on the
-/// JSON access log in [`crate::proxy`], so a metric series lines up 1:1 with a log line.
-/// Anything not in this list is bucketed under `other` rather than silently dropped.
-const OUTCOMES: &[&str] = &[
-    "ok",
-    "rate_limited",
-    "over_quota",
-    "over_budget",
-    "unpriced_model",
-    "limiter_error",
-    "unauthorized",
-    "auth_busy",
-    "forbidden",
-    "method_not_allowed",
-    "not_found",
-    "payload_too_large",
-    "header_too_large",
-    "bad_gateway",
-    "upstream_error",
-    "upstream_timeout",
-    "upstream_body_too_large",
-    "upstream_body_error",
-    "no_policy",
-    "bad_request",
-    "other",
-];
+/// What became of a request: the `outcome` label of `edgeguard_requests_total` and the `outcome`
+/// field of the JSON access log ([`crate::proxy`]), so a series lines up 1:1 with log lines. A type
+/// rather than strings, so every outcome the pipeline can write has a label of its own (until 0.8,
+/// `ip_denied`, `cors_preflight` and `ws_upgrade` were counted as `other`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Ok,
+    RateLimited,
+    OverQuota,
+    OverBudget,
+    UnpricedModel,
+    LimiterError,
+    Unauthorized,
+    InsufficientScope,
+    AuthBusy,
+    Forbidden,
+    IpDenied,
+    MethodNotAllowed,
+    Misdirected,
+    NotFound,
+    PayloadTooLarge,
+    HeaderTooLarge,
+    BadGateway,
+    UpstreamError,
+    UpstreamTimeout,
+    UpstreamBodyTooLarge,
+    UpstreamBodyError,
+    NoPolicy,
+    BadRequest,
+    CorsPreflight,
+    WsUpgrade,
+    EgressDenied,
+}
 
-/// Outcomes where the edge itself *denied* the request by policy — auth, WAF-forbidden, rate limit,
-/// quota, hard budget, or an unpriced LLM model. Distinct from protocol/upstream failures
-/// (`not_found`, `bad_gateway`, `upstream_*`), which aren't "blocked by eggrd". Feeds the managed-mode
-/// usage report's `blocked` figure.
-fn outcome_is_blocked(outcome: &str) -> bool {
-    matches!(
-        outcome,
-        "rate_limited"
-            | "over_quota"
-            | "over_budget"
-            | "unpriced_model"
-            | "unauthorized"
-            | "forbidden"
-    )
+impl Outcome {
+    /// Every outcome, in the order the series are written; each at its discriminant's index.
+    pub const ALL: [Outcome; 26] = [
+        Outcome::Ok,
+        Outcome::RateLimited,
+        Outcome::OverQuota,
+        Outcome::OverBudget,
+        Outcome::UnpricedModel,
+        Outcome::LimiterError,
+        Outcome::Unauthorized,
+        Outcome::InsufficientScope,
+        Outcome::AuthBusy,
+        Outcome::Forbidden,
+        Outcome::IpDenied,
+        Outcome::MethodNotAllowed,
+        Outcome::Misdirected,
+        Outcome::NotFound,
+        Outcome::PayloadTooLarge,
+        Outcome::HeaderTooLarge,
+        Outcome::BadGateway,
+        Outcome::UpstreamError,
+        Outcome::UpstreamTimeout,
+        Outcome::UpstreamBodyTooLarge,
+        Outcome::UpstreamBodyError,
+        Outcome::NoPolicy,
+        Outcome::BadRequest,
+        Outcome::CorsPreflight,
+        Outcome::WsUpgrade,
+        Outcome::EgressDenied,
+    ];
+
+    /// The label value.
+    pub fn label(self) -> &'static str {
+        match self {
+            Outcome::Ok => "ok",
+            Outcome::RateLimited => "rate_limited",
+            Outcome::OverQuota => "over_quota",
+            Outcome::OverBudget => "over_budget",
+            Outcome::UnpricedModel => "unpriced_model",
+            Outcome::LimiterError => "limiter_error",
+            Outcome::Unauthorized => "unauthorized",
+            Outcome::InsufficientScope => "insufficient_scope",
+            Outcome::AuthBusy => "auth_busy",
+            Outcome::Forbidden => "forbidden",
+            Outcome::IpDenied => "ip_denied",
+            Outcome::MethodNotAllowed => "method_not_allowed",
+            Outcome::Misdirected => "misdirected",
+            Outcome::NotFound => "not_found",
+            Outcome::PayloadTooLarge => "payload_too_large",
+            Outcome::HeaderTooLarge => "header_too_large",
+            Outcome::BadGateway => "bad_gateway",
+            Outcome::UpstreamError => "upstream_error",
+            Outcome::UpstreamTimeout => "upstream_timeout",
+            Outcome::UpstreamBodyTooLarge => "upstream_body_too_large",
+            Outcome::UpstreamBodyError => "upstream_body_error",
+            Outcome::NoPolicy => "no_policy",
+            Outcome::BadRequest => "bad_request",
+            Outcome::CorsPreflight => "cors_preflight",
+            Outcome::WsUpgrade => "ws_upgrade",
+            Outcome::EgressDenied => "egress_denied",
+        }
+    }
+
+    /// The edge itself *denied* the request by policy: auth, the WAF or another `forbidden`, an IP
+    /// `[access]` rule, a host it does not serve, a rate limit, quota, hard budget, or an unpriced
+    /// LLM model, or a destination egress mode refuses. Distinct from protocol and upstream
+    /// failures (`not_found`, `bad_gateway`, `upstream_*`), which are not "blocked by eggrd".
+    /// Feeds the managed-mode usage report's `blocked` figure.
+    fn is_blocked(self) -> bool {
+        matches!(
+            self,
+            Outcome::RateLimited
+                | Outcome::OverQuota
+                | Outcome::OverBudget
+                | Outcome::UnpricedModel
+                | Outcome::Unauthorized
+                | Outcome::InsufficientScope
+                | Outcome::Forbidden
+                | Outcome::IpDenied
+                | Outcome::Misdirected
+                | Outcome::EgressDenied
+        )
+    }
+}
+
+impl std::fmt::Display for Outcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.label())
+    }
 }
 
 /// Rate-limit `scope` label values (which limiter rejected the request).
@@ -97,6 +179,33 @@ pub const ANON_CONSUMER: &str = "_anon";
 
 /// `metrics.consumer_series_max` when it is not set.
 pub const DEFAULT_CONSUMER_SERIES: usize = 100;
+
+/// The `reason` label of `edgeguard_egress_requests_total`: `none` for a request without one,
+/// then the `X-Eggrd-Egress` vocabulary ([`crate::egress`]), and `other` for a reason not in it
+/// (there is none today; a new one should be added here). Fixed, so the series stay bounded.
+pub const EGRESS_REASONS: [&str; 13] = [
+    "none",
+    "source",
+    "not-listed",
+    "port",
+    "private-address",
+    "parent-refused",
+    "method",
+    "parent-unreachable",
+    "auth",
+    "shutdown",
+    "no-policy",
+    "over-quota",
+    "other",
+];
+
+/// One egress destination's requests and bytes (`edgeguard_egress_destination_*`).
+#[derive(Debug, Default)]
+pub struct EgressDestinationStats {
+    requests: AtomicU64,
+    bytes_up: AtomicU64,
+    bytes_down: AtomicU64,
+}
 
 /// One route's requests by method and status class, and its latency histogram. Atomics only, so
 /// recording a request takes no lock.
@@ -180,6 +289,8 @@ pub struct ConsumerStats {
     requests: [AtomicU64; 5],
     bytes_in: AtomicU64,
     bytes_out: AtomicU64,
+    /// Requests since the last usage report (managed mode), drained by [`Metrics::drain_usage`].
+    usage_requests: AtomicU64,
 }
 
 impl ConsumerStats {
@@ -197,6 +308,9 @@ impl ConsumerStats {
 /// LLM metering `result` label values (per [`crate::llm`]): a request whose response carried usage
 /// for a priced model (`metered`), for an unpriced model (`unpriced`, tokens counted but no cost),
 /// or that reported no usage at all (`no_usage`, e.g. an error or a stream without `include_usage`).
+/// `edgeguard_llm_cache_requests_total`'s `result` values.
+const LLM_CACHE_RESULTS: [&str; 3] = ["hit", "miss", "bypass"];
+
 const LLM_RESULTS: &[&str] = &["metered", "unpriced", "no_usage"];
 
 /// Per-model token `kind` label values on `edgeguard_llm_model_tokens_total`. `input`/`output` are
@@ -213,14 +327,20 @@ const BUDGET_SCOPES: &[&str] = &["global", "key", "model", "team", "claim", "oth
 /// flat; once full, further models fold into the `_over_cap` bucket rather than growing without limit.
 const MAX_LLM_MODEL_SERIES: usize = 128;
 
-/// The overflow bucket a new model folds into once [`MAX_LLM_MODEL_SERIES`] distinct models are seen.
-const LLM_MODEL_OVERFLOW: &str = "_over_cap";
+/// The overflow series every capped label folds into once its cap is reached: a new model past
+/// [`MAX_LLM_MODEL_SERIES`], a consumer or an egress destination past
+/// `metrics.consumer_series_max`.
+const OVER_CAP: &str = "_over_cap";
 
 /// Key-vault (gateway L2) `result` label values: a request whose virtual key resolved and was
 /// swapped for the provider key (`swapped`), rejected because the virtual key was unknown
 /// (`denied_key`), or rejected because the requested model was off the key's egress allowlist
 /// (`denied_model`).
 const KEYVAULT_RESULTS: &[&str] = &["swapped", "denied_key", "denied_model"];
+
+/// The `outcome` label on `edgeguard_llm_dlp_ner_scans_total`: [`crate::dlp::NerStatus::label`]
+/// for every status but `off`.
+const DLP_NER_OUTCOMES: &[&str] = &["ok", "timeout", "error"];
 
 /// DLP (gateway L3) finding categories — the `category` label on `edgeguard_llm_dlp_findings_total`.
 /// Mirrors [`crate::dlp::CATEGORIES`]; kept here to avoid a cross-module compile dependency in the
@@ -234,6 +354,9 @@ const DLP_CATEGORIES: &[&str] = &[
     "ssn",
     "phone",
     "iban",
+    "my_mykad",
+    "sg_nric",
+    "id_nik",
     "high_entropy",
     "gazetteer",
     "person",
@@ -247,8 +370,10 @@ const DLP_CATEGORIES: &[&str] = &[
 /// A drained snapshot of the managed-mode usage accumulators (requests + bandwidth + LLM
 /// tokens/cost). Returned by [`Metrics::drain_usage`] and re-applied by [`Metrics::restore_usage`]
 /// if the report fails to send.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct DrainedUsage {
+    /// Requests since the last drain. With per-consumer series on, the sum of `consumers`.
     pub requests: u64,
     pub ingress_bytes: u64,
     pub egress_bytes: u64,
@@ -257,6 +382,10 @@ pub struct DrainedUsage {
     pub cost_micros: u64,
     /// Requests the edge denied since the last drain (a subset of `requests`).
     pub blocked: u64,
+    /// Requests answered with a `5xx` since the last drain (a subset of `requests`): the upstream's
+    /// own or the edge's (`502`, `504`, a limiter error). What a control plane judges a canary
+    /// policy on.
+    pub status_5xx: u64,
     /// WAF matches since the last drain, by rule class (indices parallel to [`WAF_RULES`] =
     /// `[sqli, xss, path_traversal, custom]`). Reported to the control plane for the console's
     /// per-category security breakdown.
@@ -264,6 +393,19 @@ pub struct DrainedUsage {
     pub waf_xss: u64,
     pub waf_path_traversal: u64,
     pub waf_custom: u64,
+    /// Requests since the last drain by consumer, busiest first: the series of
+    /// `edgeguard_consumer_requests_total` (a principal, `_anon`, `_over_cap`) that had any.
+    /// Empty when per-consumer series are off (`metrics.consumer_series_max = 0`).
+    pub consumers: Vec<ConsumerUsage>,
+}
+
+/// One consumer's share of a usage report.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ConsumerUsage {
+    /// As `edgeguard_consumer_requests_total` names it: the principal, `_anon` for requests with
+    /// none, or `_over_cap` for consumers past `metrics.consumer_series_max`.
+    pub consumer: String,
+    pub requests: u64,
 }
 
 impl DrainedUsage {
@@ -336,6 +478,8 @@ pub struct Metrics {
     forwarded_for: [AtomicU64; 5],
     /// The header's settings, when it is on: its `ca_path` CAs and CRLs join the certificate series.
     trusted_header: std::sync::OnceLock<std::sync::Arc<crate::client_cert_header::TrustedHeader>>,
+    /// The upstream connector's TLS handshakes (`edgeguard_upstream_tls_handshakes_total`).
+    upstream_handshakes: std::sync::OnceLock<std::sync::Arc<crate::upstream::UpstreamHandshakes>>,
     /// The hot-swapped runtime, for the upstream pool series ([`Metrics::watch_runtime`]).
     runtime: std::sync::OnceLock<std::sync::Arc<arc_swap::ArcSwap<crate::proxy::Runtime>>>,
     /// Report the process's client certificates (`outbound::in_use`). They are process-wide, not
@@ -346,7 +490,7 @@ pub struct Metrics {
     /// [`Metrics::listener_stats`]. Rendered only once one is registered, so a registry with no
     /// listeners renders exactly as before.
     listeners: Mutex<Vec<(&'static str, std::sync::Arc<crate::serve::ListenerStats>)>>,
-    /// One counter per [`OUTCOMES`] entry (parallel index).
+    /// One counter per [`Outcome`], at its discriminant.
     requests: Vec<AtomicU64>,
     /// One counter per [`RL_SCOPES`] entry (parallel index).
     ratelimit_hits: Vec<AtomicU64>,
@@ -373,6 +517,8 @@ pub struct Metrics {
     /// budget / unpriced-model) since the last drain, for the managed-mode usage report's "blocked"
     /// figure. A subset of `usage_requests`. Distinct from the monotonic per-outcome counters.
     usage_blocked: AtomicU64,
+    /// Requests answered with a `5xx` since the last drain, for the usage report's `status_5xx`.
+    usage_5xx: AtomicU64,
     /// Drainable LLM token/cost usage for managed-mode cost reports (reset each report period,
     /// like the request/byte accumulators above). Distinct from the monotonic `llm_*` counters.
     usage_tokens_in: AtomicU64,
@@ -393,6 +539,12 @@ pub struct Metrics {
     llm_reasoning_tokens: AtomicU64,
     /// Accumulated LLM cost in micro-dollars (1e-6 USD), for priced models only.
     llm_cost_micros: AtomicU64,
+    /// `[llm.cache]` lookups by result, in [`LLM_CACHE_RESULTS`] order.
+    llm_cache_results: [AtomicU64; 3],
+    /// Tokens and micro-dollars cache hits did not spend upstream (monotonic).
+    llm_cache_saved_tokens: AtomicU64,
+    llm_cache_saved_micros: AtomicU64,
+    /// Answers and bytes the cache holds now (gauges).
     /// Server-side time-to-first-token histogram (buckets parallel to [`LATENCY_BUCKETS`]) for
     /// streamed LLM responses, measured in the gateway as frames flow — no client clock, no in-app
     /// instrumentation. A trace backend only sees span-end duration, so this is a request-path-only
@@ -408,7 +560,7 @@ pub struct Metrics {
     /// One counter per [`LLM_RESULTS`] entry (parallel index).
     llm_results: Vec<AtomicU64>,
     /// Per-model token/cost breakdown (`edgeguard_llm_model_*`), bounded to [`MAX_LLM_MODEL_SERIES`]
-    /// distinct models (overflow → [`LLM_MODEL_OVERFLOW`]) so client-chosen model strings can't blow
+    /// distinct models (overflow → [`OVER_CAP`]) so client-chosen model strings can't blow
     /// up Prometheus cardinality.
     per_model: Mutex<BTreeMap<String, PerModelCounters>>,
     /// Per-team token/cost breakdown (`edgeguard_llm_team_*`), keyed by the `[llm].team_header` value
@@ -433,6 +585,17 @@ pub struct Metrics {
     dlp_findings: Vec<AtomicU64>,
     /// Requests blocked (`403`) by DLP `block` mode.
     dlp_blocked: AtomicU64,
+    /// NER runs in buffered DLP scans by outcome, parallel to [`DLP_NER_OUTCOMES`].
+    dlp_ner_scans: [AtomicU64; 3],
+    /// Time each buffered NER scan took, a free slot included (buckets parallel to
+    /// [`LATENCY_BUCKETS`]).
+    dlp_ner_buckets: Vec<AtomicU64>,
+    dlp_ner_sum_micros: AtomicU64,
+    dlp_ner_count: AtomicU64,
+    /// Model runs (windows) across NER scans that finished.
+    dlp_ner_windows: AtomicU64,
+    /// NER scans that hit `max_windows` and did not read the head of the text.
+    dlp_ner_truncated: AtomicU64,
     /// Budget reconcile/release operations that ultimately FAILED (after retries) against the shared
     /// store. Each failure means a reserve→settle didn't complete, so the distributed counter has
     /// drifted (a leaked hold → phantom `BudgetExceededError`, or an uncharged settle → silent
@@ -443,13 +606,32 @@ pub struct Metrics {
     /// runtime, so a config reload does not reset the counters.
     routes: arc_swap::ArcSwap<BTreeMap<String, std::sync::Arc<RouteStats>>>,
     /// Per-consumer series, by principal; same shape and reason as `routes`. Bounded by
-    /// `consumer_cap`: past it, new consumers fold into [`LLM_MODEL_OVERFLOW`].
+    /// `consumer_cap`: past it, new consumers fold into [`OVER_CAP`].
     consumers: arc_swap::ArcSwap<BTreeMap<String, std::sync::Arc<ConsumerStats>>>,
     /// `metrics.consumer_series_max`; `0` turns per-consumer series off.
     consumer_cap: std::sync::atomic::AtomicUsize,
+    /// Per-consumer requests drained into a report that was not accepted, or restored from the
+    /// usage spool, waiting for the next report. Kept apart from the series so that a restored
+    /// principal takes no first-come slot and gets no series of its own; merged in
+    /// [`Metrics::drain_usage`].
+    usage_carried: std::sync::Mutex<BTreeMap<String, u64>>,
     /// Per-upstream series, by `scheme://host:port`; same shape and reason as `routes`. Bounded by
     /// the configured upstreams, which is all a request can be sent to.
     upstreams: arc_swap::ArcSwap<BTreeMap<String, std::sync::Arc<UpstreamStats>>>,
+    /// The egress listener's tunnels and forwarded exchanges open now: owned here, and handed to
+    /// every egress router built on this registry ([`Metrics::egress_tunnels`]), so the gauge and
+    /// `egress.max_tunnels` count the same thing however many routers there are.
+    egress_tunnels: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// An egress router was built on this registry: the `edgeguard_egress_*` families render.
+    egress_on: std::sync::atomic::AtomicBool,
+    /// `edgeguard_egress_requests_total`, at `[outcome * EGRESS_REASONS.len() + reason]`.
+    egress_requests: Vec<AtomicU64>,
+    /// `edgeguard_egress_bytes_total`: up (client to destination), down.
+    egress_bytes: [AtomicU64; 2],
+    /// Per-destination series, by `host:port`, for destinations eggrd reached. Bounded
+    /// by `consumer_cap` like the consumers; past it, new ones fold into [`OVER_CAP`].
+    egress_destinations:
+        arc_swap::ArcSwap<BTreeMap<String, std::sync::Arc<EgressDestinationStats>>>,
     /// `edgeguard_edge_overhead_seconds`, parallel to [`OVERHEAD_BUCKETS`].
     overhead_buckets: Vec<AtomicU64>,
     overhead_sum_micros: AtomicU64,
@@ -468,9 +650,10 @@ impl Default for Metrics {
             client_cert_header: std::array::from_fn(|_| AtomicU64::new(0)),
             forwarded_for: std::array::from_fn(|_| AtomicU64::new(0)),
             trusted_header: std::sync::OnceLock::new(),
+            upstream_handshakes: std::sync::OnceLock::new(),
             runtime: std::sync::OnceLock::new(),
             listeners: Mutex::new(Vec::new()),
-            requests: OUTCOMES.iter().map(|_| AtomicU64::new(0)).collect(),
+            requests: Outcome::ALL.iter().map(|_| AtomicU64::new(0)).collect(),
             ratelimit_hits: RL_SCOPES.iter().map(|_| AtomicU64::new(0)).collect(),
             waf_hits: WAF_RULES.iter().map(|_| AtomicU64::new(0)).collect(),
             latency_buckets: LATENCY_BUCKETS.iter().map(|_| AtomicU64::new(0)).collect(),
@@ -484,6 +667,7 @@ impl Default for Metrics {
             usage_ingress_bytes: AtomicU64::new(0),
             usage_egress_bytes: AtomicU64::new(0),
             usage_blocked: AtomicU64::new(0),
+            usage_5xx: AtomicU64::new(0),
             usage_tokens_in: AtomicU64::new(0),
             usage_tokens_out: AtomicU64::new(0),
             usage_cost_micros: AtomicU64::new(0),
@@ -493,6 +677,9 @@ impl Default for Metrics {
             llm_cached_tokens: AtomicU64::new(0),
             llm_reasoning_tokens: AtomicU64::new(0),
             llm_cost_micros: AtomicU64::new(0),
+            llm_cache_results: Default::default(),
+            llm_cache_saved_tokens: AtomicU64::new(0),
+            llm_cache_saved_micros: AtomicU64::new(0),
             llm_ttft_buckets: LATENCY_BUCKETS.iter().map(|_| AtomicU64::new(0)).collect(),
             llm_ttft_sum_micros: AtomicU64::new(0),
             llm_ttft_count: AtomicU64::new(0),
@@ -508,11 +695,25 @@ impl Default for Metrics {
             keyvault_results: KEYVAULT_RESULTS.iter().map(|_| AtomicU64::new(0)).collect(),
             dlp_findings: DLP_CATEGORIES.iter().map(|_| AtomicU64::new(0)).collect(),
             dlp_blocked: AtomicU64::new(0),
+            dlp_ner_scans: Default::default(),
+            dlp_ner_buckets: LATENCY_BUCKETS.iter().map(|_| AtomicU64::new(0)).collect(),
+            dlp_ner_sum_micros: AtomicU64::new(0),
+            dlp_ner_count: AtomicU64::new(0),
+            dlp_ner_windows: AtomicU64::new(0),
+            dlp_ner_truncated: AtomicU64::new(0),
             budget_reconcile_failures: AtomicU64::new(0),
             routes: arc_swap::ArcSwap::default(),
             consumers: arc_swap::ArcSwap::default(),
             consumer_cap: std::sync::atomic::AtomicUsize::new(DEFAULT_CONSUMER_SERIES),
+            usage_carried: std::sync::Mutex::default(),
             upstreams: arc_swap::ArcSwap::default(),
+            egress_tunnels: std::sync::Arc::default(),
+            egress_on: std::sync::atomic::AtomicBool::new(false),
+            egress_requests: (0..Outcome::ALL.len() * EGRESS_REASONS.len())
+                .map(|_| AtomicU64::new(0))
+                .collect(),
+            egress_bytes: Default::default(),
+            egress_destinations: arc_swap::ArcSwap::default(),
             overhead_buckets: OVERHEAD_BUCKETS.iter().map(|_| AtomicU64::new(0)).collect(),
             overhead_sum_micros: AtomicU64::new(0),
             overhead_count: AtomicU64::new(0),
@@ -632,13 +833,13 @@ fn render_breakdown(
 
 /// Add `s` to the `key` bucket of a bounded per-dimension accumulator (`per_model` / `per_team`): a
 /// new key is inserted only while under [`MAX_LLM_MODEL_SERIES`]; past the cap it folds into
-/// [`LLM_MODEL_OVERFLOW`], so a flood of distinct label values can't grow the map without bound.
+/// [`OVER_CAP`], so a flood of distinct label values can't grow the map without bound.
 fn accumulate_bounded(map: &Mutex<BTreeMap<String, PerModelCounters>>, key: &str, s: &LlmSample) {
     let mut map = map.lock().expect("per-dimension mutex poisoned");
     let k = if map.contains_key(key) || map.len() < MAX_LLM_MODEL_SERIES {
         key
     } else {
-        LLM_MODEL_OVERFLOW
+        OVER_CAP
     };
     let c = map.entry(k.to_string()).or_default();
     c.tokens_in = c.tokens_in.saturating_add(s.tokens_in);
@@ -694,6 +895,15 @@ impl Metrics {
 
     pub fn client_auth(&self) -> Option<&std::sync::Arc<crate::client_auth::ClientAuth>> {
         self.client_auth.get()
+    }
+
+    /// Install the upstream connector's handshake counts, to render as
+    /// `edgeguard_upstream_tls_handshakes_total`.
+    pub fn set_upstream_handshakes(
+        &self,
+        handshakes: std::sync::Arc<crate::upstream::UpstreamHandshakes>,
+    ) -> bool {
+        self.upstream_handshakes.set(handshakes).is_ok()
     }
 
     /// Install `[trusted_client_cert_header]`: its counters render, and its verification CAs and
@@ -816,7 +1026,7 @@ impl Metrics {
         // The anonymous series and the overflow series do not count against the cap.
         let named = |map: &BTreeMap<String, std::sync::Arc<ConsumerStats>>| {
             map.keys()
-                .filter(|k| *k != ANON_CONSUMER && *k != LLM_MODEL_OVERFLOW)
+                .filter(|k| *k != ANON_CONSUMER && *k != OVER_CAP)
                 .count()
         };
         let current = self.consumers.load();
@@ -826,7 +1036,7 @@ impl Metrics {
         // Past the cap, a new consumer is counted on the overflow series as it stands: no copy of
         // the map per request, which a stream of new principals would otherwise cost.
         if key != ANON_CONSUMER && named(&current) >= cap {
-            if let Some(overflow) = current.get(LLM_MODEL_OVERFLOW) {
+            if let Some(overflow) = current.get(OVER_CAP) {
                 return Some(std::sync::Arc::clone(overflow));
             }
         }
@@ -836,7 +1046,7 @@ impl Metrics {
             let key = if key == ANON_CONSUMER || named(&map) < cap {
                 key
             } else {
-                LLM_MODEL_OVERFLOW
+                OVER_CAP
             };
             found = Some(std::sync::Arc::clone(
                 map.entry(key.to_string()).or_default(),
@@ -851,6 +1061,87 @@ impl Metrics {
         self.consumer_cap.store(max, Ordering::Relaxed);
     }
 
+    /// The egress listener's count of open tunnels and forwarded exchanges (what
+    /// `egress.max_tunnels` bounds, and `edgeguard_egress_tunnels_open` shows), for a router to
+    /// count in. This registry owns it: every router built on it shares the one count. The
+    /// `edgeguard_egress_*` families render from the first call on.
+    pub fn egress_tunnels(&self) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+        self.egress_on.store(true, Ordering::Relaxed);
+        std::sync::Arc::clone(&self.egress_tunnels)
+    }
+
+    /// Count one egress request or tunnel, once, as its record is written: its outcome, its
+    /// reason (`X-Eggrd-Egress`'s), the bytes it carried up and down, and, when eggrd reached it
+    /// (a name the list allows, wildcard entries included, that a tunnel opened to or that
+    /// answered a forwarded request), its destination (`host:port`), under
+    /// `metrics.consumer_series_max`.
+    pub fn record_egress(
+        &self,
+        outcome: Outcome,
+        reason: Option<&str>,
+        bytes: Option<(u64, u64)>,
+        destination: Option<&str>,
+    ) {
+        let r = match reason {
+            None => 0,
+            Some(r) => EGRESS_REASONS
+                .iter()
+                .position(|known| *known == r)
+                .filter(|i| *i != 0)
+                .unwrap_or(EGRESS_REASONS.len() - 1),
+        };
+        self.egress_requests[outcome as usize * EGRESS_REASONS.len() + r]
+            .fetch_add(1, Ordering::Relaxed);
+        let (up, down) = bytes.unwrap_or((0, 0));
+        self.egress_bytes[0].fetch_add(up, Ordering::Relaxed);
+        self.egress_bytes[1].fetch_add(down, Ordering::Relaxed);
+        if let Some(stats) = destination.and_then(|d| self.egress_destination(d)) {
+            stats.requests.fetch_add(1, Ordering::Relaxed);
+            stats.bytes_up.fetch_add(up, Ordering::Relaxed);
+            stats.bytes_down.fetch_add(down, Ordering::Relaxed);
+        }
+    }
+
+    /// The series for one egress destination, created on first use; past
+    /// `metrics.consumer_series_max` destinations, the overflow series; `None` when it is `0`.
+    fn egress_destination(
+        &self,
+        destination: &str,
+    ) -> Option<std::sync::Arc<EgressDestinationStats>> {
+        let cap = self.consumer_cap.load(Ordering::Relaxed);
+        if cap == 0 {
+            return None;
+        }
+        let named = |map: &BTreeMap<String, std::sync::Arc<EgressDestinationStats>>| {
+            map.keys().filter(|k| *k != OVER_CAP).count()
+        };
+        let current = self.egress_destinations.load();
+        if let Some(stats) = current.get(destination) {
+            return Some(std::sync::Arc::clone(stats));
+        }
+        if named(&current) >= cap {
+            if let Some(overflow) = current.get(OVER_CAP) {
+                return Some(std::sync::Arc::clone(overflow));
+            }
+        }
+        let mut found = None;
+        self.egress_destinations.rcu(|map| {
+            let mut map = BTreeMap::clone(map);
+            // Already there (another request put it in since the load above, or this closure
+            // runs again after losing a race): it keeps its own series, whatever the count.
+            let key = if map.contains_key(destination) || named(&map) < cap {
+                destination
+            } else {
+                OVER_CAP
+            };
+            found = Some(std::sync::Arc::clone(
+                map.entry(key.to_string()).or_default(),
+            ));
+            map
+        });
+        found
+    }
+
     /// The extra SNI pairs (empty when none are configured).
     pub fn sni_certs(&self) -> &[crate::certstore::SniCert] {
         self.sni_certs.get().map(Vec::as_slice).unwrap_or(&[])
@@ -862,12 +1153,8 @@ impl Metrics {
     }
 
     /// Count one finished request under its `outcome` label.
-    pub fn record_request(&self, outcome: &str) {
-        let idx = OUTCOMES
-            .iter()
-            .position(|o| *o == outcome)
-            .unwrap_or(OUTCOMES.len() - 1); // -> "other"
-        self.requests[idx].fetch_add(1, Ordering::Relaxed);
+    pub fn record_request(&self, outcome: Outcome) {
+        self.requests[outcome as usize].fetch_add(1, Ordering::Relaxed);
     }
 
     /// Observe a request's end-to-end latency into the histogram.
@@ -958,14 +1245,38 @@ impl Metrics {
         .fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Count one request toward the drainable usage accumulator (managed mode). Called once per
-    /// request from the single `finish` exit, so every request — proxied or rejected — counts.
-    /// `outcome` is the request's outcome label; a denial outcome (see [`outcome_is_blocked`]) also
-    /// bumps the drainable `blocked` accumulator, so the control plane can show what the edge screened.
-    pub fn add_usage_request(&self, outcome: &str) {
+    /// Count one request toward the drainable usage accumulator (managed mode), and toward its
+    /// consumer's (`None`: the anonymous consumer), so a report's per-consumer counts add up to its
+    /// request count. Called once per request that went through the pipeline's `finish`, proxied or
+    /// rejected. `outcome` is the request's outcome label; a denial outcome (see
+    /// [`Outcome::is_blocked`]) also bumps the drainable `blocked` accumulator, so the control plane
+    /// can show what the edge screened. `status` is the response's: a `5xx` bumps `status_5xx`.
+    pub fn add_usage_request(
+        &self,
+        outcome: Outcome,
+        status: u16,
+        consumer: Option<&ConsumerStats>,
+    ) {
         self.usage_requests.fetch_add(1, Ordering::Relaxed);
-        if outcome_is_blocked(outcome) {
+        if outcome.is_blocked() {
             self.usage_blocked.fetch_add(1, Ordering::Relaxed);
+        }
+        match consumer {
+            Some(c) => {
+                c.usage_requests.fetch_add(1, Ordering::Relaxed);
+            }
+            None => {
+                if let Some(anon) = self.consumer_stats(None) {
+                    anon.usage_requests.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        // After the request counts, and Release: `drain_usage` takes this one first (Acquire), so
+        // a 5xx it sees has its request in the same report or an earlier one, never a later one.
+        // Summed over reports, `status_5xx` never runs ahead of `requests` (what a canary judges);
+        // one report can still carry a 5xx whose request went out in the previous one.
+        if (500..600).contains(&status) {
+            self.usage_5xx.fetch_add(1, Ordering::Release);
         }
     }
 
@@ -982,20 +1293,96 @@ impl Metrics {
     /// control plane (requests + bandwidth + LLM tokens/cost, gateway L4).
     pub fn drain_usage(&self) -> DrainedUsage {
         debug_assert_eq!(WAF_RULES, ["sqli", "xss", "path_traversal", "custom"]);
+        // Before the request counts: see `add_usage_request`.
+        let status_5xx = self.usage_5xx.swap(0, Ordering::Acquire);
+        let requests = self.usage_requests.swap(0, Ordering::Relaxed);
+        let consumers = self.drain_consumer_usage();
+        // With per-consumer series on, every request is counted on a consumer too (`_anon` when it
+        // has none), so their sum is the request count. Taking it from them, rather than from the
+        // total drained a moment apart, keeps a report's consumers adding up to its requests while
+        // requests finish during the drain; one counted in between is in the next report.
+        let requests = if self.consumer_cap.load(Ordering::Relaxed) > 0 {
+            consumers.iter().map(|c| c.requests).sum()
+        } else {
+            requests
+        };
         DrainedUsage {
-            requests: self.usage_requests.swap(0, Ordering::Relaxed),
+            requests,
+            consumers,
             ingress_bytes: self.usage_ingress_bytes.swap(0, Ordering::Relaxed),
             egress_bytes: self.usage_egress_bytes.swap(0, Ordering::Relaxed),
             tokens_in: self.usage_tokens_in.swap(0, Ordering::Relaxed),
             tokens_out: self.usage_tokens_out.swap(0, Ordering::Relaxed),
             cost_micros: self.usage_cost_micros.swap(0, Ordering::Relaxed),
             blocked: self.usage_blocked.swap(0, Ordering::Relaxed),
+            status_5xx,
             // Indices parallel to WAF_RULES = [sqli, xss, path_traversal, custom].
             waf_sqli: self.usage_waf_hits[0].swap(0, Ordering::Relaxed),
             waf_xss: self.usage_waf_hits[1].swap(0, Ordering::Relaxed),
             waf_path_traversal: self.usage_waf_hits[2].swap(0, Ordering::Relaxed),
             waf_custom: self.usage_waf_hits[3].swap(0, Ordering::Relaxed),
         }
+    }
+
+    /// Read-and-zero each consumer's requests since the last report, with what was carried over
+    /// ([`Metrics::restore_usage`]): the ones that had any, busiest first (then by name). Bounded
+    /// like the series: at most `consumer_series_max` principals, `_anon` and `_over_cap`; a
+    /// carried principal past the cap (after the cap was lowered) is folded into `_over_cap`.
+    fn drain_consumer_usage(&self) -> Vec<ConsumerUsage> {
+        let mut merged = std::mem::take(
+            &mut *self
+                .usage_carried
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for (name, stats) in self.consumers.load().iter() {
+            let requests = stats.usage_requests.swap(0, Ordering::Relaxed);
+            if requests > 0 {
+                *merged.entry(name.clone()).or_default() += requests;
+            }
+        }
+        let mut out: Vec<ConsumerUsage> = merged
+            .into_iter()
+            .filter(|(_, requests)| *requests > 0)
+            .map(|(consumer, requests)| ConsumerUsage { consumer, requests })
+            .collect();
+        out.sort_by(|a, b| {
+            b.requests
+                .cmp(&a.requests)
+                .then_with(|| a.consumer.cmp(&b.consumer))
+        });
+        let cap = self.consumer_cap.load(Ordering::Relaxed);
+        let is_named = |c: &ConsumerUsage| c.consumer != ANON_CONSUMER && c.consumer != OVER_CAP;
+        if out.iter().filter(|c| is_named(c)).count() > cap {
+            let mut kept = Vec::with_capacity(cap + 2);
+            let mut folded = 0;
+            let mut named = 0;
+            for c in out {
+                if !is_named(&c) {
+                    if c.consumer == OVER_CAP {
+                        folded += c.requests;
+                    } else {
+                        kept.push(c);
+                    }
+                } else if named < cap {
+                    named += 1;
+                    kept.push(c);
+                } else {
+                    folded += c.requests;
+                }
+            }
+            kept.push(ConsumerUsage {
+                consumer: OVER_CAP.to_string(),
+                requests: folded,
+            });
+            kept.sort_by(|a, b| {
+                b.requests
+                    .cmp(&a.requests)
+                    .then_with(|| a.consumer.cmp(&b.consumer))
+            });
+            out = kept;
+        }
+        out
     }
 
     /// Add a previously-drained delta back, e.g. when a usage report failed to send — so the
@@ -1015,11 +1402,31 @@ impl Metrics {
         self.usage_cost_micros
             .fetch_add(u.cost_micros, Ordering::Relaxed);
         self.usage_blocked.fetch_add(u.blocked, Ordering::Relaxed);
+        self.usage_5xx.fetch_add(u.status_5xx, Ordering::Relaxed);
         // Indices parallel to WAF_RULES = [sqli, xss, path_traversal, custom].
         self.usage_waf_hits[0].fetch_add(u.waf_sqli, Ordering::Relaxed);
         self.usage_waf_hits[1].fetch_add(u.waf_xss, Ordering::Relaxed);
         self.usage_waf_hits[2].fetch_add(u.waf_path_traversal, Ordering::Relaxed);
         self.usage_waf_hits[3].fetch_add(u.waf_custom, Ordering::Relaxed);
+        // With per-consumer series on, the request count is the consumers' sum, so every request
+        // goes back under a consumer: its own share as named, and whatever the shares do not cover
+        // (a spool written with the series off) as the anonymous consumer's. Carried apart from
+        // the series, so a restored principal takes no slot.
+        if self.consumer_cap.load(Ordering::Relaxed) > 0 {
+            let mut carried = self
+                .usage_carried
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut covered = 0u64;
+            for c in u.consumers.iter().filter(|c| c.requests > 0) {
+                *carried.entry(c.consumer.clone()).or_default() += c.requests;
+                covered = covered.saturating_add(c.requests);
+            }
+            let rest = u.requests.saturating_sub(covered);
+            if rest > 0 {
+                *carried.entry(ANON_CONSUMER.to_string()).or_default() += rest;
+            }
+        }
     }
 
     /// Record one metered LLM request for `model`: add its four token dimensions and — when the model
@@ -1052,7 +1459,7 @@ impl Metrics {
     }
 
     /// Update the bounded per-model accumulator. A new model is only inserted while under the cap;
-    /// once full it folds into [`LLM_MODEL_OVERFLOW`], so a flood of distinct model strings can't grow
+    /// once full it folds into [`OVER_CAP`], so a flood of distinct model strings can't grow
     /// the map without bound.
     fn record_per_model(&self, model: &str, s: &LlmSample) {
         accumulate_bounded(&self.per_model, model, s);
@@ -1117,6 +1524,24 @@ impl Metrics {
         }
     }
 
+    /// Record a `[llm.cache]` lookup: `hit` (answered from the cache), `miss` (asked the upstream)
+    /// or `bypass` (not a request the cache takes: anonymous, streamed, not JSON, or the client's
+    /// `Cache-Control` said so).
+    pub fn record_llm_cache(&self, result: &str) {
+        if let Some(i) = LLM_CACHE_RESULTS.iter().position(|r| *r == result) {
+            self.llm_cache_results[i].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Count what a cache hit saved.
+    pub fn record_llm_cache_saved(&self, saved: crate::llm_cache::Saved) {
+        self.llm_cache_saved_tokens
+            .fetch_add(saved.tokens, Ordering::Relaxed);
+        if let Some(c) = saved.cost_micros {
+            self.llm_cache_saved_micros.fetch_add(c, Ordering::Relaxed);
+        }
+    }
+
     /// Record an LLM request whose response carried no usage (error, or a stream the client didn't
     /// opt into usage on). No tokens/cost, but the request is visible as `no_usage`.
     pub fn record_llm_no_usage(&self) {
@@ -1150,16 +1575,38 @@ impl Metrics {
         self.dlp_blocked.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Record how the NER model took part in one buffered DLP scan. Nothing when NER is off.
+    pub fn record_dlp_ner(&self, run: &crate::dlp::NerRun) {
+        let Some(idx) = DLP_NER_OUTCOMES
+            .iter()
+            .position(|o| *o == run.status.label())
+        else {
+            return;
+        };
+        self.dlp_ner_scans[idx].fetch_add(1, Ordering::Relaxed);
+        observe_hist(
+            &self.dlp_ner_buckets,
+            &self.dlp_ner_sum_micros,
+            &self.dlp_ner_count,
+            Duration::from_secs_f64(run.seconds.max(0.0)),
+        );
+        self.dlp_ner_windows
+            .fetch_add(run.windows as u64, Ordering::Relaxed);
+        if run.truncated {
+            self.dlp_ner_truncated.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// Render the Prometheus text exposition (format version 0.0.4).
     pub fn render(&self) -> String {
         let mut out = String::with_capacity(1024);
 
         out.push_str("# HELP edgeguard_requests_total Total proxied requests by outcome.\n");
         out.push_str("# TYPE edgeguard_requests_total counter\n");
-        for (i, label) in OUTCOMES.iter().enumerate() {
-            let v = self.requests[i].load(Ordering::Relaxed);
+        for outcome in Outcome::ALL {
+            let v = self.requests[outcome as usize].load(Ordering::Relaxed);
             out.push_str(&format!(
-                "edgeguard_requests_total{{outcome=\"{label}\"}} {v}\n"
+                "edgeguard_requests_total{{outcome=\"{outcome}\"}} {v}\n"
             ));
         }
 
@@ -1289,6 +1736,32 @@ impl Metrics {
                         "edgeguard_tls_handshakes_total{{listener=\"{name}\"}} {}\n",
                         stats.tls_handshakes()
                     ));
+                }
+                out.push_str(
+                    "# HELP edgeguard_tls_handshake_versions_total Successful TLS handshakes, by \
+                     listener and the protocol version negotiated: the clients still on TLS 1.2.\n\
+                     # TYPE edgeguard_tls_handshake_versions_total counter\n",
+                );
+                for (name, stats) in &tls {
+                    for (version, v) in crate::serve::TLS_VERSIONS.iter().zip(stats.tls_versions())
+                    {
+                        out.push_str(&format!(
+                            "edgeguard_tls_handshake_versions_total{{listener=\"{name}\",version=\"{version}\"}} {v}\n"
+                        ));
+                    }
+                }
+                out.push_str(
+                    "# HELP edgeguard_tls_handshake_groups_total Successful TLS handshakes, by \
+                     listener and the key-exchange group negotiated: X25519MLKEM768 is the \
+                     post-quantum hybrid (tls.post_quantum), the others classical.\n\
+                     # TYPE edgeguard_tls_handshake_groups_total counter\n",
+                );
+                for (name, stats) in &tls {
+                    for (group, v) in crate::tls::TLS_GROUPS.iter().zip(stats.tls_groups()) {
+                        out.push_str(&format!(
+                            "edgeguard_tls_handshake_groups_total{{listener=\"{name}\",group=\"{group}\"}} {v}\n"
+                        ));
+                    }
                 }
                 out.push_str(
                     "# HELP edgeguard_tls_handshake_failures_total Failed TLS handshakes, by \
@@ -1494,6 +1967,56 @@ impl Metrics {
             self.llm_cost_micros.load(Ordering::Relaxed)
         ));
 
+        out.push_str(
+            "# HELP edgeguard_llm_cache_requests_total LLM response cache lookups, by result \
+             (hit, miss, bypass).\n",
+        );
+        out.push_str("# TYPE edgeguard_llm_cache_requests_total counter\n");
+        for (i, result) in LLM_CACHE_RESULTS.iter().enumerate() {
+            out.push_str(&format!(
+                "edgeguard_llm_cache_requests_total{{result=\"{result}\"}} {}\n",
+                self.llm_cache_results[i].load(Ordering::Relaxed)
+            ));
+        }
+        for (name, help, v) in [
+            (
+                "edgeguard_llm_cache_saved_tokens_total",
+                "Tokens LLM response cache hits did not spend upstream.",
+                &self.llm_cache_saved_tokens,
+            ),
+            (
+                "edgeguard_llm_cache_saved_microdollars_total",
+                "Cost in micro-dollars (1e-6 USD) LLM response cache hits did not spend upstream, \
+                 for priced models.",
+                &self.llm_cache_saved_micros,
+            ),
+        ] {
+            out.push_str(&format!("# HELP {name} {help}\n# TYPE {name} counter\n"));
+            out.push_str(&format!("{name} {}\n", v.load(Ordering::Relaxed)));
+        }
+        // Read from the cache the live runtime holds, not kept from the last request that used
+        // one: a reload builds a new cache (or none), and the gauges must follow it at once.
+        let (entries, bytes) = self
+            .runtime
+            .get()
+            .and_then(|rt| rt.load().llm_cache.as_ref().map(|c| c.size()))
+            .unwrap_or((0, 0));
+        for (name, help, v) in [
+            (
+                "edgeguard_llm_cache_entries",
+                "Answers the LLM response cache holds.",
+                entries,
+            ),
+            (
+                "edgeguard_llm_cache_bytes",
+                "Bytes of answers the LLM response cache holds.",
+                bytes,
+            ),
+        ] {
+            out.push_str(&format!("# HELP {name} {help}\n# TYPE {name} gauge\n"));
+            out.push_str(&format!("{name} {v}\n"));
+        }
+
         // Per-model breakdown (bounded cardinality). Tokens carry a `kind` label; cost is a separate
         // series. Rendered only for models actually seen, so a fresh proxy emits nothing here.
         {
@@ -1600,6 +2123,40 @@ impl Metrics {
             "edgeguard_llm_dlp_blocked_total {}\n",
             self.dlp_blocked.load(Ordering::Relaxed)
         ));
+        out.push_str(
+            "# HELP edgeguard_llm_dlp_ner_scans_total Buffered DLP scans that asked for the NER model, by outcome (a timeout while waiting for a slot included).\n",
+        );
+        out.push_str("# TYPE edgeguard_llm_dlp_ner_scans_total counter\n");
+        for (i, outcome) in DLP_NER_OUTCOMES.iter().enumerate() {
+            out.push_str(&format!(
+                "edgeguard_llm_dlp_ner_scans_total{{outcome=\"{outcome}\"}} {}\n",
+                self.dlp_ner_scans[i].load(Ordering::Relaxed)
+            ));
+        }
+        render_hist(
+            &mut out,
+            "edgeguard_llm_dlp_ner_seconds",
+            "Time a buffered DLP scan spent on the NER model, waiting for a slot included, in seconds.",
+            &self.dlp_ner_buckets,
+            &self.dlp_ner_sum_micros,
+            &self.dlp_ner_count,
+        );
+        out.push_str(
+            "# HELP edgeguard_llm_dlp_ner_windows_total Model runs (windows) in NER scans that finished.\n",
+        );
+        out.push_str("# TYPE edgeguard_llm_dlp_ner_windows_total counter\n");
+        out.push_str(&format!(
+            "edgeguard_llm_dlp_ner_windows_total {}\n",
+            self.dlp_ner_windows.load(Ordering::Relaxed)
+        ));
+        out.push_str(
+            "# HELP edgeguard_llm_dlp_ner_truncated_total NER scans that hit max_windows and did not read the head of the text.\n",
+        );
+        out.push_str("# TYPE edgeguard_llm_dlp_ner_truncated_total counter\n");
+        out.push_str(&format!(
+            "edgeguard_llm_dlp_ner_truncated_total {}\n",
+            self.dlp_ner_truncated.load(Ordering::Relaxed)
+        ));
 
         self.render_certs(&mut out);
         if self.trusted_header.get().is_some() {
@@ -1648,6 +2205,7 @@ impl Metrics {
 
         self.render_routes(&mut out);
         self.render_consumers(&mut out);
+        self.render_egress(&mut out);
         self.render_upstreams(&mut out);
         if let Some(runtime) = self.runtime.get() {
             crate::pool::render(&mut out, runtime.load().pools());
@@ -1712,8 +2270,9 @@ impl Metrics {
         crls.dedup_by(|a, b| a.0 == b.0);
         if !crls.is_empty() {
             out.push_str(
-                "# HELP edgeguard_tls_crl_next_update_seconds When each CRL in \
-                 tls.client_auth.crl_paths says the next one is due (unix seconds).\n\
+                "# HELP edgeguard_tls_crl_next_update_seconds When each CRL in use (a crl_paths \
+                 file, or control-plane:<id> for one the control plane pushed) says the next one \
+                 is due (unix seconds).\n\
                  # TYPE edgeguard_tls_crl_next_update_seconds gauge\n",
             );
             for (name, next) in crls {
@@ -1728,6 +2287,29 @@ impl Metrics {
     /// Per-upstream series. Every result is written, zeros included, for each upstream that has
     /// been sent a request, so an error ratio has a denominator and a numerator from the start.
     fn render_upstreams(&self, out: &mut String) {
+        // Handshakes first: a health check opens connections before any request is sent.
+        let handshakes = self
+            .upstream_handshakes
+            .get()
+            .map(|h| h.snapshot())
+            .unwrap_or_default();
+        if !handshakes.is_empty() {
+            out.push_str(
+                "# HELP edgeguard_upstream_tls_handshakes_total TLS handshakes the edge completed \
+                 to each https:// upstream, by kind: full, or resumed (a session from an earlier \
+                 connection, cheaper). One per connection the pool opens: against the \
+                 upstream's requests, how often it opens one.\n\
+                 # TYPE edgeguard_upstream_tls_handshakes_total counter\n",
+            );
+            for (upstream, counts) in &handshakes {
+                let upstream = escape_label(upstream);
+                for (kind, v) in crate::upstream::HANDSHAKE_KINDS.iter().zip(counts) {
+                    out.push_str(&format!(
+                        "edgeguard_upstream_tls_handshakes_total{{upstream=\"{upstream}\",kind=\"{kind}\"}} {v}\n"
+                    ));
+                }
+            }
+        }
         let upstreams = self.upstreams.load();
         if upstreams.is_empty() {
             return;
@@ -1853,6 +2435,81 @@ impl Metrics {
                  edgeguard_consumer_bytes_total{{consumer=\"{consumer}\",direction=\"out\"}} {}\n",
                 stats.bytes_in.load(Ordering::Relaxed),
                 stats.bytes_out.load(Ordering::Relaxed)
+            ));
+        }
+    }
+
+    /// The egress listener's series, once a router has taken the tunnel count
+    /// ([`Metrics::egress_tunnels`]). Requests by outcome and reason: `ok`/`none` always, the rest
+    /// once they occur.
+    fn render_egress(&self, out: &mut String) {
+        if !self.egress_on.load(Ordering::Relaxed) {
+            return;
+        }
+        let open = &self.egress_tunnels;
+        out.push_str(
+            "# HELP edgeguard_egress_requests_total Requests and tunnels on the egress listener, \
+             counted once as each record is written, by outcome and reason (X-Eggrd-Egress's; \
+             none without one).\n\
+             # TYPE edgeguard_egress_requests_total counter\n",
+        );
+        for outcome in Outcome::ALL {
+            for (r, reason) in EGRESS_REASONS.iter().enumerate() {
+                let v = self.egress_requests[outcome as usize * EGRESS_REASONS.len() + r]
+                    .load(Ordering::Relaxed);
+                if v > 0 || (outcome == Outcome::Ok && r == 0) {
+                    out.push_str(&format!(
+                        "edgeguard_egress_requests_total{{outcome=\"{outcome}\",reason=\"{reason}\"}} {v}\n"
+                    ));
+                }
+            }
+        }
+        out.push_str(&format!(
+            "# HELP edgeguard_egress_tunnels_open Tunnels and forwarded http:// exchanges open now \
+             on the egress listener (what egress.max_tunnels bounds).\n\
+             # TYPE edgeguard_egress_tunnels_open gauge\n\
+             edgeguard_egress_tunnels_open {}\n",
+            open.load(Ordering::Relaxed)
+        ));
+        out.push_str(&format!(
+            "# HELP edgeguard_egress_bytes_total Bytes the egress listener carried, counted when \
+             each tunnel or forwarded request ends: up = client to destination, down = \
+             destination to client.\n\
+             # TYPE edgeguard_egress_bytes_total counter\n\
+             edgeguard_egress_bytes_total{{direction=\"up\"}} {}\n\
+             edgeguard_egress_bytes_total{{direction=\"down\"}} {}\n",
+            self.egress_bytes[0].load(Ordering::Relaxed),
+            self.egress_bytes[1].load(Ordering::Relaxed)
+        ));
+        let destinations = self.egress_destinations.load();
+        if destinations.is_empty() {
+            return;
+        }
+        out.push_str(
+            "# HELP edgeguard_egress_destination_requests_total Egress requests and tunnels by \
+             destination (host:port, once eggrd reached it); at most \
+             metrics.consumer_series_max destinations, then _over_cap.\n\
+             # TYPE edgeguard_egress_destination_requests_total counter\n",
+        );
+        for (d, stats) in destinations.iter() {
+            out.push_str(&format!(
+                "edgeguard_egress_destination_requests_total{{destination=\"{}\"}} {}\n",
+                escape_label(d),
+                stats.requests.load(Ordering::Relaxed)
+            ));
+        }
+        out.push_str(
+            "# HELP edgeguard_egress_destination_bytes_total Egress bytes by destination, as \
+             edgeguard_egress_bytes_total counts them.\n\
+             # TYPE edgeguard_egress_destination_bytes_total counter\n",
+        );
+        for (d, stats) in destinations.iter() {
+            let d = escape_label(d);
+            out.push_str(&format!(
+                "edgeguard_egress_destination_bytes_total{{destination=\"{d}\",direction=\"up\"}} {}\n\
+                 edgeguard_egress_destination_bytes_total{{destination=\"{d}\",direction=\"down\"}} {}\n",
+                stats.bytes_up.load(Ordering::Relaxed),
+                stats.bytes_down.load(Ordering::Relaxed)
             ));
         }
     }
@@ -2026,14 +2683,101 @@ mod tests {
         assert!(!off.render().contains("edgeguard_consumer_"));
     }
 
+    /// With a cap of 1, the destination that took the slot keeps it: repeats of it, one after the
+    /// other or from many threads at once (when first uses race in `rcu`), never land in
+    /// `_over_cap`; only another destination does.
+    #[test]
+    fn a_destination_with_its_own_series_keeps_it_however_its_requests_race() {
+        let m = Metrics::new();
+        m.egress_tunnels();
+        m.set_consumer_series_max(1);
+        std::thread::scope(|s| {
+            for _ in 0..16 {
+                s.spawn(|| {
+                    for _ in 0..50 {
+                        m.record_egress(Outcome::Ok, None, None, Some("example.com:443"));
+                    }
+                });
+            }
+        });
+        m.record_egress(Outcome::Ok, None, None, Some("other.test:80"));
+        m.record_egress(Outcome::Ok, None, None, Some("example.com:443"));
+        let text = m.render();
+        assert!(
+            text.contains(
+                "edgeguard_egress_destination_requests_total{destination=\"example.com:443\"} 801\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "edgeguard_egress_destination_requests_total{destination=\"_over_cap\"} 1\n"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn egress_series_render_once_the_listener_registers_with_bounded_labels() {
+        let m = Metrics::new();
+        m.record_egress(Outcome::Ok, None, Some((1, 2)), Some("example.com:443"));
+        assert!(
+            !m.render().contains("edgeguard_egress_"),
+            "no egress listener, no egress series"
+        );
+        let open = m.egress_tunnels();
+        // A second router shares the one count: the gauge is the sum of both.
+        let again = m.egress_tunnels();
+        open.store(2, Ordering::Relaxed);
+        again.fetch_add(1, Ordering::Relaxed);
+        m.set_consumer_series_max(1);
+        m.record_egress(Outcome::EgressDenied, Some("not-listed"), None, None);
+        m.record_egress(Outcome::EgressDenied, Some("private-address"), None, None);
+        m.record_egress(Outcome::Unauthorized, Some("auth"), None, None);
+        // A reason outside the vocabulary is `other`, never a label of its own.
+        m.record_egress(Outcome::BadRequest, Some("made-up"), None, None);
+        m.record_egress(Outcome::Ok, None, Some((10, 20)), Some("example.com:443"));
+        m.record_egress(Outcome::Ok, None, Some((100, 200)), Some("other.test:80"));
+        let text = m.render();
+        for line in [
+            "# TYPE edgeguard_egress_requests_total counter",
+            "edgeguard_egress_requests_total{outcome=\"ok\",reason=\"none\"} 3",
+            "edgeguard_egress_requests_total{outcome=\"egress_denied\",reason=\"not-listed\"} 1",
+            "edgeguard_egress_requests_total{outcome=\"egress_denied\",reason=\"private-address\"} 1",
+            "edgeguard_egress_requests_total{outcome=\"unauthorized\",reason=\"auth\"} 1",
+            "edgeguard_egress_requests_total{outcome=\"bad_request\",reason=\"other\"} 1",
+            "# TYPE edgeguard_egress_tunnels_open gauge",
+            "edgeguard_egress_tunnels_open 3",
+            "edgeguard_egress_bytes_total{direction=\"up\"} 111",
+            "edgeguard_egress_bytes_total{direction=\"down\"} 222",
+            "edgeguard_egress_destination_requests_total{destination=\"example.com:443\"} 2",
+            "edgeguard_egress_destination_requests_total{destination=\"_over_cap\"} 1",
+            "edgeguard_egress_destination_bytes_total{destination=\"example.com:443\",direction=\"down\"} 22",
+            "edgeguard_egress_destination_bytes_total{destination=\"_over_cap\",direction=\"up\"} 100",
+        ] {
+            assert!(text.contains(line), "{line} in {text}");
+        }
+        assert!(!text.contains("made-up"));
+        assert!(!text.contains("other.test"));
+        // Only what occurred, besides ok/none: no zero series for the other pairs.
+        assert!(!text.contains("reason=\"port\""));
+
+        let off = Metrics::new();
+        off.set_consumer_series_max(0);
+        off.egress_tunnels();
+        off.record_egress(Outcome::Ok, None, Some((1, 1)), Some("example.com:443"));
+        let text = off.render();
+        assert!(text.contains("edgeguard_egress_requests_total{outcome=\"ok\",reason=\"none\"} 1"));
+        assert!(!text.contains("edgeguard_egress_destination_"));
+    }
+
     #[test]
     fn records_and_renders_request_outcomes() {
         let m = Metrics::new();
-        m.record_request("ok");
-        m.record_request("ok");
-        m.record_request("rate_limited");
-        // An unknown outcome falls into the `other` bucket, not "ok".
-        m.record_request("totally_unknown");
+        m.record_request(Outcome::Ok);
+        m.record_request(Outcome::Ok);
+        m.record_request(Outcome::RateLimited);
+        m.record_request(Outcome::IpDenied);
 
         let text = m.render();
         assert!(
@@ -2045,9 +2789,46 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains("edgeguard_requests_total{outcome=\"other\"} 1"),
+            text.contains("edgeguard_requests_total{outcome=\"ip_denied\"} 1"),
             "{text}"
         );
+        assert!(!text.contains("outcome=\"other\""), "{text}");
+    }
+
+    /// Every outcome `finish` can write is an [`Outcome`], so this is every one: each has its own
+    /// series, counted on its own, and is the access log's `outcome` for the same request.
+    #[test]
+    fn every_outcome_has_a_series_of_its_own() {
+        let m = Metrics::new();
+        let mut labels = std::collections::HashSet::new();
+        for (i, outcome) in Outcome::ALL.into_iter().enumerate() {
+            assert_eq!(outcome as usize, i, "{outcome} is not at its index in ALL");
+            assert!(labels.insert(outcome.label()), "{outcome} twice");
+            assert!(
+                outcome
+                    .label()
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b == b'_'),
+                "{outcome}"
+            );
+            // i + 1 of this one, so each count is told apart from its neighbours'.
+            for _ in 0..=i {
+                m.record_request(outcome);
+            }
+        }
+        let text = m.render();
+        for (i, outcome) in Outcome::ALL.into_iter().enumerate() {
+            let line = format!(
+                "edgeguard_requests_total{{outcome=\"{outcome}\"}} {}\n",
+                i + 1
+            );
+            assert!(text.contains(&line), "{line}{text}");
+        }
+        let series = text
+            .lines()
+            .filter(|l| l.starts_with("edgeguard_requests_total{"))
+            .count();
+        assert_eq!(series, Outcome::ALL.len(), "{text}");
     }
 
     #[test]
@@ -2129,8 +2910,13 @@ mod tests {
     #[test]
     fn usage_accumulates_drains_and_restores() {
         let m = Metrics::new();
-        m.add_usage_request("ok"); // proxied — not blocked
-        m.add_usage_request("forbidden"); // edge-denied — also counts toward `blocked`
+        m.add_usage_request(Outcome::Ok, 200, None); // proxied — not blocked
+        m.add_usage_request(Outcome::Forbidden, 403, None); // edge-denied — also counts toward `blocked`
+        m.add_usage_request(Outcome::IpDenied, 403, None); // an `[access]` rule: denied by the edge too
+        m.add_usage_request(Outcome::CorsPreflight, 204, None); // answered, not denied
+        m.add_usage_request(Outcome::BadGateway, 502, None); // the edge's own 5xx
+        m.add_usage_request(Outcome::Ok, 503, None); // the upstream's 5xx, proxied as is
+        m.add_usage_request(Outcome::Ok, 499, None); // not a 5xx
         m.add_usage_bytes(100, 250);
         m.add_usage_bytes(0, 50);
         // LLM token usage also drains for the cost report (gateway L4).
@@ -2145,8 +2931,9 @@ mod tests {
         );
         // Drain returns the accrued delta and zeroes the accumulator.
         let drained = m.drain_usage();
-        assert_eq!(drained.requests, 2);
-        assert_eq!(drained.blocked, 1); // only the "forbidden" request
+        assert_eq!(drained.requests, 7);
+        assert_eq!(drained.blocked, 2); // the "forbidden" and "ip_denied" requests
+        assert_eq!(drained.status_5xx, 2, "the 502 and the 503, not the 499");
         assert_eq!(drained.ingress_bytes, 100);
         assert_eq!(drained.egress_bytes, 300);
         assert_eq!(drained.tokens_in, 1_000);
@@ -2156,6 +2943,125 @@ mod tests {
         // Restore (failed-report path) re-adds it for the next period.
         m.restore_usage(&drained);
         assert_eq!(m.drain_usage(), drained);
+    }
+
+    #[test]
+    fn a_report_names_its_consumers_and_they_add_up_to_its_requests() {
+        let m = Metrics::new();
+        m.set_consumer_series_max(100);
+        // 10,000 principals in one interval: 100 keep their own series, the rest share `_over_cap`.
+        for i in 0..10_000 {
+            let who = format!("key-{i:05}");
+            let stats = m.consumer_stats(Some(&who)).unwrap();
+            m.add_usage_request(Outcome::Ok, 200, Some(&stats));
+        }
+        let alice = m.consumer_stats(Some("key-00007")).unwrap();
+        for _ in 0..4 {
+            m.add_usage_request(Outcome::Ok, 200, Some(&alice));
+        }
+        // Refused before authentication: the anonymous consumer's.
+        for _ in 0..3 {
+            m.add_usage_request(Outcome::Unauthorized, 401, None);
+        }
+        let drained = m.drain_usage();
+        assert_eq!(drained.requests, 10_007);
+        assert_eq!(
+            drained.consumers.iter().map(|c| c.requests).sum::<u64>(),
+            drained.requests
+        );
+        assert!(
+            drained.consumers.len() <= 100 + 2,
+            "the cap, `_anon` and `_over_cap`: {}",
+            drained.consumers.len()
+        );
+        let first: Vec<(&str, u64)> = drained
+            .consumers
+            .iter()
+            .take(3)
+            .map(|c| (c.consumer.as_str(), c.requests))
+            .collect();
+        assert_eq!(
+            first,
+            [("_over_cap", 9_900), ("key-00007", 5), ("_anon", 3)],
+            "busiest first"
+        );
+        assert_eq!(drained.blocked, 3);
+        assert!(m.drain_usage().is_empty(), "drained to zero");
+
+        // A failed report puts each share back on its own series.
+        m.restore_usage(&drained);
+        assert_eq!(m.drain_usage(), drained);
+
+        // Off: no consumers, and the request count is the plain total.
+        let off = Metrics::new();
+        off.set_consumer_series_max(0);
+        off.add_usage_request(Outcome::Ok, 200, None);
+        off.add_usage_request(Outcome::Ok, 200, None);
+        let drained = off.drain_usage();
+        assert_eq!((drained.requests, drained.consumers.len()), (2, 0));
+    }
+
+    #[test]
+    fn restored_usage_keeps_every_request_and_takes_no_consumer_slot() {
+        // A spool written with per-consumer series off, restored with them on: every request is
+        // still reported, under the anonymous consumer.
+        let off = Metrics::new();
+        off.set_consumer_series_max(0);
+        for _ in 0..3 {
+            off.add_usage_request(Outcome::Ok, 200, None);
+        }
+        let spooled = off.drain_usage();
+        assert_eq!((spooled.requests, spooled.consumers.len()), (3, 0));
+        let on = Metrics::new();
+        on.set_consumer_series_max(100);
+        on.restore_usage(&spooled);
+        let drained = on.drain_usage();
+        assert_eq!(drained.requests, 3, "nothing lost");
+        assert_eq!(
+            drained.consumers,
+            [ConsumerUsage {
+                consumer: ANON_CONSUMER.into(),
+                requests: 3
+            }]
+        );
+
+        // A restored principal gets no series and takes no slot: with a cap of 1, the next
+        // consumer still gets its own.
+        let m = Metrics::new();
+        m.set_consumer_series_max(1);
+        m.restore_usage(&DrainedUsage {
+            requests: 5,
+            consumers: vec![ConsumerUsage {
+                consumer: "apikey:old".into(),
+                requests: 5,
+            }],
+            ..Default::default()
+        });
+        assert!(!m.render().contains("apikey:old"), "no series for it");
+        let new = m.consumer_stats(Some("apikey:new")).unwrap();
+        assert!(!std::sync::Arc::ptr_eq(
+            &new,
+            &m.consumer_stats(Some("apikey:other")).unwrap()
+        ));
+        m.add_usage_request(Outcome::Ok, 200, Some(&new));
+        // Two principals in one report against a cap of 1: the smaller is folded, so the report
+        // keeps its bound.
+        let drained = m.drain_usage();
+        assert_eq!(drained.requests, 6);
+        assert_eq!(
+            drained.consumers,
+            [
+                ConsumerUsage {
+                    consumer: "apikey:old".into(),
+                    requests: 5
+                },
+                ConsumerUsage {
+                    consumer: OVER_CAP.into(),
+                    requests: 1
+                },
+            ]
+        );
+        assert!(m.drain_usage().is_empty(), "carried once");
     }
 
     #[test]
@@ -2348,7 +3254,7 @@ mod tests {
         }
         let map = m.per_model.lock().unwrap();
         assert!(map.len() <= MAX_LLM_MODEL_SERIES + 1, "len={}", map.len());
-        assert!(map.contains_key(LLM_MODEL_OVERFLOW));
+        assert!(map.contains_key(OVER_CAP));
     }
 
     #[test]
@@ -2415,6 +3321,36 @@ mod tests {
         );
         let text = m.render();
         assert!(text.contains("model=\"evil\\\"\\nmodel\""), "{text}");
+    }
+
+    #[test]
+    fn dlp_ner_counters() {
+        let m = Metrics::new();
+        let text = m.render();
+        assert!(text.contains("edgeguard_llm_dlp_ner_scans_total{outcome=\"ok\"} 0"));
+        use crate::dlp::{NerRun, NerStatus};
+        let run = |status, windows, truncated| NerRun {
+            status,
+            seconds: 0.02,
+            windows,
+            truncated,
+        };
+        m.record_dlp_ner(&run(NerStatus::Ran, 3, false));
+        m.record_dlp_ner(&run(NerStatus::Ran, 8, true));
+        m.record_dlp_ner(&run(NerStatus::Timeout, 0, false));
+        m.record_dlp_ner(&run(NerStatus::Off, 0, false)); // not counted
+        let text = m.render();
+        for want in [
+            "edgeguard_llm_dlp_ner_scans_total{outcome=\"ok\"} 2",
+            "edgeguard_llm_dlp_ner_scans_total{outcome=\"timeout\"} 1",
+            "edgeguard_llm_dlp_ner_scans_total{outcome=\"error\"} 0",
+            "edgeguard_llm_dlp_ner_seconds_count 3",
+            "edgeguard_llm_dlp_ner_seconds_bucket{le=\"0.025\"} 3",
+            "edgeguard_llm_dlp_ner_windows_total 11",
+            "edgeguard_llm_dlp_ner_truncated_total 1",
+        ] {
+            assert!(text.contains(want), "missing {want}:\n{text}");
+        }
     }
 
     #[test]

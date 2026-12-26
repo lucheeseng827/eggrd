@@ -82,6 +82,11 @@ pub enum DeferSource {
     /// This edge's **own** ledger. Usually a certificate cache that is not durable, so every
     /// restart re-orders — fixable here, by making the ACME cache directory survive a restart.
     Local,
+    /// The control plane **refused this edge** a lease (`401`/`403`): its edge credential was
+    /// revoked or is wrong, or its app requires a client certificate this edge did not present.
+    /// The fleet's books are up and this edge is not admitted to them, so it does not order on its
+    /// own. Fixed by giving the edge a working credential (and certificate), or stopping it.
+    Refused,
 }
 
 impl DeferSource {
@@ -89,6 +94,7 @@ impl DeferSource {
         match self {
             DeferSource::Fleet => "fleet",
             DeferSource::Local => "local",
+            DeferSource::Refused => "refused",
         }
     }
 }
@@ -135,7 +141,9 @@ pub enum Issuance {
 /// # A control plane that is down must not stop certificate issuance
 ///
 /// Any failure reaching the control plane — unreachable, timing out, 5xx, a control plane too old
-/// to have the endpoint — falls through to the local budget. That degrades fleet-wide coordination
+/// to have the endpoint — falls through to the local budget. A `401`/`403` is not one of those: the
+/// control plane is up and has refused this edge ([`DeferSource::Refused`]), so the order is deferred
+/// rather than sent under a budget that cannot see the fleet's. That degrades fleet-wide coordination
 /// to per-edge coordination, which is exactly where things stood before leases existed. Failing
 /// closed instead would turn a control-plane outage into fleet-wide certificate expiry, a far worse
 /// failure than the one being guarded against.
@@ -201,6 +209,29 @@ async fn check_budget(
             // The control plane keeps no books for this CA, so there is nothing fleet-wide to
             // apply and the local ledger below is the only guard there is.
             Ok(LeaseVerdict::Unmanaged) => {}
+            // Refused, not down. Falling back to the local budget here would let an edge the
+            // fleet has shut out keep spending the CA allowance the fleet shares, uncounted. Defer
+            // instead: the current certificate (if any) keeps serving, and the next check asks
+            // again, so restoring the edge's credential restores issuance.
+            Ok(LeaseVerdict::Refused { status }) => {
+                warn!(
+                    source = DeferSource::Refused.label(),
+                    status,
+                    domains = ?acme.domains,
+                    "ACME issuance deferred: the control plane REFUSED this edge a fleet lease \
+                     (revoked or wrong edge credential, or a client certificate its app requires \
+                     is missing). Not ordering under the local budget, which would spend the \
+                     fleet's shared CA allowance uncounted. Fix the edge's credential, or stop it."
+                );
+                return Err(Issuance::Deferred {
+                    bucket: "admission".into(),
+                    key: format!("HTTP {status}"),
+                    // No time to give: nothing about the CA's books changes. The renewal loop asks
+                    // again on its own schedule, so a fixed credential is picked up then.
+                    retry_at_unix: 0,
+                    source: DeferSource::Refused,
+                });
+            }
             Err(e) => {
                 // Logged at warn, not error: issuance still proceeds under the local budget. It is
                 // worth seeing because while this is happening the fleet-wide limit is unguarded.
@@ -320,6 +351,13 @@ pub async fn obtain_certificate_replacing(
     let dns = dns01
         .then(|| crate::acme_dns::DnsProvider::from_cfg(&acme.dns))
         .transpose()?;
+    if let Some(credentials) = dns.as_ref().and_then(|d| d.credentials_from()) {
+        info!(
+            provider = %acme.dns.provider,
+            credentials,
+            "DNS-01: the provider's credentials come from here"
+        );
+    }
 
     // Ask the budget before asking the CA. A CA that refuses an order still counts it, so the only
     // place this check is worth anything is before the request leaves.
@@ -577,7 +615,7 @@ pub struct AcmeHttp(reqwest::Client);
 /// URL will not load; `main` builds one at startup for that reason, before any order needs it.
 pub fn http_client(acme: &AcmeCfg) -> Result<AcmeHttp> {
     anyhow::ensure!(
-        acme.directory_url.trim().starts_with("https://"),
+        crate::outbound::is_https(&acme.directory_url),
         "tls.acme.directory_url {:?} is not https://: an ACME server is reached over https only \
          (RFC 8555)",
         acme.directory_url
@@ -798,6 +836,19 @@ impl Drop for AbortOnDrop {
 
 #[cfg(test)]
 mod tests {
+    /// The directory must be https://, in any case: a URL's scheme is case-insensitive.
+    #[test]
+    fn the_directory_must_be_https_in_any_case() {
+        let acme = |url: &str| AcmeCfg {
+            directory_url: url.into(),
+            ..AcmeCfg::default()
+        };
+        assert!(http_client(&acme("HTTPS://acme.internal/directory")).is_ok());
+        let e = http_client(&acme("http://acme.internal/directory"))
+            .err()
+            .unwrap();
+        assert!(format!("{e:#}").contains("is not https://"), "{e:#}");
+    }
 
     /// Settings that cannot work fail before anything is sent: no account, no order, no budget
     /// spent. The directory URL is unroutable on purpose — reaching it would be the bug.
@@ -915,6 +966,262 @@ mod tests {
             der.windows(wildcard.len())
                 .any(|w| w == wildcard.as_bytes()),
             "the certificate covers {wildcard}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A stand-in for Route 53's API that applies each change to challtestsrv, where Pebble looks
+    /// the records up: an `UPSERT` replaces the name's values, a `DELETE` clears them. An `UPSERT`
+    /// that only adds values adds them, so the values already there are never cleared while Pebble
+    /// may be looking (Route 53 applies a change at once). It keeps the sets too, so the provider's
+    /// reads (`ListResourceRecordSets`) see what it wrote. Returns its address and the actions it
+    /// applied.
+    async fn route53_on_challtestsrv(
+        challtestsrv: String,
+    ) -> (std::net::SocketAddr, Arc<std::sync::Mutex<Vec<String>>>) {
+        let actions: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+        let sets: Arc<std::sync::Mutex<HashMap<String, Vec<String>>>> = Arc::default();
+        let log = Arc::clone(&actions);
+        let http = crate::tls::reqwest_client();
+        let app = axum::Router::new().fallback(axum::routing::any(
+            move |method: axum::http::Method, uri: axum::http::Uri, body: String| {
+                let (http, log, sets, challtestsrv) = (
+                    http.clone(),
+                    Arc::clone(&log),
+                    Arc::clone(&sets),
+                    challtestsrv.clone(),
+                );
+                async move {
+                    if method == axum::http::Method::GET && uri.path().ends_with("/rrset") {
+                        let name = uri
+                            .query()
+                            .unwrap_or("")
+                            .split('&')
+                            .find_map(|kv| kv.strip_prefix("name="))
+                            .unwrap_or("")
+                            .to_string();
+                        let listed = sets.lock().unwrap().get(&name).map_or(String::new(), |values| {
+                            let records: String = values
+                                .iter()
+                                .map(|v| format!("<ResourceRecord><Value>\"{v}\"</Value></ResourceRecord>"))
+                                .collect();
+                            format!(
+                                "<ResourceRecordSet><Name>{name}</Name><Type>TXT</Type><TTL>60</TTL>\
+                                 <ResourceRecords>{records}</ResourceRecords></ResourceRecordSet>"
+                            )
+                        });
+                        return format!(
+                            "<ListResourceRecordSetsResponse><ResourceRecordSets>{listed}\
+                             </ResourceRecordSets></ListResourceRecordSetsResponse>"
+                        );
+                    }
+                    if method == axum::http::Method::GET {
+                        return "<GetChangeResponse><ChangeInfo><Id>/change/C1</Id>\
+                                <Status>INSYNC</Status></ChangeInfo></GetChangeResponse>"
+                            .to_string();
+                    }
+                    let between = |text: &str, tag: &str| -> Vec<String> {
+                        text.split(&format!("<{tag}>"))
+                            .skip(1)
+                            .filter_map(|rest| rest.split(&format!("</{tag}>")).next())
+                            .map(|v| v.trim_matches('"').to_string())
+                            .collect()
+                    };
+                    let action = between(&body, "Action").remove(0);
+                    let name = between(&body, "Name").remove(0);
+                    let values = between(&body, "Value");
+                    let set = |path: &str, json: serde_json::Value| {
+                        http.post(format!("{challtestsrv}{path}")).json(&json).send()
+                    };
+                    let held = sets.lock().unwrap().get(&name).cloned().unwrap_or_default();
+                    let adds_only =
+                        action == "UPSERT" && held.iter().all(|v| values.contains(v));
+                    if !adds_only {
+                        set("/clear-txt", serde_json::json!({ "host": name }))
+                            .await
+                            .unwrap()
+                            .error_for_status()
+                            .unwrap();
+                    }
+                    if action == "UPSERT" {
+                        let new = values.iter().filter(|v| !adds_only || !held.contains(v));
+                        for value in new {
+                            set("/set-txt", serde_json::json!({ "host": name, "value": value }))
+                                .await
+                                .unwrap()
+                                .error_for_status()
+                                .unwrap();
+                        }
+                        sets.lock().unwrap().insert(name.clone(), values);
+                    } else {
+                        sets.lock().unwrap().remove(&name);
+                    }
+                    log.lock().unwrap().push(format!("{action} {name}"));
+                    "<ChangeResourceRecordSetsResponse><ChangeInfo><Id>/change/C1</Id>\
+                     <Status>PENDING</Status></ChangeInfo></ChangeResourceRecordSetsResponse>"
+                        .to_string()
+                }
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (addr, actions)
+    }
+
+    /// The Route 53 stand-in the Pebble test uses, driven by the real provider against a stub of
+    /// challtestsrv: what Pebble would look up is both values while the order runs, and nothing
+    /// after. Runs without Pebble, so a broken stand-in is found here, not in the scheduled job.
+    #[tokio::test]
+    async fn the_route53_stand_in_gives_challtestsrv_what_the_provider_wrote() {
+        let txt: Arc<std::sync::Mutex<HashMap<String, Vec<String>>>> = Arc::default();
+        let calls: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+        let (held, called) = (Arc::clone(&txt), Arc::clone(&calls));
+        let challtestsrv = axum::Router::new().fallback(axum::routing::any(
+            move |uri: axum::http::Uri, body: String| {
+                let (held, called) = (Arc::clone(&held), Arc::clone(&called));
+                async move {
+                    let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+                    let host = json["host"].as_str().unwrap().to_string();
+                    called.lock().unwrap().push(format!(
+                        "{} {}",
+                        uri.path(),
+                        json["value"].as_str().unwrap_or("")
+                    ));
+                    let mut txt = held.lock().unwrap();
+                    match uri.path() {
+                        "/set-txt" => txt
+                            .entry(host)
+                            .or_default()
+                            .push(json["value"].as_str().unwrap().to_string()),
+                        _ => {
+                            txt.remove(&host);
+                        }
+                    }
+                }
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ctsrv = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, challtestsrv).await.unwrap() });
+        let (route53, actions) = route53_on_challtestsrv(format!("http://{ctsrv}")).await;
+
+        let provider = crate::acme_dns::DnsProvider::route53_with_keys(
+            &format!("http://{route53}"),
+            "ZSTANDIN",
+        );
+        let name = "_acme-challenge.example.test";
+        let wild = provider.publish(name, "for-the-wildcard").await.unwrap();
+        let apex = provider.publish(name, "for-the-apex").await.unwrap();
+        assert_eq!(
+            txt.lock().unwrap().get("_acme-challenge.example.test."),
+            Some(&vec![
+                "for-the-wildcard".to_string(),
+                "for-the-apex".to_string()
+            ])
+        );
+        provider.remove(&wild).await.unwrap();
+        provider.remove(&apex).await.unwrap();
+        assert!(txt.lock().unwrap().is_empty());
+        // The apex's value is added beside the wildcard's, which stays published throughout; the
+        // record is cleared only to take a value out.
+        assert_eq!(
+            *calls.lock().unwrap(),
+            [
+                "/set-txt for-the-wildcard",
+                "/set-txt for-the-apex",
+                "/clear-txt ",
+                "/set-txt for-the-apex",
+                "/clear-txt ",
+            ]
+        );
+        let record = "_acme-challenge.example.test.";
+        assert_eq!(
+            *actions.lock().unwrap(),
+            [
+                format!("UPSERT {record}"),
+                format!("UPSERT {record}"),
+                format!("UPSERT {record}"),
+                format!("DELETE {record}"),
+            ]
+        );
+    }
+
+    // The wildcard issuance again, through the Route 53 provider: signed changes to a stand-in for
+    // its API, which applies them to challtestsrv. A wildcard and its base name share
+    // `_acme-challenge.<domain>`, so the record set holds both values while the CA checks them.
+    #[tokio::test]
+    #[ignore = "requires a live test ACME CA (Pebble) + challtestsrv — see the module test comment"]
+    async fn acme_dns01_wildcard_through_route53_against_pebble() {
+        let Ok(directory_url) = std::env::var("EDGEGUARD_TEST_ACME_DIR") else {
+            eprintln!("skipping: set EDGEGUARD_TEST_ACME_DIR");
+            return;
+        };
+        let dns_url = std::env::var("EDGEGUARD_TEST_ACME_DNS_URL")
+            .unwrap_or_else(|_| "http://localhost:8055".into());
+        let domain =
+            std::env::var("EDGEGUARD_TEST_ACME_DOMAIN").unwrap_or_else(|_| "edgeguard.test".into());
+        crate::tls::init_crypto();
+        let (route53, actions) = route53_on_challtestsrv(dns_url).await;
+        std::env::set_var("AWS_ACCESS_KEY_ID", "AKIDPEBBLE");
+        std::env::set_var("AWS_SECRET_ACCESS_KEY", "pebble-secret");
+        std::env::remove_var("AWS_SESSION_TOKEN");
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("eg-acme-route53-{stamp}"));
+        std::fs::create_dir_all(&base).unwrap();
+        let cert_path = base.join("cert.pem").to_string_lossy().into_owned();
+        let key_path = base.join("key.pem").to_string_lossy().into_owned();
+        let wildcard = format!("*.{domain}");
+        let acme = AcmeCfg {
+            enabled: true,
+            domains: vec![wildcard.clone(), domain.clone()],
+            email: "ci@example.test".into(),
+            directory_url,
+            cache_dir: base.to_string_lossy().into_owned(),
+            accept_tos: true,
+            challenge: "dns-01".into(),
+            dns: crate::config::AcmeDnsCfg {
+                provider: "route53".into(),
+                zone_id: "ZPEBBLE".into(),
+                api_base: format!("http://{route53}"),
+                propagation_secs: 0,
+                ..Default::default()
+            },
+            ..AcmeCfg::default()
+        };
+        let tls = TlsCfg {
+            enabled: true,
+            cert_path: cert_path.clone(),
+            key_path: key_path.clone(),
+            acme: acme.clone(),
+            ..TlsCfg::default()
+        };
+
+        obtain_certificate(&acme, &tls, None)
+            .await
+            .expect("ACME DNS-01 wildcard issuance through Route 53 against Pebble");
+
+        let leaf = crate::tls::load_certs(&cert_path).unwrap();
+        let der = leaf[0].as_ref();
+        assert!(
+            der.windows(wildcard.len())
+                .any(|w| w == wildcard.as_bytes()),
+            "the certificate covers {wildcard}"
+        );
+        // Both values at the one name, then out again: the set rewritten, then deleted.
+        let record = format!("_acme-challenge.{domain}.");
+        assert_eq!(
+            *actions.lock().unwrap(),
+            [
+                format!("UPSERT {record}"),
+                format!("UPSERT {record}"),
+                format!("UPSERT {record}"),
+                format!("DELETE {record}"),
+            ]
         );
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -1263,7 +1570,7 @@ mod tests {
             listener,
             443,
             308,
-            vec![],
+            crate::tls::RedirectHosts::default(),
             Some(challenges.clone()),
             crate::serve::ServeOpts::default(),
             stop_rx,

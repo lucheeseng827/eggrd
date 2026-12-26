@@ -1,0 +1,121 @@
+# eggrd 0.8 behind Cloudflare: a proxied DNS record ("orange cloud") in front of one app.
+#
+# Cloudflare terminates the visitor's TLS, then opens its own TLS connection to this edge and
+# appends the visitor's address to X-Forwarded-For. Two things decide who may write that header:
+#
+#   - trusted_forwarders: the TCP peer must be one of Cloudflare's published ranges.
+#     update-ranges.sh rewrites the block between the markers; run it on a schedule.
+#   - trusted_forwarder_names + [tls.client_auth]: the peer must also present the client
+#     certificate YOU uploaded to Cloudflare for Authenticated Origin Pulls (zone-level with your
+#     own certificate, or per-hostname). Cloudflare's addresses are shared by every Cloudflare
+#     customer, and so is its default origin-pull certificate: either one alone proves "some
+#     Cloudflare zone", not yours. Your own certificate proves yours.
+#
+# With mode = "required", a connection that does not present that certificate fails the TLS
+# handshake: nothing but your zone reaches the app, whoever finds this server's address
+# (EG-HARD-001). Point health checks at the admin port, which is plain HTTP on loopback.
+#
+# Every key here passes `edgeguard doctor` with 0 errors on 0.8 (with the files in place).
+
+[server]
+port = 443
+upstream = "http://127.0.0.1:8000"
+admin_port = 9090
+admin_addr = "127.0.0.1"
+# Cloudflare appends exactly one entry, the visitor, to X-Forwarded-For.
+trust_forwarded_for = true
+forwarded_hops = 1
+# BEGIN cloudflare-ranges: written by update-ranges.sh from https://www.cloudflare.com/ips-v4 and ips-v6 on 2026-11-13
+trusted_forwarders = [
+  "173.245.48.0/20",
+  "103.21.244.0/22",
+  "103.22.200.0/22",
+  "103.31.4.0/22",
+  "141.101.64.0/18",
+  "108.162.192.0/18",
+  "190.93.240.0/20",
+  "188.114.96.0/20",
+  "197.234.240.0/22",
+  "198.41.128.0/17",
+  "162.158.0.0/15",
+  "104.16.0.0/13",
+  "104.24.0.0/14",
+  "172.64.0.0/13",
+  "131.0.72.0/22",
+  "2400:cb00::/32",
+  "2606:4700::/32",
+  "2803:f800::/32",
+  "2405:b500::/32",
+  "2405:8100::/32",
+  "2a06:98c0::/29",
+  "2c0f:f248::/32",
+]
+# END cloudflare-ranges
+# The name in the certificate you uploaded to Cloudflare for Authenticated Origin Pulls.
+trusted_forwarder_names = ["origin-pull.app.example.com"]
+# The names this zone serves. Anything else is 421 before the WAF, auth and the limits.
+allowed_hosts = ["app.example.com"]
+header_read_timeout = "30s"
+max_connections = 1024
+drain_delay = "2s"
+drain_timeout = "10s"
+
+[tls]
+enabled = true
+# Any certificate Cloudflare's "Full (strict)" mode accepts for app.example.com: a Cloudflare
+# Origin CA certificate (15 years, trusted only by Cloudflare) or a public one.
+cert_path = "/etc/edgeguard/tls/origin.pem"
+key_path = "/etc/edgeguard/tls/origin.key"
+# No plain-HTTP listener: Cloudflare redirects visitors to HTTPS at its edge ("Always Use HTTPS"),
+# and a listener here would be one that every address on the internet can reach.
+redirect_port = 0
+
+[tls.client_auth]
+mode = "required"
+# The CA that issued the origin-pull certificate you uploaded, and nothing else.
+ca_path = "/etc/edgeguard/pki/origin-pull-ca.pem"
+
+[headers]
+hsts = true
+csp = "default-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+referrer_policy = "strict-origin-when-cross-origin"
+permissions_policy = "geolocation=(), microphone=(), camera=()"
+frame_options = "DENY"
+force_secure_cookies = true
+# Cloudflare sets its own Server header on the way out; these are the app's.
+strip = ["Server", "X-Powered-By"]
+
+[auth]
+# A public site: visitors sign in to the app itself. The edge's part here is the network boundary,
+# the limits, the WAF and the headers.
+mode = "none"
+
+[waf]
+mode = "block"
+
+[ratelimit]
+enabled = true
+# Per visitor, by the address Cloudflare reports. Cloudflare's own rate limiting runs before this
+# and sees every zone's traffic; this one sees only yours, with the routes the app needs.
+rate = "120/min"
+burst = 60
+
+# EG-HARD-121: credential endpoints.
+[[ratelimit.routes]]
+path = "/api/login"
+rate = "5/min"
+burst = 3
+name = "login"
+
+# EG-HARD-125: one-time codes, limited for what sending costs.
+[[ratelimit.routes]]
+path = "/api/otp/send"
+rate = "5/hour"
+burst = 3
+name = "otp-send"
+
+[[ratelimit.routes]]
+path = "/api/otp/verify"
+rate = "10/min"
+burst = 5
+name = "otp-verify"

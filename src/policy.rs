@@ -34,6 +34,12 @@ pub struct Pushed {
 /// The two layers of policy, and the runtime built from them.
 pub struct Policy {
     layers: Mutex<Layers>,
+    /// `[connect]` as the process started with it: its listener's connectors, which a reload does
+    /// not change.
+    connect: crate::config::ConnectCfg,
+    /// `[egress] enabled` and `listen` as the process started with them: the listener is bound
+    /// once.
+    egress_listener: (bool, String),
     runtime: Arc<ArcSwap<Runtime>>,
     cache: Option<Cache>,
     /// Shared with the request path: set while `boot_without_policy = "refuse"` and no pushed
@@ -71,6 +77,8 @@ impl Policy {
         });
         pending.store(managed && refuse, Ordering::Release);
         Ok(Arc::new(Policy {
+            connect: local.connect.clone(),
+            egress_listener: (local.egress.enabled, local.egress.listen.clone()),
             layers: Mutex::new(Layers {
                 local,
                 pushed: None,
@@ -82,9 +90,41 @@ impl Policy {
     }
 
     /// The config file changed: rebuild with the new file underneath whatever was pushed. On
-    /// error nothing changes.
-    pub fn set_local(&self, local: Config) -> Result<()> {
+    /// error nothing changes. Under a pushed policy the file is also checked on its own
+    /// ([`crate::egress::check_local_file`]), so a reload refuses what a restart would.
+    pub fn set_local(&self, mut local: Config) -> Result<()> {
+        // `[connect]` is read at startup: the listener keeps the connectors it started with, so
+        // the runtime is built, and its connector:// targets checked, against those. A target for
+        // a connector added since is refused until a restart, rather than failing every request.
+        if local.connect != self.connect {
+            warn!(
+                "[connect] changed in the config file, but it is read at startup: the connectors \
+                 the edge started with stay until a restart"
+            );
+            local.connect = self.connect.clone();
+        }
+        // `[egress] listen` is bound at startup; the rest of `[egress]` reloads. Turning the mode
+        // off takes effect (the listener refuses every request); turning it on needs a restart.
+        let (started_on, listen) = &self.egress_listener;
+        if local.egress.listen != *listen {
+            warn!(
+                "[egress] listen changed in the config file, but it is bound at startup: the \
+                 listener stays where it is until a restart"
+            );
+            local.egress.listen = listen.clone();
+        }
+        if local.egress.enabled && !started_on {
+            warn!("[egress] was turned on in the config file: its listener starts on a restart");
+        }
         let mut layers = self.layers.lock().expect("policy mutex poisoned");
+        // Judged on its own as well, as a restart judges it before the cached policy goes on top:
+        // with a pushed `[auth]` in force the merged build below skips the file's own key lists,
+        // and a file accepted here would otherwise stop the next start (during a control-plane
+        // outage, for as long as it lasts).
+        if layers.pushed.is_some() {
+            crate::egress::check_local_file(&local)
+                .context("the config file on its own, as a restart loads it")?;
+        }
         let local = Arc::new(local);
         self.rebuild(&local, layers.pushed.as_ref())?;
         layers.local = local;
@@ -260,6 +300,47 @@ mod tests {
             crate::build_runtime(Arc::clone(&cfg)).unwrap(),
         ));
         Policy::new(cfg, runtime, Arc::default())
+    }
+
+    #[test]
+    fn a_reload_keeps_the_connectors_the_listener_started_with() {
+        let connector = |name: &str| crate::config::ConnectorCfg {
+            name: name.into(),
+            allowed: vec![format!("spiffe://example.org/connector/{name}")],
+        };
+        let mut cfg = Config::default();
+        cfg.server.upstream = "connector://orders".into();
+        cfg.connect = crate::config::ConnectCfg {
+            enabled: true,
+            cert_path: "edge.pem".into(),
+            key_path: "edge.key".into(),
+            ca_path: "ca.pem".into(),
+            connectors: vec![connector("orders")],
+            ..Default::default()
+        };
+        let policy = policy_for(cfg.clone()).unwrap();
+        // A connector added in the file, and a target for it: the listener has never heard of it,
+        // so the reload is refused and the edge keeps what it runs.
+        let mut added = cfg.clone();
+        added.connect.connectors.push(connector("reports"));
+        added.server.upstream = "connector://reports".into();
+        let err = policy.set_local(added).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("no connector named \"reports\""),
+            "{err:#}"
+        );
+        assert_eq!(
+            policy.runtime.load().cfg.server.upstream,
+            "connector://orders"
+        );
+        // The rest of a reload applies, over the connectors the edge started with.
+        let mut edited = cfg.clone();
+        edited.connect.connectors.push(connector("reports"));
+        edited.server.max_connections = 77;
+        policy.set_local(edited).unwrap();
+        let rt = policy.runtime.load();
+        assert_eq!(rt.cfg.server.max_connections, 77);
+        assert_eq!(rt.cfg.connect, cfg.connect);
     }
 
     #[test]

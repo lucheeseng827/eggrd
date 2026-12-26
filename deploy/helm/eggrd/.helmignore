@@ -1,0 +1,5 @@
+# The render checks are for CI, and the cluster test is run by hand: neither is the packaged chart.
+ci/
+tests/
+*.md.orig
+.DS_Store

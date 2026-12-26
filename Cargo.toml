@@ -4,7 +4,7 @@
 # the /__edgeguard/* namespace, and `use edgeguard::` in tests/benches are all unchanged — only the
 # crates.io package id differs. Install with `cargo install eggrd` (installs the `edgeguard` binary).
 name = "eggrd"
-version = "0.7.3"
+version = "0.8.0-rc.1"
 edition = "2021"
 description = "A drop-in Rust edge proxy that gives any app a secure front door: auth, rate limiting, and hardened response headers, with zero changes to the upstream app."
 license = "Apache-2.0"
@@ -30,8 +30,8 @@ path = "src/main.rs"
 [dependencies]
 tokio = { version = "1", features = ["full"] }
 axum = "0.7"
-hyper = { version = "1", features = ["client", "http1", "server"] }
-hyper-util = { version = "0.1", features = ["client", "client-legacy", "http1", "server", "server-auto", "tokio"] }
+hyper = { version = "1", features = ["client", "http1", "http2", "server"] }
+hyper-util = { version = "0.1", features = ["client", "client-legacy", "http1", "http2", "server", "server-auto", "tokio"] }
 http-body-util = "0.1"
 bytes = "1"
 governor = "0.6"
@@ -48,13 +48,18 @@ regex = "1"
 # terms (known names / codenames / identifiers). Pulled in directly (the `regex` crate already
 # depends on it transitively, so this adds no new leaf to the tree) — see src/dlp.rs.
 aho-corasick = "1"
-# JWT verification (HS*/RS*/ES*/PS*/EdDSA) and JWKS parsing.
-jsonwebtoken = "9"
+# JWT verification (HS*/RS*/ES*/PS*/EdDSA) and JWKS parsing. 10 asks for a crypto backend by
+# feature: `aws_lc_rs`, the library the TLS stack already links, so ring is not compiled at all.
+# `use_pem` (a default) for `public_key_pem`.
+jsonwebtoken = { version = "10", default-features = false, features = ["aws_lc_rs", "use_pem"] }
 # JWKS fetch over HTTPS. `rustls-tls` avoids a system OpenSSL dependency; default features
 # (native-tls, gzip, …) are off — a plain GET is all the JWKS client needs.
-# Already ring-only, no change needed: `rustls-tls` => `rustls-tls-webpki-roots` => `__rustls-ring`,
-# and reqwest declares rustls/tokio-rustls/hyper-rustls with `default-features = false`.
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+# The `-no-provider` variant, so reqwest turns on no rustls provider of its own: it uses the process
+# default (`tls::init_crypto_for`, aws-lc-rs with `[upstream_tls] post_quantum`'s groups) and
+# PANICS ("No provider set") if none is installed. main() installs it right after loading the
+# config, and every reqwest client in the crate is built from `tls::reqwest_builder()`, which calls
+# `tls::init_crypto()` first (clippy.toml forbids the direct constructors).
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots-no-provider", "json"] }
 # The default trust store for `https://` upstreams (`[upstream_tls]` with no `ca_path`): the
 # Mozilla root set, compiled in, so verification needs no system CA bundle — which a distroless or
 # static-musl image does not have. The same roots reqwest's `rustls-tls` uses for the JWKS and
@@ -62,10 +67,11 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 # graph, no new crate. The upstream TLS itself is tokio-rustls, already a dependency.
 webpki-roots = "1"
 # SHA-256 of a client certificate, for its fingerprint (`[tls.client_auth]`: the `Hash=` the app
-# receives in `X-Forwarded-Client-Cert`, and the principal of a certificate with no names). ring is
-# the crypto provider every rustls dependency here is pinned to, so this is a direct edge to a node
-# already in the graph. `default-features = false` so it cannot change ring's feature set.
-ring = { version = "0.17", default-features = false }
+# receives in `X-Forwarded-Client-Cert`, and the principal of a certificate with no names), and the
+# other digest/HMAC/random uses (SigV4, password hashing helpers, the access log, reload). aws-lc-rs
+# is the crypto provider every rustls dependency here is pinned to, so this is a direct edge to a
+# node already in the graph; its API is ring-compatible. `prebuilt-nasm` so no NASM is needed.
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 # Distributed (shared-store) rate limiter for multi-replica deployments: a Redis-backed GCRA
 # store (`ratelimit.store = "redis"`). `tokio-comp` for async, `connection-manager` for
 # auto-reconnect, `tokio-rustls-comp` so `rediss://` TLS uses rustls (no system OpenSSL),
@@ -78,30 +84,33 @@ redis = { version = "1", features = ["tokio-comp", "connection-manager", "tokio-
 arc-swap = "1"
 # Watch the config file for changes (hot-reload).
 notify = "6"
-# TLS termination. `ring` is the ONLY crypto provider this crate links, so the rustls config is
-# deterministic and `CryptoProvider::from_crate_features()` resolves unambiguously.
+# TLS termination. aws-lc-rs is the ONLY crypto provider this crate links (0.8; ring until 0.7), so
+# the rustls config is deterministic and `CryptoProvider::from_crate_features()` resolves
+# unambiguously. It is here for ML-KEM: ring has none, and the hybrid post-quantum key exchange
+# X25519MLKEM768 (`[tls]` / `[upstream_tls] post_quantum`, see src/tls.rs) needs it.
 #
-# `default-features = false` is load-bearing, not tidiness. rustls's default set is
-# ["aws_lc_rs", "logging", "prefer-post-quantum", "std", "tls12"]; adding "ring" on top of it
-# links BOTH providers, which:
-#   * drags in aws-lc-sys — the graph's only cmake/bindgen C build, and by a wide margin its
-#     most expensive crate. It is also the part most likely to break on a new toolchain or a
-#     musl/cross target, i.e. exactly the static-binary/distroless promise. (Measurements in
-#     CHANGELOG.md under 0.3.1..Unreleased; they are not repeated here to drift.) And
-#   * makes `rustls::ClientConfig::builder()` PANIC ("Could not automatically determine the
-#     process-level CryptoProvider") in any crate that relies on feature-based provider
-#     selection, unless `tls::init_crypto()` has already run. It only runs when `[tls] enabled`,
-#     so `ratelimit.store = "redis"` over `rediss://` with TLS termination off used to abort the
-#     process on the first rate-limited request (the `redis` crate calls that builder).
-# So: keep every rustls-consuming dep below on an explicit ring path. `prefer-post-quantum` is
-# dropped because it *is* an aws_lc_rs alias; nothing is lost, since src/tls.rs already builds
-# the ServerConfig with an explicit ring provider and ring has no ML-KEM — the listener
-# negotiates the same TLS1.3 / X25519 / TLS_AES_256_GCM_SHA384 before and after.
-rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
+# `default-features = false` is load-bearing, not tidiness. Never let "ring" back in beside it:
+# linking BOTH providers makes `rustls::ClientConfig::builder()` PANIC ("Could not automatically
+# determine the process-level CryptoProvider") in any crate that relies on feature-based provider
+# selection — the `redis` crate does, so `ratelimit.store = "redis"` over `rediss://` used to abort
+# the process on the first rate-limited request (0.3.x). Keep every rustls-consuming dep below on
+# an explicit aws-lc-rs path; `cargo tree -e features -i rustls` must show no `ring` feature.
+#
+# The cost, measured for 0.8 (docs/OPERATIONS.md, "Post-quantum key exchange"): aws-lc-sys is now
+# the graph's slowest crate (~24 s build script, +~13 s per clean release build), the static musl
+# binary grows 12.8% (19.9 -> 22.5 MB) and the image 23.2 -> 25.9 MB. It builds with the plain C
+# compiler from its pre-generated bindings — no cmake, Go, NASM or bindgen — on both the
+# `rust:alpine` Dockerfile and `rust:1-bookworm` + musl-tools. `prefer-post-quantum` only orders
+# rustls's built-in default; src/tls.rs sets the groups explicitly either way.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "logging", "std", "tls12"] }
 # Same story: tokio-rustls's defaults are ["logging", "tls12", "aws_lc_rs"], and its `aws_lc_rs`
 # turns `rustls/aws_lc_rs` back on for the whole graph via feature unification.
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "logging", "tls12"] }
 rustls-pemfile = "2"
+# rustls's own certificate parser, already in the graph through rustls: a CRL is read with the
+# parser the verifier uses, for its issuer and scope (src/client_auth.rs) and to refuse one it
+# would not build with (src/pushed_crls.rs).
+rustls-webpki = { version = "0.103", default-features = false, features = ["std"] }
 # Adapt the axum router onto a manual hyper connection when terminating TLS ourselves.
 tower = { version = "0.5", features = ["util"] }
 # Optional response compression (gzip), applied only when `validation.compress_responses` is on
@@ -113,11 +122,11 @@ tower-http = { version = "0.6", features = ["compression-gzip"] }
 # generates the key + CSR in `finalize()`, which is why rcgen was dropped in 0.3.0:
 # nothing in this crate constructed a certificate itself any more.
 # Its default features are ["aws-lc-rs", "hyper-rustls"], and `aws-lc-rs` also forces
-# `rcgen/aws_lc_rs` + `hyper-rustls/aws-lc-rs`. The `ring` feature is the drop-in swap for it
-# (`ring` => hyper-rustls?/ring + rcgen/ring); `hyper-rustls` is re-listed because it is a
+# `rcgen/aws_lc_rs` + `hyper-rustls/aws-lc-rs`: the one provider (up to 0.7 its `ring` feature was
+# used instead, while ring was the provider); `hyper-rustls` is re-listed because it is a
 # default we still need for the ACME HTTP client. hyper-rustls and rustls-platform-verifier
 # come in transitively from here and need no entry of their own — this covers both.
-instant-acme = { version = "0.8", default-features = false, features = ["ring", "hyper-rustls", "time"] }
+instant-acme = { version = "0.8", default-features = false, features = ["aws-lc-rs", "hyper-rustls", "time"] }
 # The operating system's trust store, for the ACME directory client: instant-acme's own client
 # verified against it, and EdgeGuard now sends ACME requests through its own outbound client (for
 # the proxy and CA settings) without changing what it trusts. Already in the graph through
@@ -128,9 +137,9 @@ rustls-platform-verifier = "0.7"
 # of DIRECT use (instant-acme 0.8 builds its own key and CSR in `finalize()`), but instant-acme
 # depends on rcgen itself, so it was still compiled on every build. Declaring it here is a direct
 # edge to a node already in the graph: no new crate is compiled and no transitive dependency is
-# added. Default features are off — `x509-parser` and `aws_lc_rs` are not needed; `ring` matches
-# the provider the rest of the crate pins, and `pem` is the output format the TLS loader reads.
-rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"] }
+# added. Default features are off — `x509-parser` is not needed; `aws_lc_rs` matches the provider
+# the rest of the crate pins, and `pem` is the output format the TLS loader reads.
+rcgen = { version = "0.14", default-features = false, features = ["pem", "aws_lc_rs"] }
 # Validity dates on the generated certificate. Already in the tree (rcgen and the ACME stack pull
 # it); named here because this crate uses it directly.
 time = { version = "0.3", default-features = false, features = ["std"] }
@@ -150,7 +159,7 @@ argon2 = { version = "0.5", features = ["std"] }
 # A `version` is required alongside `path` so the published `eggrd` manifest is valid (Cargo rejects
 # a path-only dep when packaging). The default build never pulls it (optional, off by default), so
 # `cargo package`/`publish` of eggrd succeeds; the `ner` feature is a build-from-source opt-in.
-edgeguard-ner = { path = "edgeguard-ner", version = "0.1.1", optional = true }
+edgeguard-ner = { path = "edgeguard-ner", version = "0.2.0", optional = true }
 
 [features]
 # Default build is the deterministic-only edge DLP (regex + gazetteer + entropy): no ML, no ONNX,
@@ -168,7 +177,11 @@ libc = "0.2"
 # `loadtest/` (k6 + docker-compose); these criterion benches isolate the per-call cost of the
 # pure-Rust pipeline stages that the macro test can only measure end-to-end. See docs/TESTPLAN.md.
 [dev-dependencies]
+# The gRPC tests' server sends its messages and then its trailers down a channel (tests/grpc.rs).
+http-body-util = { version = "0.1", features = ["channel"] }
 criterion = { version = "0.5", features = ["html_reports"] }
+# Property tests: the egress destination matcher against `server.allowed_hosts`' (src/egress/dest.rs).
+proptest = { version = "1", default-features = false, features = ["std"] }
 
 [[bench]]
 name = "auth"

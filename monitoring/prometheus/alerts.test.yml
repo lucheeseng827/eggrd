@@ -1,5 +1,6 @@
-# promtool unit tests for alerts.yml: the edgeguard-api alerts (PROXY protocol included), and the
-# certificate alerts on the client certificates and CRLs the edge depends on:
+# promtool unit tests for alerts.yml: the edgeguard-api alerts (PROXY protocol included), the
+# certificate alerts on the client certificates and CRLs the edge depends on, and the edgeguard-llm
+# alerts (budgets, time to first token, unpriced models):
 #
 #   promtool test rules monitoring/prometheus/alerts.test.yml
 #
@@ -417,3 +418,364 @@ tests:
           returning after eject_for and failing again. The reason label on edgeguard_upstream_ejections_total
           says why: connect_error (requests could not connect) or http_5xx (it answered 5xx eject_after_5xx
           times in a row). GET /__edgeguard/upstreams shows the last error.'
+- name: a route answering 5% 5xx burns its availability budget fast; one at 0.1% does not
+  interval: 1m
+  input_series:
+  - series: edgeguard_route_requests_total{route="api",method="GET",status_class="2xx"}
+    values: 0+1900x30
+  - series: edgeguard_route_requests_total{route="api",method="GET",status_class="5xx"}
+    values: 0+100x30
+  - series: edgeguard_route_requests_total{route="web",method="GET",status_class="2xx"}
+    values: 0+999x30
+  - series: edgeguard_route_requests_total{route="web",method="GET",status_class="5xx"}
+    values: 0+1x30
+  alert_rule_test:
+  - eval_time: 1m
+    alertname: EdgeGuardRouteAvailabilityBudgetBurnFast
+    exp_alerts: []
+  - eval_time: 10m
+    alertname: EdgeGuardRouteAvailabilityBudgetBurnFast
+    exp_alerts:
+    - exp_labels:
+        route: api
+        severity: critical
+      exp_annotations:
+        summary: Route api is spending its availability error budget fast
+        description: 'Over the last hour and the last 5 minutes, route api answered 5xx at more than 14.4
+          times the rate its availability objective (edgeguard:slo_objective:availability) allows: at
+          this pace the 30-day error budget is gone in two days. Check the upstream behind it (edgeguard_upstream_requests_total
+          by result) and whether the edge itself answers 502 or 504 (edgeguard_requests_total by outcome).'
+  - eval_time: 10m
+    alertname: EdgeGuardRouteAvailabilityBudgetBurnSlow
+    exp_alerts: []
+  - eval_time: 20m
+    alertname: EdgeGuardRouteAvailabilityBudgetBurnSlow
+    exp_alerts:
+    - exp_labels:
+        route: api
+        severity: warning
+      exp_annotations:
+        summary: Route api is steadily spending its availability error budget
+        description: 'Over the last six hours and the last 30 minutes, route api answered 5xx at more than
+          6 times the rate its availability objective allows: at this pace the 30-day error budget is gone
+          in five days. Not an outage; a persistent error rate to find before it becomes one.'
+- name: 'a route answering 1% 5xx burns its availability budget slowly: a ticket, not a page'
+  interval: 1m
+  input_series:
+  - series: edgeguard_route_requests_total{route="api",method="GET",status_class="2xx"}
+    values: 0+1980x40
+  - series: edgeguard_route_requests_total{route="api",method="GET",status_class="5xx"}
+    values: 0+20x40
+  alert_rule_test:
+  - eval_time: 20m
+    alertname: EdgeGuardRouteAvailabilityBudgetBurnSlow
+    exp_alerts:
+    - exp_labels:
+        route: api
+        severity: warning
+      exp_annotations:
+        summary: Route api is steadily spending its availability error budget
+        description: 'Over the last six hours and the last 30 minutes, route api answered 5xx at more
+          than 6 times the rate its availability objective allows: at this pace the 30-day error budget
+          is gone in five days. Not an outage; a persistent error rate to find before it becomes one.'
+  - eval_time: 20m
+    alertname: EdgeGuardRouteAvailabilityBudgetBurnFast
+    exp_alerts: []
+- name: a route with 20% of responses over 0.5s burns its latency budget fast
+  interval: 1m
+  input_series:
+  - series: edgeguard_route_request_duration_seconds_count{route="api"}
+    values: 0+2000x30
+  - series: edgeguard_route_request_duration_seconds_bucket{route="api",le="0.5"}
+    values: 0+1600x30
+  alert_rule_test:
+  - eval_time: 10m
+    alertname: EdgeGuardRouteLatencyBudgetBurnFast
+    exp_alerts:
+    - exp_labels:
+        route: api
+        severity: critical
+      exp_annotations:
+        summary: Route api is spending its latency error budget fast
+        description: Over the last hour and the last 5 minutes, more of route api's requests took over
+          0.5s to their response headers than 14.4 times what its latency objective (edgeguard:slo_objective:latency)
+          allows. Compare edgeguard_upstream_duration_seconds (the upstream got slower) with edgeguard_edge_overhead_seconds
+          (the edge did).
+  - eval_time: 10m
+    alertname: EdgeGuardRouteLatencyBudgetBurnSlow
+    exp_alerts: []
+  - eval_time: 20m
+    alertname: EdgeGuardRouteLatencyBudgetBurnSlow
+    exp_alerts:
+    - exp_labels:
+        route: api
+        severity: warning
+      exp_annotations:
+        summary: Route api is steadily spending its latency error budget
+        description: 'Over the last six hours and the last 30 minutes, more of route api''s requests took
+          over 0.5s to their response headers than 6 times what its latency objective allows: at this pace
+          the 30-day budget is gone in five days.'
+- name: a route with 10% of responses over 0.5s burns its latency budget slowly
+  interval: 1m
+  input_series:
+  - series: edgeguard_route_request_duration_seconds_count{route="api"}
+    values: 0+2000x40
+  - series: edgeguard_route_request_duration_seconds_bucket{route="api",le="0.5"}
+    values: 0+1800x40
+  alert_rule_test:
+  - eval_time: 20m
+    alertname: EdgeGuardRouteLatencyBudgetBurnSlow
+    exp_alerts:
+    - exp_labels:
+        route: api
+        severity: warning
+      exp_annotations:
+        summary: Route api is steadily spending its latency error budget
+        description: 'Over the last six hours and the last 30 minutes, more of route api''s requests took
+          over 0.5s to their response headers than 6 times what its latency objective allows: at this
+          pace the 30-day budget is gone in five days.'
+  - eval_time: 20m
+    alertname: EdgeGuardRouteLatencyBudgetBurnFast
+    exp_alerts: []
+- name: 'three 5xx in a few minutes on a route of 3 requests a minute: under the floor, no page'
+  interval: 1m
+  input_series:
+  - series: edgeguard_route_requests_total{route="quiet",method="GET",status_class="2xx"}
+    values: 0+3x80
+  - series: edgeguard_route_requests_total{route="quiet",method="GET",status_class="5xx"}
+    values: 0x57 1 2 3 3x20
+  alert_rule_test:
+  - eval_time: 63m
+    alertname: EdgeGuardRouteAvailabilityBudgetBurnFast
+    exp_alerts: []
+  - eval_time: 80m
+    alertname: EdgeGuardRouteAvailabilityBudgetBurnSlow
+    exp_alerts: []
+  # Both windows are past the page's threshold (3 of 183 in the hour, 2 of 17 in 5m): only the
+  # floor keeps it quiet.
+  promql_expr_test:
+  - expr: edgeguard:route_error_ratio:rate1h{route="quiet"} > bool 14.4 * (1 - scalar(edgeguard:slo_objective:availability))
+    eval_time: 63m
+    exp_samples:
+    - labels: '{route="quiet"}'
+      value: 1
+  - expr: edgeguard:route_error_ratio:rate5m{route="quiet"} > bool 14.4 * (1 - scalar(edgeguard:slo_objective:availability))
+    eval_time: 63m
+    exp_samples:
+    - labels: '{route="quiet"}'
+      value: 1
+- name: a trickle below the traffic floor never burns a budget; good and idle routes record 0
+  interval: 1m
+  input_series:
+  - series: edgeguard_route_requests_total{route="cron",method="POST",status_class="5xx"}
+    values: 0+0.1x30
+  - series: edgeguard_route_request_duration_seconds_count{route="cron"}
+    values: 0+0.1x30
+  - series: edgeguard_route_request_duration_seconds_bucket{route="cron",le="0.5"}
+    values: '0x30'
+  - series: edgeguard_route_requests_total{route="good",method="GET",status_class="2xx"}
+    values: 0+60x30
+  - series: edgeguard_route_request_duration_seconds_count{route="idle"}
+    values: 5x30
+  - series: edgeguard_route_request_duration_seconds_bucket{route="idle",le="0.5"}
+    values: 5x30
+  alert_rule_test:
+  - eval_time: 10m
+    alertname: EdgeGuardRouteAvailabilityBudgetBurnFast
+    exp_alerts: []
+  - eval_time: 10m
+    alertname: EdgeGuardRouteLatencyBudgetBurnFast
+    exp_alerts: []
+  promql_expr_test:
+  - expr: edgeguard:route_error_ratio:rate5m{route="good"}
+    eval_time: 10m
+    exp_samples:
+    - labels: edgeguard:route_error_ratio:rate5m{route="good"}
+      value: 0
+  - expr: edgeguard:route_slow_ratio:rate5m{route="idle"}
+    eval_time: 10m
+    exp_samples:
+    - labels: edgeguard:route_slow_ratio:rate5m{route="idle"}
+      value: 0
+- name: 40% of TLS handshakes fail; connections closed before a ClientHello change nothing
+  interval: 1m
+  input_series:
+  - series: edgeguard_tls_handshakes_total{instance="e1",listener="public"}
+    values: 0+100x30
+  - series: edgeguard_tls_handshake_failures_total{instance="e1",listener="public",reason="other"}
+    values: 0+40x30
+  - series: edgeguard_tls_no_client_hello_total{instance="e1",listener="public"}
+    values: 0+500x30
+  alert_rule_test:
+  - eval_time: 25m
+    alertname: EdgeGuardTlsHandshakeFailureRatio
+    exp_alerts:
+    - exp_labels:
+        instance: e1
+        listener: public
+        severity: warning
+      exp_annotations:
+        summary: 'e1 public: 40% of TLS handshakes fail'
+        description: 'More than 20% of TLS handshakes failed for 10m. By reason (edgeguard_tls_handshake_failures_total):
+          client_cert is clients without an accepted certificate (a CA or CRL change?), timeout is slow
+          or stalled clients, other is protocol or cipher mismatches (an old client, or plaintext sent
+          to the TLS port).'
+- name: health checks only and 1% handshake failures stay quiet
+  interval: 1m
+  input_series:
+  - series: edgeguard_tls_handshakes_total{instance="e1",listener="public"}
+    values: 0+100x30
+  - series: edgeguard_tls_handshake_failures_total{instance="e1",listener="public",reason="other"}
+    values: 0+1x30
+  - series: edgeguard_tls_no_client_hello_total{instance="e1",listener="public"}
+    values: 0+500x30
+  alert_rule_test:
+  - eval_time: 25m
+    alertname: EdgeGuardTlsHandshakeFailureRatio
+    exp_alerts: []
+- name: an LLM budget 95% spent fires, one half spent stays quiet
+  interval: 1m
+  input_series:
+  - series: edgeguard_llm_budget_consumed_ratio{instance="e1",budget="team:research"}
+    values: 0.95x30
+  - series: edgeguard_llm_budget_consumed_ratio{instance="e1",budget="team:web"}
+    values: 0.5x30
+  alert_rule_test:
+  - eval_time: 5m
+    alertname: EdgeGuardLlmBudgetNearlySpent
+    exp_alerts: []
+  - eval_time: 15m
+    alertname: EdgeGuardLlmBudgetNearlySpent
+    exp_alerts:
+    - exp_labels:
+        budget: team:research
+        severity: warning
+      exp_annotations:
+        summary: LLM budget team:research is 90% spent
+        description: 'The budget team:research has used 90% or more of its limit for 10m. A hard budget
+          refuses requests once it is spent, until its window turns over: raise the limit, or find what
+          is spending it on the LLM dashboard''s spend by model and team.'
+- name: requests refused by a team budget fire, a key budget refusing nothing stays quiet
+  interval: 1m
+  input_series:
+  - series: edgeguard_llm_budget_blocked_total{instance="e1",scope="team"}
+    values: 0+3x30
+  - series: edgeguard_llm_budget_blocked_total{instance="e1",scope="key"}
+    values: '0x30'
+  alert_rule_test:
+  - eval_time: 3m
+    alertname: EdgeGuardLlmBudgetBlocking
+    exp_alerts: []
+  - eval_time: 15m
+    alertname: EdgeGuardLlmBudgetBlocking
+    exp_alerts:
+    - exp_labels:
+        scope: team
+        severity: warning
+      exp_annotations:
+        summary: LLM requests refused by a hard team budget
+        description: Requests have been answered 402 or 429 (outcome over_budget) by a spent team budget
+          for 5m. They are refused until the budget's window turns over (Retry-After says when) or its
+          limit is raised.
+- name: budget reconcile failures on one edge fire for it alone
+  interval: 1m
+  input_series:
+  - series: edgeguard_llm_budget_reconcile_failures_total{instance="e1"}
+    values: 0x5 1+1x25
+  - series: edgeguard_llm_budget_reconcile_failures_total{instance="e2"}
+    values: '0x30'
+  alert_rule_test:
+  - eval_time: 15m
+    alertname: EdgeGuardLlmBudgetReconcileFailing
+    exp_alerts:
+    - exp_labels:
+        instance: e1
+        severity: warning
+      exp_annotations:
+        summary: LLM budget counters drifting on e1
+        description: Settling LLM budget reservations against the shared store (Redis) has failed on e1
+          in the last 15m, so the budgets' counters no longer match what was spent. Check the store's
+          reachability from this edge.
+- name: every first token past 5s fires; fast first tokens, and a slow trickle, stay quiet
+  interval: 1m
+  input_series:
+  - series: edgeguard_llm_ttft_seconds_bucket{instance="e1",le="1"}
+    values: '0x40'
+  - series: edgeguard_llm_ttft_seconds_bucket{instance="e1",le="5"}
+    values: '0x40'
+  - series: edgeguard_llm_ttft_seconds_bucket{instance="e1",le="10"}
+    values: 0+6x40
+  - series: edgeguard_llm_ttft_seconds_bucket{instance="e1",le="+Inf"}
+    values: 0+6x40
+  - series: edgeguard_llm_ttft_seconds_count{instance="e1"}
+    values: 0+6x40
+  alert_rule_test:
+  - eval_time: 15m
+    alertname: EdgeGuardLlmTimeToFirstTokenSlow
+    exp_alerts: []
+  - eval_time: 30m
+    alertname: EdgeGuardLlmTimeToFirstTokenSlow
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+      exp_annotations:
+        summary: LLM time to first token above 5s at p95
+        description: 'For 15m, 5% of streamed LLM responses took more than 5s to their first token, measured
+          at the edge (edgeguard_llm_ttft_seconds). A provider is slow or queueing: check its status,
+          and the provider errors on the LLM dashboard. Reasoning models are slower to start; raise the
+          threshold where they are the traffic.'
+- name: first tokens under a second stay quiet
+  interval: 1m
+  input_series:
+  - series: edgeguard_llm_ttft_seconds_bucket{instance="e1",le="1"}
+    values: 0+6x40
+  - series: edgeguard_llm_ttft_seconds_bucket{instance="e1",le="5"}
+    values: 0+6x40
+  - series: edgeguard_llm_ttft_seconds_bucket{instance="e1",le="10"}
+    values: 0+6x40
+  - series: edgeguard_llm_ttft_seconds_bucket{instance="e1",le="+Inf"}
+    values: 0+6x40
+  - series: edgeguard_llm_ttft_seconds_count{instance="e1"}
+    values: 0+6x40
+  alert_rule_test:
+  - eval_time: 30m
+    alertname: EdgeGuardLlmTimeToFirstTokenSlow
+    exp_alerts: []
+- name: one slow first token in ten minutes is under the traffic guard
+  interval: 1m
+  input_series:
+  - series: edgeguard_llm_ttft_seconds_bucket{instance="e1",le="5"}
+    values: '0x40'
+  - series: edgeguard_llm_ttft_seconds_bucket{instance="e1",le="10"}
+    values: 0+0.1x40
+  - series: edgeguard_llm_ttft_seconds_bucket{instance="e1",le="+Inf"}
+    values: 0+0.1x40
+  - series: edgeguard_llm_ttft_seconds_count{instance="e1"}
+    values: 0+0.1x40
+  alert_rule_test:
+  - eval_time: 30m
+    alertname: EdgeGuardLlmTimeToFirstTokenSlow
+    exp_alerts: []
+- name: requests for an unpriced model fire; metered ones alone stay quiet
+  interval: 1m
+  input_series:
+  - series: edgeguard_llm_requests_total{instance="e1",result="metered"}
+    values: 0+50x40
+  - series: edgeguard_llm_requests_total{instance="e1",result="unpriced"}
+    values: 0+2x40
+  - series: edgeguard_llm_requests_total{instance="e2",result="metered"}
+    values: 0+50x40
+  alert_rule_test:
+  - eval_time: 10m
+    alertname: EdgeGuardLlmUnpricedModel
+    exp_alerts: []
+  - eval_time: 35m
+    alertname: EdgeGuardLlmUnpricedModel
+    exp_alerts:
+    - exp_labels:
+        severity: info
+      exp_annotations:
+        summary: LLM requests for a model not in the price book
+        description: 'For 15m, LLM requests have named a model [llm.models] does not price: their tokens
+          are metered, their cost is not, and dollar budgets do not count them. Add the model to [llm.models],
+          or set llm.on_unpriced_model = "block".'

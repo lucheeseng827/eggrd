@@ -66,7 +66,7 @@ fn cfg(up: SocketAddr, hops: usize) -> Config {
 /// One request carrying `xff` as the balancer forwards it: what the client wrote, then what each
 /// proxy appended. Status and the `X-Forwarded-For` the app received.
 async fn via(edge: &Edge, xff: &[&str]) -> (u16, String) {
-    let mut req = reqwest::Client::new().get(format!("{}/orders", edge.url));
+    let mut req = edgeguard::tls::reqwest_client().get(format!("{}/orders", edge.url));
     for line in xff {
         req = req.header("x-forwarded-for", *line);
     }
@@ -214,8 +214,21 @@ async fn the_shipped_log_record_and_the_span_carry_the_resolved_client() {
             .find(|(p, _)| p == path)
             .map(|(_, b)| b.clone())
     };
+    // The request's SERVER span: its upstream attempt's CLIENT span is sent first, as it ends
+    // first.
+    let server_span = || {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|(p, _)| p == "/v1/traces")
+            .find(|(_, b)| {
+                let v: serde_json::Value = serde_json::from_str(b).unwrap();
+                v["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["kind"] == 2
+            })
+            .map(|(_, b)| b.clone())
+    };
     let (logs, spans) = loop {
-        if let (Some(l), Some(s)) = (posted("/logs"), posted("/v1/traces")) {
+        if let (Some(l), Some(s)) = (posted("/logs"), server_span()) {
             break (l, s);
         }
         assert!(

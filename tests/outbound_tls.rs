@@ -88,13 +88,12 @@ async fn endpoint(dir: &Dir, server_ca: &Ca, edge_ca: &Ca, jwks: &str) -> Endpoi
     let store =
         edgeguard::certstore::CertStore::load(&cert, &key, edgeguard::certstore::CertSource::File)
             .unwrap();
-    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_client_cert_verifier(client_auth)
-    .with_cert_resolver(store);
+    let mut config =
+        rustls::ServerConfig::builder_with_provider(Arc::new(edgeguard::tls::provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_client_cert_verifier(client_auth)
+            .with_cert_resolver(store);
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -300,7 +299,7 @@ async fn a_jwks_behind_a_private_ca_verifies_tokens() {
         let token = token.clone();
         async move {
             let (addr, _stop) = proxy(cfg).await;
-            reqwest::Client::new()
+            edgeguard::tls::reqwest_client()
                 .get(format!("http://{addr}/me"))
                 .bearer_auth(token)
                 .send()

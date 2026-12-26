@@ -33,7 +33,7 @@ use tracing::{debug, info, warn};
 use crate::auth::{AuthEngine, Challenge, Decision};
 use crate::config::{Config, HeadersCfg};
 use crate::limiter::{Admit, DistributedLimiter};
-use crate::metrics::Metrics;
+use crate::metrics::{Metrics, Outcome};
 use crate::upstream::UpstreamResult;
 use crate::waf::{WafEngine, WafMode};
 
@@ -50,6 +50,9 @@ pub type UpstreamClient = Client<crate::upstream::UpstreamConnector, Body>;
 #[derive(Clone)]
 pub struct AppState {
     pub client: UpstreamClient,
+    /// The client for the pools that speak HTTP/2 to their targets (`protocol = "http2"`): on
+    /// the same connector, offering `h2` alone over TLS.
+    pub h2_client: UpstreamClient,
     /// The connector `client` was built on, for the health checks that need it with other TLS
     /// settings (see [`crate::upstream::UpstreamConnector::with_tls_of`]).
     pub connector: crate::upstream::UpstreamConnector,
@@ -78,6 +81,9 @@ pub struct AppState {
     /// `[trusted_client_cert_header]`: client certificates a load balancer forwards. Read at
     /// startup and fixed for the process, like `upstream_tls`.
     pub client_cert_header: Option<Arc<crate::client_cert_header::TrustedHeader>>,
+    /// The connectors connected to this edge (`[connect]`), which `connector://` targets are sent
+    /// through. Empty while none is, and always with `[connect]` off.
+    pub connectors: Arc<crate::connect::Registry>,
 }
 
 /// A per-route rate-limit override: requests whose path starts with `prefix` use `limiter`.
@@ -141,9 +147,15 @@ pub struct Runtime {
     pub websocket_passthrough: bool,
     /// What happens to `X-Forwarded-Client-Cert` on the way upstream (`[tls.client_auth]`).
     pub client_cert_header: crate::client_auth::ForwardPolicy,
+    /// `auth.forward_principal`: the header that tells the app who called, if any.
+    pub forward_principal: Option<HeaderName>,
     /// Whom `X-Forwarded-For` and `X-Forwarded-Proto` are believed from, and which entry is the
     /// client (`server.trust_forwarded_for`, `forwarded_hops`, `trusted_forwarders`).
     pub forwarders: Forwarders,
+    /// `server.allowed_hosts`: the names served; empty, every name.
+    pub allowed_hosts: crate::hosts::AllowedHosts,
+    /// `[egress]`, compiled; `None` while egress mode is off.
+    pub egress: Option<Arc<crate::egress::Policy>>,
     /// Compiled LLM token-metering runtime (price book + on/off). Inert when `[llm]` is disabled.
     pub llm: Arc<crate::llm::LlmRuntime>,
     /// Compiled LLM hard-budget engine (gateway L1). `None` when no `[[llm.budgets]]` are configured.
@@ -151,6 +163,8 @@ pub struct Runtime {
     /// Compiled BYO-key vault (gateway L2). `None` when no `[[llm.keys]]` are configured; when set,
     /// every proxied request must present a known virtual key.
     pub keyvault: Option<Arc<crate::keyvault::KeyVault>>,
+    /// Exact-match LLM response cache (gateway L5). `None` unless `[llm.cache] enabled`.
+    pub llm_cache: Option<Arc<crate::llm_cache::LlmCache>>,
     /// Compiled edge-DLP engine (gateway L3). `None` when `[llm.dlp].mode = "off"`.
     pub dlp: Option<Arc<crate::dlp::DlpEngine>>,
     /// Compiled OTLP span emitter (gateway L4). Inert when `[llm.telemetry].enabled = false` or no
@@ -271,11 +285,20 @@ pub async fn handle(
         .get::<crate::serve::TcpPeer>()
         .map_or(peer, |p| p.0)
         .ip();
-    let (ip, forwarded_for) = rt.forwarders.resolve(req.headers(), peer, hop);
+    // `trusted_forwarder_names` is matched against the certificate the connection presented in
+    // its handshake: the hop's, read here before a trusted `[trusted_client_cert_header]` replaces
+    // it with the client's below.
+    let hop_cert = req
+        .extensions()
+        .get::<Arc<crate::client_auth::ClientCert>>()
+        .cloned();
+    let (ip, forwarded_for) = rt
+        .forwarders
+        .resolve(req.headers(), peer, hop, hop_cert.as_deref());
     if let Some(result) = forwarded_for {
         state.metrics.record_forwarded_for(result);
     }
-    if rt.forwarders.believes(hop) {
+    if rt.forwarders.believes(hop, hop_cert.as_deref()) {
         req.extensions_mut().insert(ForwardingTrusted);
     }
     // The request's host, decided once ([`request_host`]): the span names it, `handle_inner`
@@ -309,6 +332,14 @@ pub async fn handle(
         .extensions()
         .get::<crate::serve::TlsVersion>()
         .map(|v| v.0);
+    let tls_group = req
+        .extensions()
+        .get::<crate::serve::TlsGroup>()
+        .map(|g| g.0);
+    let proxy_tlvs = req
+        .extensions()
+        .get::<Arc<crate::proxy_protocol::ProxyTlvs>>()
+        .cloned();
     // A certificate the load balancer forwards, from a trusted peer, becomes the request's client
     // certificate before anything reads it; the balancer's own handshake certificate, if any, was
     // the hop's. The header is gone from the request either way. Trust is the TCP peer's: the hop
@@ -345,13 +376,28 @@ pub async fn handle(
             .metrics
             .observe_edge_overhead(elapsed.saturating_sub(*busy));
     }
-    if let Some(stats) = ctx
+    let consumer = ctx
         .consumer
         .get()
         .cloned()
-        .or_else(|| state.metrics.consumer_stats(None))
-    {
+        .or_else(|| state.metrics.consumer_stats(None));
+    if let Some(stats) = &consumer {
         stats.record(status);
+    }
+    // Managed mode: every request the pipeline finished (proxied or rejected) counts toward the
+    // usage delta, its consumer's share and, when the edge denied it, the `blocked` figure. Counted
+    // here, where the consumer is known, so a report's consumers add up to its requests. Cheap
+    // (relaxed atomic adds) and inert unless a control plane drains it for reporting.
+    match resp.extensions().get::<FinishInfo>() {
+        Some(info) => state
+            .metrics
+            .add_usage_request(info.outcome, status, consumer.as_deref()),
+        // Every exit of `handle_inner` goes through `finish`, which is what makes it counted (as
+        // it was when `finish` counted it). A new exit that does not would go unbilled.
+        None => debug_assert!(
+            false,
+            "a response without FinishInfo is not counted as usage"
+        ),
     }
 
     // The access line. A streamed response's body writes it when it ends, so its bytes and
@@ -372,7 +418,7 @@ pub async fn handle(
                 target: info.target.clone(),
                 client_ip: info.client_ip.to_string(),
                 status,
-                outcome: info.outcome.clone(),
+                outcome: info.outcome.to_string(),
                 latency_ms: info.elapsed.as_millis() as u64,
                 duration_ms: 0,
                 edge_id: String::new(),
@@ -384,6 +430,7 @@ pub async fn handle(
                 bytes_in,
                 bytes_out,
                 tls_version: tls_version.map(str::to_string),
+                tls_group: tls_group.map(str::to_string),
                 client_cert: client_cert.and_then(|c| {
                     let name = c
                         .identities()
@@ -392,6 +439,10 @@ pub async fn handle(
                         .unwrap_or_else(|| format!("sha256:{}", c.sha256));
                     names.apply(&name)
                 }),
+                egress: None,
+                proxy: proxy_tlvs
+                    .as_deref()
+                    .map(|t| crate::logship::ProxyRecord::of(t, names)),
             },
         };
         if ctx.streamed.load(std::sync::atomic::Ordering::Acquire) {
@@ -448,9 +499,15 @@ impl ServerSpanPre {
             .get("traceparent")
             .and_then(|v| v.to_str().ok());
         // One context for the whole request: an inbound traceparent makes this span a child of the
-        // caller's, otherwise a fresh root trace.
+        // caller's, otherwise a fresh root trace. The caller's sampled flag decides whether it is
+        // recorded, unless `follow_parent` is off; the rate decides for a trace this edge starts.
         let ctx = crate::telemetry::TraceContext::from_traceparent(inbound);
-        let sampled = crate::telemetry::trace_sampled(rt.cfg.tracing.sample_rate, &ctx.trace_id);
+        let sampled = crate::telemetry::should_record(
+            rt.cfg.tracing.sample_rate,
+            rt.cfg.tracing.follow_parent,
+            crate::telemetry::parent_sampled(inbound),
+            &ctx.trace_id,
+        );
 
         let (method, method_original) =
             crate::telemetry::ServerSpan::normalize_method(req.method().as_str());
@@ -514,7 +571,7 @@ impl ServerSpanPre {
             server_address: self.server_address,
             user_agent: self.user_agent,
             protocol_version: self.protocol_version,
-            outcome: info.outcome.clone(),
+            outcome: info.outcome.to_string(),
             request_id: info.request_id.clone(),
             start_unix_nano: self.start_unix_nano,
             end_unix_nano: self.start_unix_nano + info.elapsed.as_nanos(),
@@ -579,7 +636,7 @@ async fn handle_inner(
             &path,
             ip,
             started,
-            "not_found",
+            Outcome::NotFound,
             text(StatusCode::NOT_FOUND, "Not Found"),
         );
     }
@@ -603,11 +660,27 @@ async fn handle_inner(
                 &path,
                 ip,
                 started,
-                "bad_request",
+                Outcome::BadRequest,
                 text(StatusCode::BAD_REQUEST, "Bad Request"),
             );
         }
     };
+    // `server.allowed_hosts`: a name this edge does not serve, an address no one listed, or no
+    // host at all is `421`, before anything else spends on it. `/__edgeguard/*` routes are matched
+    // before this handler, so probes that send an IP as `Host` are not checked.
+    if !rt.allowed_hosts.allows(host.as_deref()) {
+        debug!(client_ip = %ip, host = ?host, "request refused: a name this edge does not serve");
+        return finish(
+            m,
+            &rid,
+            &method,
+            &path,
+            ip,
+            started,
+            Outcome::Misdirected,
+            text(StatusCode::MISDIRECTED_REQUEST, "Misdirected Request"),
+        );
+    }
     // For the forward paths' `X-Forwarded-Host`.
     req.extensions_mut().insert(EffectiveHost(host.clone()));
 
@@ -616,9 +689,20 @@ async fn handle_inner(
     // every other step, since every other step is policy. Read in `handle`, before `rt`.
     if policy_pending {
         let mut resp = text(StatusCode::SERVICE_UNAVAILABLE, "Service Unavailable");
-        resp.headers_mut()
-            .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
-        return finish(m, &rid, &method, &path, ip, started, "no_policy", resp);
+        resp.headers_mut().insert(
+            header::RETRY_AFTER,
+            crate::cp::QuotaState::no_policy_retry_after(),
+        );
+        return finish(
+            m,
+            &rid,
+            &method,
+            &path,
+            ip,
+            started,
+            Outcome::NoPolicy,
+            resp,
+        );
     }
 
     // 0) IP access control. A coarse network gate (CIDR allow/deny) evaluated before auth and
@@ -633,7 +717,7 @@ async fn handle_inner(
                 &path,
                 ip,
                 started,
-                "ip_denied",
+                Outcome::IpDenied,
                 text(StatusCode::FORBIDDEN, "Forbidden"),
             );
         }
@@ -648,7 +732,7 @@ async fn handle_inner(
             &path,
             ip,
             started,
-            "header_too_large",
+            Outcome::HeaderTooLarge,
             text(
                 StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
                 "Request Header Fields Too Large",
@@ -663,18 +747,19 @@ async fn handle_inner(
     //      so health/ready/metrics keep serving even while over quota.
     if rt.cfg.control_plane.enforce_quota && state.quota.blocked() {
         let mut resp = text(StatusCode::TOO_MANY_REQUESTS, "Quota Exceeded");
-        let reset = state.quota.reset_epoch();
-        if reset > 0 {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(0);
-            let retry_after = reset.saturating_sub(now).max(0);
-            if let Ok(v) = HeaderValue::from_str(&retry_after.to_string()) {
-                resp.headers_mut().insert(header::RETRY_AFTER, v);
-            }
+        if let Some(v) = state.quota.retry_after() {
+            resp.headers_mut().insert(header::RETRY_AFTER, v);
         }
-        return finish(m, &rid, &method, &path, ip, started, "over_quota", resp);
+        return finish(
+            m,
+            &rid,
+            &method,
+            &path,
+            ip,
+            started,
+            Outcome::OverQuota,
+            resp,
+        );
     }
 
     // 1) Rate limit. A matching per-route override replaces the global per-IP limit. A shared
@@ -684,7 +769,7 @@ async fn handle_inner(
         if let Some(d) = &rt.distributed {
             match d.check_ip_route(ip, &raw_path).await {
                 Admit::Allowed => {}
-                Admit::Limited(scope) => {
+                Admit::Limited(scope, wait) => {
                     m.record_ratelimit_hit(scope);
                     return finish(
                         m,
@@ -693,8 +778,8 @@ async fn handle_inner(
                         &path,
                         ip,
                         started,
-                        "rate_limited",
-                        text(StatusCode::TOO_MANY_REQUESTS, "Too Many Requests"),
+                        Outcome::RateLimited,
+                        rate_limited(wait),
                     );
                 }
                 Admit::Error => {
@@ -705,7 +790,7 @@ async fn handle_inner(
                         &path,
                         ip,
                         started,
-                        "limiter_error",
+                        Outcome::LimiterError,
                         text(StatusCode::SERVICE_UNAVAILABLE, "Service Unavailable"),
                     );
                 }
@@ -716,7 +801,7 @@ async fn handle_inner(
                 None => (rt.ip_limiter.as_deref(), "ip"),
             };
             if let Some(limiter) = limiter {
-                if limiter.check_key(&ip).is_err() {
+                if let Err(wait) = crate::limiter::check_local(limiter, &ip) {
                     m.record_ratelimit_hit(scope);
                     return finish(
                         m,
@@ -725,8 +810,8 @@ async fn handle_inner(
                         &path,
                         ip,
                         started,
-                        "rate_limited",
-                        text(StatusCode::TOO_MANY_REQUESTS, "Too Many Requests"),
+                        Outcome::RateLimited,
+                        rate_limited(wait),
                     );
                 }
             }
@@ -740,7 +825,16 @@ async fn handle_inner(
     if method == Method::OPTIONS {
         if let Some(cors) = &rt.cors {
             if let Some(resp) = cors.preflight_response(req.headers()) {
-                return finish(m, &rid, &method, &path, ip, started, "cors_preflight", resp);
+                return finish(
+                    m,
+                    &rid,
+                    &method,
+                    &path,
+                    ip,
+                    started,
+                    Outcome::CorsPreflight,
+                    resp,
+                );
             }
         }
     }
@@ -771,15 +865,57 @@ async fn handle_inner(
                     resp.headers_mut().insert(header::WWW_AUTHENTICATE, v);
                 }
             }
-            return finish(m, &rid, &method, &path, ip, started, "unauthorized", resp);
+            return finish(
+                m,
+                &rid,
+                &method,
+                &path,
+                ip,
+                started,
+                Outcome::Unauthorized,
+                resp,
+            );
+        }
+        // Authenticated, but not for this: RFC 6750's `insufficient_scope`, a 403 that names the
+        // scope wanted. Not a 401: another try with the same token would get the same answer.
+        Decision::InsufficientScope(scope) => {
+            let mut resp = text(StatusCode::FORBIDDEN, "Forbidden");
+            let challenge = match scope {
+                Some(scope) => format!(
+                    "Bearer error=\"insufficient_scope\", scope=\"{}\"",
+                    scope.replace(['"', '\\'], "")
+                ),
+                None => "Bearer error=\"insufficient_scope\"".to_string(),
+            };
+            if let Ok(v) = HeaderValue::from_str(&challenge) {
+                resp.headers_mut().insert(header::WWW_AUTHENTICATE, v);
+            }
+            return finish(
+                m,
+                &rid,
+                &method,
+                &path,
+                ip,
+                started,
+                Outcome::InsufficientScope,
+                resp,
+            );
         }
         // Every hashing slot is taken: come back in a second rather than queue, and not a 401,
         // since the credentials may well be good.
         Decision::Busy => {
             let mut resp = text(StatusCode::SERVICE_UNAVAILABLE, "Service Unavailable");
-            resp.headers_mut()
-                .insert(header::RETRY_AFTER, HeaderValue::from(1u64));
-            return finish(m, &rid, &method, &path, ip, started, "auth_busy", resp);
+            retry_after(&mut resp, 1);
+            return finish(
+                m,
+                &rid,
+                &method,
+                &path,
+                ip,
+                started,
+                Outcome::AuthBusy,
+                resp,
+            );
         }
     };
     // From here on the request is this principal's (or the anonymous consumer's, with no auth).
@@ -797,15 +933,14 @@ async fn handle_inner(
             Some(d.check_key(principal).await)
         } else {
             rt.key_limiter.as_ref().map(|limiter| {
-                if limiter.check_key(principal).is_err() {
-                    Admit::Limited("key")
-                } else {
-                    Admit::Allowed
+                match crate::limiter::check_local(limiter, principal) {
+                    Ok(()) => Admit::Allowed,
+                    Err(wait) => Admit::Limited("key", wait),
                 }
             })
         };
         match key_admit {
-            Some(Admit::Limited(scope)) => {
+            Some(Admit::Limited(scope, wait)) => {
                 m.record_ratelimit_hit(scope);
                 return finish(
                     m,
@@ -814,8 +949,8 @@ async fn handle_inner(
                     &path,
                     ip,
                     started,
-                    "rate_limited",
-                    text(StatusCode::TOO_MANY_REQUESTS, "Too Many Requests"),
+                    Outcome::RateLimited,
+                    rate_limited(wait),
                 );
             }
             Some(Admit::Error) => {
@@ -826,7 +961,7 @@ async fn handle_inner(
                     &path,
                     ip,
                     started,
-                    "limiter_error",
+                    Outcome::LimiterError,
                     text(StatusCode::SERVICE_UNAVAILABLE, "Service Unavailable"),
                 );
             }
@@ -848,7 +983,7 @@ async fn handle_inner(
             &path,
             ip,
             started,
-            "method_not_allowed",
+            Outcome::MethodNotAllowed,
             text(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed"),
         );
     }
@@ -879,7 +1014,7 @@ async fn handle_inner(
                 &path,
                 ip,
                 started,
-                "forbidden",
+                Outcome::Forbidden,
                 text(StatusCode::FORBIDDEN, "Forbidden"),
             );
         }
@@ -911,7 +1046,7 @@ async fn handle_inner(
                             &path,
                             ip,
                             started,
-                            "forbidden",
+                            Outcome::Forbidden,
                             text(StatusCode::FORBIDDEN, "Forbidden"),
                         );
                     }
@@ -929,7 +1064,7 @@ async fn handle_inner(
                                 &path,
                                 ip,
                                 started,
-                                "bad_gateway",
+                                Outcome::BadGateway,
                                 text(StatusCode::BAD_GATEWAY, "Bad Gateway"),
                             );
                         }
@@ -944,7 +1079,7 @@ async fn handle_inner(
                         &path,
                         ip,
                         started,
-                        "unauthorized",
+                        Outcome::Unauthorized,
                         text(StatusCode::UNAUTHORIZED, "Unauthorized"),
                     );
                 }
@@ -992,7 +1127,7 @@ async fn handle_inner(
             &path,
             ip,
             started,
-            "payload_too_large",
+            Outcome::PayloadTooLarge,
             text(StatusCode::PAYLOAD_TOO_LARGE, "Payload Too Large"),
         )
     };
@@ -1112,7 +1247,7 @@ async fn handle_inner(
                 &path,
                 ip,
                 started,
-                "forbidden",
+                Outcome::Forbidden,
                 text(StatusCode::FORBIDDEN, "Forbidden"),
             );
         }
@@ -1131,7 +1266,26 @@ async fn handle_inner(
     if let Some(dlp) = rt.dlp.as_ref() {
         if dlp.scan_request() {
             let body_text = String::from_utf8_lossy(&body_bytes);
-            let findings = dlp.scan(&body_text);
+            let scan = dlp.scan_buffered(&body_text).await;
+            m.record_dlp_ner(&scan.ner);
+            if scan.ner_unavailable_blocks {
+                for f in &scan.findings {
+                    m.record_dlp_finding(f.category);
+                }
+                m.record_dlp_blocked();
+                warn!(ner = scan.ner.status.label(), client_ip = %ip, "LLM request blocked: DLP NER did not finish (on_unavailable = block)");
+                return finish(
+                    m,
+                    &rid,
+                    &method,
+                    &path,
+                    ip,
+                    started,
+                    Outcome::Forbidden,
+                    text(StatusCode::FORBIDDEN, "Forbidden"),
+                );
+            }
+            let findings = scan.findings;
             if !findings.is_empty() {
                 for f in &findings {
                     m.record_dlp_finding(f.category);
@@ -1147,9 +1301,20 @@ async fn handle_inner(
                             &path,
                             ip,
                             started,
-                            "forbidden",
+                            Outcome::Forbidden,
                             text(StatusCode::FORBIDDEN, "Forbidden"),
                         );
+                    }
+                    // A gRPC call to a pool that speaks HTTP/2 is binary protobuf behind length
+                    // prefixes, which a text rewrite would break: reported, not rewritten, as its
+                    // answer is (see the stream decision below).
+                    crate::dlp::DlpMode::Redact
+                        if is_grpc(&parts.headers) && rt.pick_upstream(&raw_path).http2 =>
+                    {
+                        warn!(
+                            findings = findings.len(),
+                            "DLP findings in a gRPC request (not rewritten)"
+                        )
                     }
                     crate::dlp::DlpMode::Redact => {
                         // Reversible mode masks to placeholders (recorded in `mask_map`) so the
@@ -1214,6 +1379,12 @@ async fn handle_inner(
     // allowlist. Runs before the budget reserve so an unknown key / disallowed model never consumes
     // budget. `upstream_auth`, when set, replaces the outbound `Authorization` header.
     let mut upstream_auth: Option<HeaderValue> = None;
+    // The virtual key the request was let in by, when it was a key rather than JWT claims: the
+    // response cache's caller when there is no authenticated principal.
+    let mut vault_key: Option<String> = None;
+    // The provider credential the vault chose, bound into the response cache's key (as a digest):
+    // an answer made under one provider account is never replayed for a request sent under another.
+    let mut vault_provider: Option<String> = None;
     if let Some(vault) = rt.keyvault.as_ref() {
         let presented = parts
             .headers
@@ -1240,12 +1411,16 @@ async fn handle_inner(
                         &path,
                         ip,
                         started,
-                        "forbidden",
+                        Outcome::Forbidden,
                         text(StatusCode::FORBIDDEN, "Forbidden"),
                     );
                 }
                 // Convert to a HeaderValue now so a malformed provider key is caught here and
                 // fails with 502 rather than silently leaving the client's virtual key in place.
+                vault_key = presented
+                    .filter(|k| vault.lookup(k).is_some())
+                    .map(str::to_string);
+                vault_provider = Some(entry.provider_key().to_string());
                 match HeaderValue::from_str(&format!("Bearer {}", entry.provider_key())) {
                     Ok(v) => {
                         m.record_keyvault("swapped");
@@ -1260,7 +1435,7 @@ async fn handle_inner(
                             &path,
                             ip,
                             started,
-                            "bad_gateway",
+                            Outcome::BadGateway,
                             text(StatusCode::BAD_GATEWAY, "Bad Gateway"),
                         );
                     }
@@ -1275,7 +1450,7 @@ async fn handle_inner(
                     &path,
                     ip,
                     started,
-                    "unauthorized",
+                    Outcome::Unauthorized,
                     text(StatusCode::UNAUTHORIZED, "Unauthorized"),
                 );
             }
@@ -1296,12 +1471,68 @@ async fn handle_inner(
                 &path,
                 ip,
                 started,
-                "unpriced_model",
+                Outcome::UnpricedModel,
                 text(
                     StatusCode::PAYMENT_REQUIRED,
                     "Payment Required: model not in price book",
                 ),
             );
+        }
+    }
+
+    // LLM response cache (gateway L5): after the vault and the price book (a refused request is
+    // refused, cached or not) and before the budget reserve, so a hit spends no budget and never
+    // reaches the upstream. A miss remembers its key for the buffered answer below.
+    let mut cache_store: Option<crate::llm_cache::Key> = None;
+    let mut cache_missed = false;
+    if let (Some(cache), Some(_)) = (rt.llm_cache.as_ref(), llm_model.as_ref()) {
+        let (read, write) = crate::llm_cache::client_allows(&parts.headers);
+        // Reversible masking's placeholders are this request's own, and a streamed upload was
+        // never held to be keyed.
+        let reversible = rt.dlp.as_ref().is_some_and(|d| d.reversible());
+        let key = if reversible || streamed_body.is_some() || !(read || write) {
+            None
+        } else {
+            crate::llm_cache::caller(
+                principal.as_deref(),
+                vault_key.as_deref(),
+                vault_provider.as_deref(),
+            )
+            .and_then(|c| crate::llm_cache::key(&c, parts.method.as_str(), &raw_path, &body_bytes))
+        };
+        match key {
+            None => m.record_llm_cache("bypass"),
+            Some(key) => {
+                let hit = if read { cache.get(&key) } else { None };
+                if let Some(hit) = hit {
+                    m.record_llm_cache("hit");
+                    m.record_llm_cache_saved(hit.saved);
+                    let mut response = Response::new(Body::from(hit.body.clone()));
+                    let headers = response.headers_mut();
+                    if let Some(ct) = hit.content_type {
+                        headers.insert(header::CONTENT_TYPE, ct);
+                    }
+                    headers.insert(header::AGE, HeaderValue::from(hit.age));
+                    headers.insert(
+                        HeaderName::from_static(CACHE_HEADER),
+                        HeaderValue::from_static("hit"),
+                    );
+                    let (bytes_in, bytes_out) = (
+                        ingress.load(std::sync::atomic::Ordering::Relaxed),
+                        header_bytes(response.headers()).saturating_add(hit.body.len()),
+                    );
+                    m.add_usage_bytes(bytes_in, bytes_out);
+                    if let Some(stats) = ctx.consumer.get() {
+                        stats.add_bytes(bytes_in, bytes_out);
+                    }
+                    let _ = ctx.bytes.set((bytes_in as u64, bytes_out as u64));
+                    harden_response(&rt.cfg, &mut response);
+                    return finish(m, &rid, &method, &path, ip, started, Outcome::Ok, response);
+                }
+                m.record_llm_cache("miss");
+                cache_missed = true;
+                cache_store = write.then_some(key);
+            }
         }
     }
 
@@ -1377,6 +1608,9 @@ async fn handle_inner(
                         (StatusCode::TOO_MANY_REQUESTS, "Too Many Requests")
                     }
                 };
+                // Either way the budget is spent until its window turns over: say when.
+                let mut resp = text(status, body);
+                retry_after(&mut resp, denial.retry_after_secs);
                 return finish(
                     m,
                     &rid,
@@ -1384,8 +1618,8 @@ async fn handle_inner(
                     &path,
                     ip,
                     started,
-                    "over_budget",
-                    text(status, body),
+                    Outcome::OverBudget,
+                    resp,
                 );
             }
             crate::budget::Reserved::Error { rollback_failures } => {
@@ -1397,7 +1631,7 @@ async fn handle_inner(
                     &path,
                     ip,
                     started,
-                    "limiter_error",
+                    Outcome::LimiterError,
                     text(StatusCode::SERVICE_UNAVAILABLE, "Service Unavailable"),
                 );
             }
@@ -1412,6 +1646,7 @@ async fn handle_inner(
     // `warn!` on the failure path would leak exactly the credentials this is meant to keep out — and
     // on the path an operator is most likely to be reading.
     let pool = rt.pick_upstream(&raw_path);
+    pool.readmit_connectors(|name| state.connectors.connected(name));
     let affinity = pool.affinity(&parts.headers, &parts.uri, ip);
     let tries = pool.order_for(&affinity);
     let uri = format!("{}{raw_path}", tries[0].base);
@@ -1428,7 +1663,18 @@ async fn handle_inner(
         // correct length from the body, rather than forwarding a mismatched header.
         forwarded.remove(header::CONTENT_LENGTH);
         forward_headers(&forwarded, headers);
+        // `TE` is hop-by-hop, but `te: trailers` is the one value HTTP/2 allows, and a gRPC
+        // server refuses a call without it. The edge passes trailers on, so a client's promise to
+        // read them holds for the next hop too.
+        if pool.http2 && accepts_trailers(&parts.headers) {
+            headers.insert(header::TE, HeaderValue::from_static("trailers"));
+        }
         set_client_cert_header(headers, rt.client_cert_header, client_cert.as_deref());
+        set_principal_header(
+            headers,
+            rt.forward_principal.as_ref(),
+            ctx.principal.get().map(String::as_str),
+        );
         // Standard forwarding headers, every client-address one the edge's own.
         set_forwarding_headers(
             headers,
@@ -1447,24 +1693,6 @@ async fn handle_inner(
         if let Ok(v) = HeaderValue::from_str(&rid) {
             headers.insert(HeaderName::from_static(REQUEST_ID_HEADER), v);
         }
-        // W3C trace context, outbound. Without this the app behind the proxy starts its own trace
-        // and the edge's span is an orphan — the request appears twice in the backend with nothing
-        // connecting them, which is the failure that makes proxy tracing worth less than none.
-        //
-        // The flags are `01` (sampled), because this is only reached when we are recording; that is
-        // what stops the app's own sampler dropping the other half of the trace.
-        if let Some(ctx) = parts
-            .extensions
-            .get::<crate::telemetry::TraceContext>()
-            .copied()
-        {
-            if let Ok(v) = HeaderValue::from_str(&crate::telemetry::traceparent_header(&ctx)) {
-                headers.insert(HeaderName::from_static("traceparent"), v);
-            }
-            // `tracestate` belongs to the caller's traceparent. Having replaced that, a forwarded
-            // tracestate refers to a span id no longer in the header and is worse than absent.
-            headers.remove("tracestate");
-        }
         // L2 key vault: replace the client's `Authorization` (which carried the virtual key) with the
         // mapped provider key. The provider secret only ever travels edge→upstream — never back to
         // the client — and the client's virtual key never reaches the upstream. The value was
@@ -1478,8 +1706,11 @@ async fn handle_inner(
     // forwarded and consumed. `body_bytes` is already the DLP-redacted/masked form at this point;
     // `capture_for_span` additionally scans+redacts so capture is safe under any DLP mode. Only when
     // telemetry + content capture are both on; `None` otherwise (no cost when off).
-    let telem_input: Option<String> = (rt.telemetry.enabled && rt.telemetry.capture_content)
-        .then(|| capture_for_span(rt.dlp.as_ref(), &body_bytes, rt.telemetry.max_content_bytes));
+    let telem_input: Option<String> = if rt.telemetry.enabled && rt.telemetry.capture_content {
+        capture_for_span(rt.dlp.as_ref(), &body_bytes, rt.telemetry.max_content_bytes).await
+    } else {
+        None
+    };
 
     // Watch the streamed body's cap: past it the upload is cut mid-request, and the client is owed a
     // 413, not the 502 a cut request would otherwise read as.
@@ -1505,7 +1736,7 @@ async fn handle_inner(
                 &path,
                 ip,
                 started,
-                "bad_gateway",
+                Outcome::BadGateway,
                 text(StatusCode::BAD_GATEWAY, "Bad Gateway"),
             );
         }
@@ -1537,7 +1768,21 @@ async fn handle_inner(
     // (the request body over its cap, or blocked by inspection) says nothing about the upstream
     // and is not counted against it.
     let sent = Instant::now();
-    let attempt = send_to_pool(state, pool, &tries, upstream_req, again, deadline, &path).await;
+    let trace = parts
+        .extensions
+        .get::<crate::telemetry::TraceContext>()
+        .copied();
+    let attempt = send_to_pool(
+        state,
+        pool,
+        &tries,
+        upstream_req,
+        again,
+        deadline,
+        &path,
+        trace,
+    )
+    .await;
     let waited = sent.elapsed();
     let target = attempt.target;
     // In flight until `ctx` goes: when this returns, or a streamed body (which holds it) ends.
@@ -1583,14 +1828,14 @@ async fn handle_inner(
                 &path,
                 ip,
                 started,
-                "forbidden",
+                Outcome::Forbidden,
                 text(StatusCode::FORBIDDEN, "Forbidden"),
             );
         }
         Ok(Err(e)) => {
-            up_stats.record(UpstreamResult::classify(&e));
+            up_stats.record(UpstreamResult::classify(&*e));
             warn!(
-                error = crate::upstream::error_chain(&e),
+                error = crate::upstream::error_chain(&*e),
                 upstream = %log_uri,
                 "upstream unreachable"
             );
@@ -1601,7 +1846,7 @@ async fn handle_inner(
                 &path,
                 ip,
                 started,
-                "upstream_error",
+                Outcome::UpstreamError,
                 text(StatusCode::BAD_GATEWAY, "Bad Gateway"),
             );
         }
@@ -1614,7 +1859,7 @@ async fn handle_inner(
                 &path,
                 ip,
                 started,
-                "upstream_timeout",
+                Outcome::UpstreamTimeout,
                 timed_out(),
             );
         }
@@ -1647,8 +1892,14 @@ async fn handle_inner(
         .dlp
         .as_ref()
         .is_some_and(|d| d.scan_response() && matches!(d.mode(), crate::dlp::DlpMode::Block));
-    let sse_stream =
-        rt.stream_passthrough && is_event_stream(&resp_parts.headers) && !dlp_blocks_response;
+    // A gRPC answer from a pool spoken to in HTTP/2 streams as SSE does, with no other switch:
+    // its status comes last, in the trailers, and a server-streaming call may answer for as long
+    // as it is open, so holding it until it ends would deliver nothing in the meantime. The stream
+    // is metered and scanned frame by frame, as SSE is, but never rewritten (below).
+    let grpc_stream = pool.http2 && is_grpc(&resp_parts.headers);
+    let sse_stream = ((rt.stream_passthrough && is_event_stream(&resp_parts.headers))
+        || grpc_stream)
+        && !dlp_blocks_response;
     // 8b) Any other response streams too when `stream_responses` is on and nothing below needs the
     //     whole body (see `streams_any_response`). Unlike SSE, `max_response_body` still holds —
     //     enforced as the bytes flow — and the body passes through unmodified, so the upstream's
@@ -1707,7 +1958,12 @@ async fn handle_inner(
         // Reversible unmasking (gateway L3): when active, the stream is *unmasked* back to the caller's
         // own values from the inbound mask map — the provider only ever saw placeholders. This
         // replaces the outbound DLP scan on the streamed path (restore, not re-detect).
-        let reversible_stream = rt.dlp.as_ref().is_some_and(|d| d.reversible());
+        //
+        // A gRPC answer is neither: its messages are length-prefixed protobuf, which text rewriting
+        // would corrupt (a changed byte count breaks every prefix after it) and whose held-back tail
+        // would delay a whole message. So it passes byte for byte, as it arrives; DLP reports
+        // what it finds there and changes nothing.
+        let reversible_stream = !grpc_stream && rt.dlp.as_ref().is_some_and(|d| d.reversible());
         // Edge-DLP scan over the streamed response. Counts findings (report); additionally rewrites
         // frames when `redact` + `stream_redact` are on (deterministic spans only, NER stays off the
         // stream). Built when DLP is on and response scanning is enabled — but not in reversible mode,
@@ -1721,7 +1977,7 @@ async fn handle_inner(
                 .map(|d| DlpStreamScanner {
                     engine: Arc::clone(d),
                     metrics: Arc::clone(m),
-                    redact: d.stream_redact(),
+                    redact: d.stream_redact() && !grpc_stream,
                     carry: Vec::new(),
                 })
         };
@@ -1761,10 +2017,12 @@ async fn handle_inner(
         let mut response = Response::from_parts(resp_parts, body);
         harden_response(&rt.cfg, &mut response);
         // CORS decoration happens centrally in `handle` (covers this and every error path).
-        return finish(m, &rid, &method, &path, ip, started, "ok", response);
+        return finish(m, &rid, &method, &path, ip, started, Outcome::Ok, response);
     }
 
-    // Buffer the upstream body, optionally capped so a huge response can't OOM the proxy.
+    // Buffer the upstream body, optionally capped so a huge response can't OOM the proxy. Its
+    // trailers, if it has any (a gRPC answer's status), are kept and sent after it.
+    let mut resp_trailers: Option<HeaderMap>;
     let mut resp_bytes = if rt.max_response_body > 0 {
         match within(
             deadline,
@@ -1774,6 +2032,7 @@ async fn handle_inner(
         {
             Ok(Ok(c)) => {
                 up_stats.record(answered);
+                resp_trailers = c.trailers().cloned();
                 c.to_bytes()
             }
             Ok(Err(e)) => {
@@ -1794,7 +2053,7 @@ async fn handle_inner(
                     &path,
                     ip,
                     started,
-                    "upstream_body_too_large",
+                    Outcome::UpstreamBodyTooLarge,
                     text(StatusCode::BAD_GATEWAY, "Bad Gateway"),
                 );
             }
@@ -1807,7 +2066,7 @@ async fn handle_inner(
                     &path,
                     ip,
                     started,
-                    "upstream_timeout",
+                    Outcome::UpstreamTimeout,
                     timed_out(),
                 );
             }
@@ -1816,6 +2075,7 @@ async fn handle_inner(
         match within(deadline, resp_body.collect()).await {
             Ok(Ok(c)) => {
                 up_stats.record(answered);
+                resp_trailers = c.trailers().cloned();
                 c.to_bytes()
             }
             Ok(Err(e)) => {
@@ -1828,7 +2088,7 @@ async fn handle_inner(
                     &path,
                     ip,
                     started,
-                    "upstream_body_error",
+                    Outcome::UpstreamBodyError,
                     text(StatusCode::BAD_GATEWAY, "Bad Gateway"),
                 );
             }
@@ -1841,7 +2101,7 @@ async fn handle_inner(
                     &path,
                     ip,
                     started,
-                    "upstream_timeout",
+                    Outcome::UpstreamTimeout,
                     timed_out(),
                 );
             }
@@ -1857,7 +2117,7 @@ async fn handle_inner(
     resp_parts.headers.remove(header::CONTENT_LENGTH);
 
     // Managed-mode usage: this is the proxied path, where both bodies are buffered, so the byte
-    // counts are exact. (`add_usage_request` is recorded for every request in `finish`.)
+    // counts are exact. (`add_usage_request` is recorded for every finished request in `handle`.)
     let (bytes_in, bytes_out) = (
         ingress.load(std::sync::atomic::Ordering::Relaxed),
         header_bytes(&resp_parts.headers).saturating_add(resp_bytes.len()),
@@ -1871,15 +2131,26 @@ async fn handle_inner(
     // LLM token metering on the buffered (non-streaming) path: read the upstream's own `usage`
     // object. Priced model -> tokens + cost; unmapped model -> tokens only; no usage -> just count
     // the request. Best-effort and observe-only — never affects the response.
+    // What a later hit on this answer saves: its usage as the upstream reported it.
+    let mut cache_saved = crate::llm_cache::Saved::default();
+    // Set when the outbound DLP scan ran without its NER model (a timeout or an error, let through
+    // by `on_unavailable = "skip"`): such an answer goes out this once and is not kept, so a hit
+    // never replays an answer the model did not screen.
+    let mut screened_partly = false;
     if let Some(model) = &llm_model {
         let usage = if is_event_stream(&resp_parts.headers) {
             crate::llm::parse_sse_usage(&resp_bytes)
         } else {
             crate::llm::parse_response_usage(&resp_bytes)
         };
+        let mut pending_span: Option<crate::telemetry::SpanRecord> = None;
         let actual = match usage {
             Some(usage) => {
                 let cost = rt.llm.cost_micros(model, &usage);
+                cache_saved = crate::llm_cache::Saved {
+                    tokens: usage.total_tokens(),
+                    cost_micros: cost,
+                };
                 let sample = crate::metrics::LlmSample {
                     tokens_in: usage.prompt_tokens,
                     tokens_out: usage.completion_tokens,
@@ -1895,16 +2166,12 @@ async fn handle_inner(
                 // attach the redacted request (captured pre-forward) + redacted response body. At this
                 // point `resp_bytes` is pre-unmask/pre-outbound-redaction, so `capture_for_span` does
                 // the redaction so no PII/secret is stored regardless of DLP mode.
+                // The span is emitted after the budget reservation is settled below: capturing the
+                // response may wait on the NER model, and a client that goes away during that wait
+                // drops this future, which must not release a reservation the upstream already spent.
                 if rt.telemetry.enabled {
                     let (start_nanos, end_nanos) = wall_clock_span(started);
-                    let output = rt.telemetry.capture_content.then(|| {
-                        capture_for_span(
-                            rt.dlp.as_ref(),
-                            &resp_bytes,
-                            rt.telemetry.max_content_bytes,
-                        )
-                    });
-                    rt.telemetry.emit(crate::telemetry::SpanRecord {
+                    pending_span = Some(crate::telemetry::SpanRecord {
                         ctx: crate::telemetry::TraceContext::from_traceparent(
                             traceparent.as_deref(),
                         ),
@@ -1922,7 +2189,7 @@ async fn handle_inner(
                         tpot: None,
                         status_ok: resp_parts.status.is_success(),
                         input: telem_input.clone(),
-                        output,
+                        output: None,
                         session_id: None,
                     });
                 }
@@ -1940,6 +2207,14 @@ async fn handle_inner(
         // a low one). `commit` consumes the guard so its Drop won't also release.
         if let Some(guard) = budget_guard.take() {
             guard.commit(actual).await;
+        }
+        if let Some(mut span) = pending_span {
+            if rt.telemetry.capture_content {
+                span.output =
+                    capture_for_span(rt.dlp.as_ref(), &resp_bytes, rt.telemetry.max_content_bytes)
+                        .await;
+            }
+            rt.telemetry.emit(span);
         }
     }
 
@@ -1959,12 +2234,23 @@ async fn handle_inner(
         // logs + counts. Runs after usage metering so token accounting reads the original `usage`.
         if dlp.scan_response() {
             let body_text = String::from_utf8_lossy(&resp_bytes);
-            let findings = dlp.scan(&body_text);
-            if !findings.is_empty() {
+            let scan = dlp.scan_buffered(&body_text).await;
+            m.record_dlp_ner(&scan.ner);
+            screened_partly = matches!(
+                scan.ner.status,
+                crate::dlp::NerStatus::Timeout | crate::dlp::NerStatus::Error
+            );
+            let findings = scan.findings;
+            if !findings.is_empty() || scan.ner_unavailable_blocks {
                 for f in &findings {
                     m.record_dlp_finding(f.category);
                 }
-                match dlp.mode() {
+                let mode = if scan.ner_unavailable_blocks {
+                    crate::dlp::DlpMode::Block
+                } else {
+                    dlp.mode()
+                };
+                match mode {
                     crate::dlp::DlpMode::Block => {
                         m.record_dlp_blocked();
                         warn!(
@@ -1974,6 +2260,8 @@ async fn handle_inner(
                         resp_parts.status = StatusCode::FORBIDDEN;
                         resp_bytes =
                             Bytes::from_static(b"{\"error\":\"response withheld by DLP policy\"}");
+                        // Nothing of the withheld answer goes out, its trailers included.
+                        resp_trailers = None;
                         resp_parts.headers.remove(header::CONTENT_TYPE);
                         resp_parts.headers.insert(
                             header::CONTENT_TYPE,
@@ -1996,11 +2284,96 @@ async fn handle_inner(
         }
     }
 
-    let mut response = Response::from_parts(resp_parts, Body::from(resp_bytes));
+    // Keep a whole `200` answer for this caller's next identical request: after DLP, so what is
+    // kept is what was sent (a redacted answer stays redacted, a withheld one is a `403` and is not
+    // kept). Not a stream, not one with trailers, not one the upstream's headers rule out
+    // (`llm_cache::upstream_allows`), and not one the DLP model did not finish screening.
+    if let (Some(cache), Some(key)) = (rt.llm_cache.as_ref(), cache_store) {
+        if resp_parts.status == StatusCode::OK
+            && !is_event_stream(&resp_parts.headers)
+            && resp_trailers.as_ref().is_none_or(HeaderMap::is_empty)
+            && crate::llm_cache::upstream_allows(&resp_parts.headers)
+            && !screened_partly
+        {
+            cache.put(
+                key,
+                resp_bytes.clone(),
+                resp_parts.headers.get(header::CONTENT_TYPE).cloned(),
+                cache_saved,
+            );
+        }
+    }
+    if cache_missed {
+        resp_parts.headers.insert(
+            HeaderName::from_static(CACHE_HEADER),
+            HeaderValue::from_static("miss"),
+        );
+    }
+
+    let body = match resp_trailers.filter(|t| !t.is_empty()) {
+        Some(trailers) => {
+            // HTTP/1.1 sends trailers only in a chunked body, and hyper only those the `Trailer`
+            // header names (stripped above as hop-by-hop: it named the upstream hop's).
+            let names = trailers.keys().map(HeaderName::as_str).collect::<Vec<_>>();
+            if let Ok(v) = HeaderValue::from_str(&names.join(", ")) {
+                resp_parts.headers.insert(header::TRAILER, v);
+            }
+            Body::new(TrailedBody(Some(Frame::data(resp_bytes)), Some(trailers)))
+        }
+        None => Body::from(resp_bytes),
+    };
+    let mut response = Response::from_parts(resp_parts, body);
     harden_response(&rt.cfg, &mut response);
     // CORS decoration happens centrally in `handle` (covers this and every error path).
 
-    finish(m, &rid, &method, &path, ip, started, "ok", response)
+    finish(m, &rid, &method, &path, ip, started, Outcome::Ok, response)
+}
+
+/// A buffered answer with trailers. Its length is not told (`size_hint` stays open), so HTTP/1.1
+/// sends it chunked, the only framing that carries trailers; HTTP/2 needs no such thing.
+struct TrailedBody(Option<Frame<Bytes>>, Option<HeaderMap>);
+
+impl HttpBody for TrailedBody {
+    type Data = Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        let next = self.0.take().or_else(|| self.1.take().map(Frame::trailers));
+        Poll::Ready(next.map(Ok))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.0.is_none() && self.1.is_none()
+    }
+}
+
+/// Whether the client said it reads trailers: a `TE` naming `trailers`, in any case.
+fn accepts_trailers(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(header::TE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .any(|t| {
+            t.split(';')
+                .next()
+                .is_some_and(|t| t.trim().eq_ignore_ascii_case("trailers"))
+        })
+}
+
+/// Whether a response is gRPC: `application/grpc`, or a `+` subtype of it such as
+/// `application/grpc+proto`. Not gRPC-Web (`application/grpc-web`), which carries its status in
+/// the body and is buffered or streamed as any other answer.
+fn is_grpc(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .map(|ct| ct.trim().to_ascii_lowercase())
+        .is_some_and(|ct| ct == "application/grpc" || ct.starts_with("application/grpc+"))
 }
 
 /// Whether a request body may stream to the upstream when `validation.stream_requests` is on: only
@@ -2173,6 +2546,100 @@ fn set_client_cert_header(
     }
 }
 
+/// The documented `auth.forward_principal` header. Stripped from every request on its way to the
+/// app whether or not it is configured, so an app that believes it is never fooled by a client,
+/// not even after forwarding is switched off.
+pub(crate) const PRINCIPAL_HEADER: &str = "x-edgeguard-principal";
+
+/// On an LLM answer the response cache looked up: `hit` (given from the cache, with `Age`) or
+/// `miss` (from the upstream).
+pub(crate) const CACHE_HEADER: &str = "x-edgeguard-cache";
+
+/// `auth.forward_principal` as a header name; `None` when empty. Refuses one that is not a header
+/// name, or that the edge itself sets, strips or authenticates by (`configured` adds the ones this
+/// config names: its API-key header, the trusted client-certificate header), since forwarding the
+/// principal in it would clobber that header or be undone by the edge.
+pub(crate) fn principal_header(
+    name: &str,
+    configured: &[&str],
+) -> anyhow::Result<Option<HeaderName>> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Ok(None);
+    }
+    let header = HeaderName::from_bytes(name.as_bytes())
+        .map_err(|_| anyhow::anyhow!("{name:?} is not a header name"))?;
+    const RESERVED: &[&str] = &[
+        "authorization",
+        "cookie",
+        "host",
+        "connection",
+        "content-length",
+        "content-type",
+        "transfer-encoding",
+        "te",
+        "trailer",
+        "upgrade",
+        "keep-alive",
+        "proxy-authorization",
+        "proxy-connection",
+        "forwarded",
+        "x-forwarded-for",
+        "x-forwarded-proto",
+        "x-forwarded-host",
+        "x-forwarded-port",
+        "x-real-ip",
+        "x-request-id",
+        "x-api-key",
+        // Rewritten or removed after the principal is set: by the forwarding headers, and by
+        // tracing on a sampled request.
+        "true-client-ip",
+        "traceparent",
+        "tracestate",
+        crate::client_auth::XFCC_HEADER,
+    ];
+    let owned = RESERVED.contains(&header.as_str())
+        || configured
+            .iter()
+            .any(|c| c.trim().eq_ignore_ascii_case(header.as_str()));
+    anyhow::ensure!(
+        !owned,
+        "{name:?} is a header the edge sets, strips or authenticates by; use \
+         X-EdgeGuard-Principal"
+    );
+    Ok(Some(header))
+}
+
+/// The principal's header on the way upstream: a client's copy of it, and of
+/// `X-EdgeGuard-Principal`, is always dropped, then `principal` set in `name` when both are there.
+fn set_principal_header(
+    headers: &mut HeaderMap,
+    name: Option<&HeaderName>,
+    principal: Option<&str>,
+) {
+    headers.remove(PRINCIPAL_HEADER);
+    if let Some(name) = name {
+        headers.remove(name);
+        if let Some(principal) = principal {
+            headers.insert(name.clone(), principal_value(principal));
+        }
+    }
+}
+
+/// `principal` as a header value: visible ASCII as is, anything else (space, control characters,
+/// UTF-8 beyond ASCII) and `%` itself percent-encoded, so every principal arrives and decodes back.
+fn principal_value(principal: &str) -> HeaderValue {
+    let mut out = String::with_capacity(principal.len());
+    for b in principal.bytes() {
+        if (0x21..=0x7e).contains(&b) && b != b'%' {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    HeaderValue::from_str(&out).expect("percent-encoded visible ASCII is a header value")
+}
+
 /// Readiness probe. Returns `200` only if the upstream accepts a TCP connection, so a
 /// platform's readiness check reflects whether EdgeGuard can actually serve traffic — not
 /// merely that the process booted. `503` while the upstream is unreachable, while a `refuse` edge
@@ -2192,7 +2659,18 @@ pub async fn ready(State(state): State<AppState>) -> StatusCode {
     // A pool that serves everything is ready while any of its targets is in rotation: its checks
     // already say what a connection here would.
     let root = rt.pick_upstream("/");
+    // A connector has no address to try: it is ready while it is connected.
+    if let Some(name) = root.sole_connector() {
+        return if state.connectors.connected(name) {
+            StatusCode::OK
+        } else {
+            StatusCode::SERVICE_UNAVAILABLE
+        };
+    }
     if root.is_pool() {
+        // A connector back since it was ejected is in rotation: no request would come to say so
+        // while this answers 503.
+        root.readmit_connectors(|name| state.connectors.connected(name));
         return if root.any_in_rotation() {
             StatusCode::OK
         } else {
@@ -2229,9 +2707,16 @@ pub async fn metrics_handler(State(state): State<AppState>) -> Response<Body> {
 /// Every route's upstreams (`GET /__edgeguard/upstreams`), the default first: where each prefix
 /// goes and, for a pool, whether each target takes requests and why not (its health check, an
 /// ejection after failed connections), with each target's request counts. Reading it changes
-/// nothing, round-robin's turn included. An ops endpoint, so in split mode it is admin-port only.
+/// nothing, round-robin's turn included, but for a connector target ejected while its connector
+/// was away: once the connector is back it is shown, and put, back in rotation, as the next
+/// request would. An ops endpoint, so in split mode it is admin-port only.
 pub async fn upstreams_status(State(state): State<AppState>) -> Response<Body> {
     let rt = state.runtime.load();
+    let connected = |name: &str| state.connectors.connected(name);
+    rt.default_upstream.readmit_connectors(connected);
+    for (_, pool) in &rt.upstream_routes {
+        pool.readmit_connectors(connected);
+    }
     let requests = |label: &str| {
         let counts = state.metrics.upstream_results(label);
         serde_json::Value::Object(
@@ -2356,6 +2841,7 @@ pub async fn csp_report(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     tcp_peer: Option<axum::Extension<crate::serve::TcpPeer>>,
+    hop_cert: Option<axum::Extension<Arc<crate::client_auth::ClientCert>>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> StatusCode {
@@ -2365,7 +2851,10 @@ pub async fn csp_report(
     // The same client the proxy would serve this request as, so `server.trust_forwarded_for`
     // behind a load balancer charges the browser, not the balancer.
     let hop = tcp_peer.map_or(peer, |p| (p.0).0).ip();
-    let (client, _) = rt.forwarders.resolve(&headers, peer, hop);
+    let hop_cert = hop_cert.map(|c| c.0);
+    let (client, _) = rt
+        .forwarders
+        .resolve(&headers, peer, hop, hop_cert.as_deref());
     if !state.csp.admit(client) {
         state.metrics.record_csp_dropped(CspDrop::RateLimited);
         return StatusCode::TOO_MANY_REQUESTS;
@@ -2460,19 +2949,22 @@ pub const MAX_FORWARDED_WALK: usize = 32;
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ForwardingTrusted;
 
-/// `server.trust_forwarded_for`, `server.forwarded_hops` and `server.trusted_forwarders`,
-/// compiled: whom the forwarding headers are believed from, and which entry is the client.
+/// `server.trust_forwarded_for`, `server.forwarded_hops`, `server.trusted_forwarders` and
+/// `server.trusted_forwarder_names`, compiled: whom the forwarding headers are believed from, and
+/// which entry is the client.
 #[derive(Debug, Clone, Default)]
 pub struct Forwarders {
     trust: bool,
     hops: crate::config::ForwardedHops,
     list: Vec<crate::access::Cidr>,
+    names: Vec<crate::client_auth::NamePattern>,
 }
 
 impl Forwarders {
     /// Compile the settings. A hop count out of range, a list entry that is not an IP or CIDR, a
-    /// `/0` (any peer, the 0.7 behaviour in disguise), a list without `trust_forwarded_for`
-    /// (which would do nothing), and `"auto"` without a list fail.
+    /// `/0` or a bare `*` name (any peer, the 0.7 behaviour in disguise), a list or names without
+    /// `trust_forwarded_for` (which would do nothing), and `"auto"` without a list (the walk
+    /// matches entries, which are addresses) fail.
     pub fn from_cfg(cfg: &crate::config::ServerCfg) -> anyhow::Result<Forwarders> {
         use crate::config::ForwardedHops;
         use anyhow::Context as _;
@@ -2505,6 +2997,24 @@ impl Forwarders {
             "server.trusted_forwarders is set but server.trust_forwarded_for is off, so \
              X-Forwarded-For is never read: set trust_forwarded_for = true, or remove the list"
         );
+        let names = cfg
+            .trusted_forwarder_names
+            .iter()
+            .map(|n| crate::client_auth::NamePattern::parse("server.trusted_forwarder_names", n))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        anyhow::ensure!(
+            !names
+                .iter()
+                .any(crate::client_auth::NamePattern::matches_everything),
+            "server.trusted_forwarder_names contains \"*\", every certificate: any client with \
+             one could write X-Forwarded-For and choose its client address. Name the proxies' \
+             certificates"
+        );
+        anyhow::ensure!(
+            names.is_empty() || cfg.trust_forwarded_for,
+            "server.trusted_forwarder_names is set but server.trust_forwarded_for is off, so \
+             X-Forwarded-For is never read: set trust_forwarded_for = true, or remove the names"
+        );
         anyhow::ensure!(
             cfg.forwarded_hops != ForwardedHops::Auto || !list.is_empty(),
             "server.forwarded_hops = \"auto\" walks past the entries of server.trusted_forwarders, \
@@ -2514,16 +3024,17 @@ impl Forwarders {
             trust: cfg.trust_forwarded_for,
             hops: cfg.forwarded_hops,
             list,
+            names,
         })
     }
 
-    /// Whether the forwarding headers are believed from any peer: `trust_forwarded_for` with no
-    /// `trusted_forwarders`, the 0.7 behaviour.
     /// Logged at startup and after a reload while [`Forwarders::trusts_any_peer`].
-    pub const TRUSTS_ANY_PEER: &'static str = "server.trust_forwarded_for is on without server.trusted_forwarders: X-Forwarded-For is believed on every connection, so anything that reaches this port directly chooses its client address; list the proxies (this fails startup from 0.9)";
+    pub const TRUSTS_ANY_PEER: &'static str = "server.trust_forwarded_for is on without server.trusted_forwarders or server.trusted_forwarder_names: X-Forwarded-For is believed on every connection, so anything that reaches this port directly chooses its client address; list the proxies (this fails startup from 0.9)";
 
+    /// Whether the forwarding headers are believed from any peer: `trust_forwarded_for` with
+    /// neither `trusted_forwarders` nor `trusted_forwarder_names`, the 0.7 behaviour.
     pub fn trusts_any_peer(&self) -> bool {
-        self.trust && self.list.is_empty()
+        self.trust && self.list.is_empty() && self.names.is_empty()
     }
 
     fn listed(&self, ip: IpAddr) -> bool {
@@ -2531,23 +3042,38 @@ impl Forwarders {
         self.list.iter().any(|c| c.contains(ip))
     }
 
-    /// Whether a connection whose TCP peer is `hop` may set the forwarding headers.
-    pub(crate) fn believes(&self, hop: IpAddr) -> bool {
-        self.trust && (self.list.is_empty() || self.listed(hop))
+    /// Whether a connection whose TCP peer is `hop`, and which presented `cert` in its TLS
+    /// handshake, may set the forwarding headers: `hop` is in `trusted_forwarders` and `cert` has
+    /// a name `trusted_forwarder_names` lists, each when it is set.
+    pub(crate) fn believes(
+        &self,
+        hop: IpAddr,
+        cert: Option<&crate::client_auth::ClientCert>,
+    ) -> bool {
+        let by_name = || {
+            self.names.is_empty()
+                || cert.is_some_and(|cert| {
+                    cert.identities()
+                        .any(|name| self.names.iter().any(|p| p.matches(name)))
+                })
+        };
+        self.trust && (self.list.is_empty() || self.listed(hop)) && by_name()
     }
 
     /// The client a request is served as. `peer` is the connection's client (its TCP peer, or the
-    /// client a trusted PROXY header named); `hop` its TCP peer, which the list is matched against.
+    /// client a trusted PROXY header named); `hop` its TCP peer, which the list is matched
+    /// against, and `cert` the certificate the connection presented, which the names are.
     pub(crate) fn resolve(
         &self,
         headers: &HeaderMap,
         peer: SocketAddr,
         hop: IpAddr,
+        cert: Option<&crate::client_auth::ClientCert>,
     ) -> (IpAddr, Option<ForwardedFor>) {
         if !self.trust {
             return client_ip(headers, peer, false, 1);
         }
-        if !self.believes(hop) {
+        if !self.believes(hop, cert) {
             let result = if headers.contains_key("x-forwarded-for") {
                 ForwardedFor::UntrustedPeer
             } else {
@@ -2733,6 +3259,7 @@ async fn proxy_upgrade(
     // A sticky cookie is followed here but not set: a `101` is not hardened like other answers,
     // and the page that opened the socket has set it already.
     let pool = rt.pick_upstream(raw_path);
+    pool.readmit_connectors(|name| state.connectors.connected(name));
     let affinity = pool.affinity(req.headers(), req.uri(), ip);
     let tries = pool.order_for(&affinity);
     let uri = format!("{}{raw_path}", tries[0].base);
@@ -2752,6 +3279,11 @@ async fn proxy_upgrade(
             .get::<Arc<crate::client_auth::ClientCert>>()
             .cloned();
         set_client_cert_header(headers, rt.client_cert_header, client_cert.as_deref());
+        set_principal_header(
+            headers,
+            rt.forward_principal.as_ref(),
+            ctx.principal.get().map(String::as_str),
+        );
         headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
         if let Some(v) = upgrade {
             headers.insert(header::UPGRADE, v);
@@ -2783,7 +3315,7 @@ async fn proxy_upgrade(
                 path,
                 ip,
                 started,
-                "bad_gateway",
+                Outcome::BadGateway,
                 text(StatusCode::BAD_GATEWAY, "Bad Gateway"),
             );
         }
@@ -2812,7 +3344,21 @@ async fn proxy_upgrade(
 
     // Counted on the handshake's answer: what follows a `101` is a tunnel, not an exchange.
     let sent = Instant::now();
-    let attempt = send_to_pool(state, pool, &tries, upstream_req, again, deadline, path).await;
+    let trace = req
+        .extensions()
+        .get::<crate::telemetry::TraceContext>()
+        .copied();
+    let attempt = send_to_pool(
+        state,
+        pool,
+        &tries,
+        upstream_req,
+        again,
+        deadline,
+        path,
+        trace,
+    )
+    .await;
     let waited = sent.elapsed();
     let target = attempt.target;
     // A tunnel holds a connection to the target for its whole life: in flight until it closes.
@@ -2831,7 +3377,7 @@ async fn proxy_upgrade(
             path,
             ip,
             started,
-            "upstream_timeout",
+            Outcome::UpstreamTimeout,
             text(StatusCode::GATEWAY_TIMEOUT, "Gateway Timeout"),
         )
     };
@@ -2845,9 +3391,9 @@ async fn proxy_upgrade(
             r
         }
         Ok(Err(e)) => {
-            up_stats.record(UpstreamResult::classify(&e));
+            up_stats.record(UpstreamResult::classify(&*e));
             warn!(
-                error = crate::upstream::error_chain(&e),
+                error = crate::upstream::error_chain(&*e),
                 upstream = %log_uri,
                 "upstream unreachable (upgrade)"
             );
@@ -2858,7 +3404,7 @@ async fn proxy_upgrade(
                 path,
                 ip,
                 started,
-                "upstream_error",
+                Outcome::UpstreamError,
                 text(StatusCode::BAD_GATEWAY, "Bad Gateway"),
             );
         }
@@ -2897,7 +3443,7 @@ async fn proxy_upgrade(
                     path,
                     ip,
                     started,
-                    "bad_gateway",
+                    Outcome::BadGateway,
                     text(StatusCode::BAD_GATEWAY, "Bad Gateway"),
                 );
             }
@@ -2907,7 +3453,16 @@ async fn proxy_upgrade(
         parts.headers.remove(header::CONTENT_LENGTH);
         let mut response = Response::from_parts(parts, Body::from(bytes));
         harden_response(&rt.cfg, &mut response);
-        return finish(m, request_id, method, path, ip, started, "ok", response);
+        return finish(
+            m,
+            request_id,
+            method,
+            path,
+            ip,
+            started,
+            Outcome::Ok,
+            response,
+        );
     }
 
     // `101`: wire up the upstream-side upgrade and splice the two connections once both complete.
@@ -2953,7 +3508,7 @@ async fn proxy_upgrade(
         path,
         ip,
         started,
-        "ws_upgrade",
+        Outcome::WsUpgrade,
         response,
     )
 }
@@ -3028,8 +3583,10 @@ impl DlpStreamScanner {
                 self.metrics.record_dlp_finding(f.category);
             }
         }
-        // Keep the last DLP_STREAM_CARRY bytes for the next frame's boundary check.
-        let keep = buf.len().min(DLP_STREAM_CARRY);
+        // Keep the last DLP_STREAM_CARRY bytes for the next frame's boundary check, and the
+        // context window before them, so an ID split across the boundary still finds its context
+        // word (a bare MyKad or NIK).
+        let keep = buf.len().min(DLP_STREAM_CARRY + crate::dlp::CONTEXT_HOLD);
         self.carry = buf.split_off(buf.len() - keep);
     }
 
@@ -3042,10 +3599,27 @@ impl DlpStreamScanner {
         let text = String::from_utf8_lossy(&buf).into_owned();
         let findings = self.engine.scan_stream(&text);
         // Hold back the last DLP_STREAM_CARRY bytes; never emit past a span that crosses the boundary.
+        // Never emit past a span that crosses the boundary. A span held back is scanned again with
+        // the next frame, so hold the context window before it too: a span that needs a context
+        // word (a bare MyKad or NIK) is then found again. Repeat until no span crosses the point.
         let mut emit_to = text.len().saturating_sub(DLP_STREAM_CARRY);
-        for f in &findings {
-            if f.start < emit_to && f.end > emit_to {
-                emit_to = f.start;
+        loop {
+            let before = emit_to;
+            for f in &findings {
+                if f.start < emit_to && f.end > emit_to {
+                    emit_to = f.start;
+                }
+            }
+            if let Some(start) = findings
+                .iter()
+                .filter(|f| f.end > emit_to)
+                .map(|f| f.start)
+                .min()
+            {
+                emit_to = emit_to.min(start.saturating_sub(crate::dlp::CONTEXT_HOLD));
+            }
+            if emit_to == before {
+                break;
             }
         }
         while emit_to > 0 && !text.is_char_boundary(emit_to) {
@@ -3430,19 +4004,28 @@ impl<B> Drop for CountingBody<B> {
 /// the cap, and when a DLP engine is configured, scan+redact so PII/secrets never leave the box —
 /// **regardless of the DLP `mode`**, so content capture is safe even under `report`/`block` (which
 /// don't rewrite the body). Without a DLP engine the content is captured as-is (an explicit
-/// `capture_content` opt-in). Returns `None` only when capture is off (handled by the caller).
-fn capture_for_span(dlp: Option<&Arc<crate::dlp::DlpEngine>>, bytes: &[u8], max: usize) -> String {
+/// `capture_content` opt-in). The caller skips this when capture is off.
+/// The NER model, when loaded, runs off the request thread. If it does not finish, the capture
+/// carries the deterministic redaction only — or, with `[llm.dlp.ner] on_unavailable = "block"`,
+/// no content at all (`None`): the span still goes out, without the field.
+async fn capture_for_span(
+    dlp: Option<&Arc<crate::dlp::DlpEngine>>,
+    bytes: &[u8],
+    max: usize,
+) -> Option<String> {
     let text = crate::telemetry::prepare_content(bytes, max);
     match dlp {
         Some(dlp) => {
-            let findings = dlp.scan(&text);
-            if findings.is_empty() {
-                text
+            let scan = dlp.scan_buffered(&text).await;
+            if scan.ner_unavailable_blocks {
+                None
+            } else if scan.findings.is_empty() {
+                Some(text)
             } else {
-                dlp.redact(&text, &findings)
+                Some(dlp.redact(&text, &scan.findings))
             }
         }
-        None => text,
+        None => Some(text),
     }
 }
 
@@ -3678,7 +4261,7 @@ fn screen(
     }
 }
 
-fn strip_hop_by_hop(headers: &mut HeaderMap) {
+pub(crate) fn strip_hop_by_hop(headers: &mut HeaderMap) {
     // Header names listed in any `Connection` header are connection-specific; collect them
     // before mutating (the borrow of `headers` must end before we remove).
     let connection_named: Vec<HeaderName> = headers
@@ -3697,8 +4280,9 @@ fn strip_hop_by_hop(headers: &mut HeaderMap) {
 }
 
 /// Decide the `X-Forwarded-Proto` to send upstream. If EdgeGuard terminates TLS, the client
-/// hop is HTTPS. Otherwise, from a trusted hop (`trusted`: `trust_forwarded_for`, and the TCP peer
-/// in `trusted_forwarders` when that is set) we preserve the proto the edge reported (falling back
+/// hop is HTTPS (so `trusted_forwarder_names`, which needs the TLS listener, never changes it).
+/// Otherwise, from a trusted hop (`trusted`: `trust_forwarded_for`, and the TCP peer in
+/// `trusted_forwarders` when that is set) we preserve the proto the edge reported (falling back
 /// to `http`); an untrusted client's `X-Forwarded-Proto` is never honored, mirroring the client-IP
 /// trust model. Returns a `'static` token so the caller can build a `HeaderValue` without fallible
 /// parsing.
@@ -3874,12 +4458,16 @@ fn harden_cookie(cookie: &str, add_httponly: bool) -> String {
 
 /// Run `fut` bounded by an optional deadline. `None` means no timeout. On success returns
 /// the future's own output; `Err(Elapsed)` if the deadline passed first.
+/// Why a request got no answer from a target: the shared client's error, or the tunnel's for a
+/// connector ([`crate::connect::Registry::send`]).
+type UpstreamError = Box<dyn std::error::Error + Send + Sync>;
+
 /// What sending a request to a route's targets came to.
 struct Sent<'p> {
     /// The target that gave `result`: the last one tried.
     target: &'p crate::pool::Target,
     result: Result<
-        Result<hyper::Response<hyper::body::Incoming>, hyper_util::client::legacy::Error>,
+        Result<hyper::Response<hyper::body::Incoming>, UpstreamError>,
         tokio::time::error::Elapsed,
     >,
     /// That target's attempt, from sending to `result`.
@@ -3894,6 +4482,11 @@ struct Sent<'p> {
 /// one, while there is one and `again` can build the request. Each attempt's passive health is
 /// recorded here, and the per-upstream series of each abandoned one; the caller records the last,
 /// with what it learns from the response. `path` is the redacted target, for the log.
+///
+/// `trace` is the request's SERVER span when it is being recorded. Each attempt then gets a
+/// CLIENT span under it, and the upstream is told that span in `traceparent`; see
+/// [`AttemptSpan`].
+#[allow(clippy::too_many_arguments)]
 async fn send_to_pool<'p>(
     state: &AppState,
     pool: &crate::pool::Pool,
@@ -3902,6 +4495,7 @@ async fn send_to_pool<'p>(
     mut again: impl FnMut(&crate::pool::Target) -> Option<Request<Body>>,
     deadline: Option<tokio::time::Instant>,
     path: &str,
+    trace: Option<crate::telemetry::TraceContext>,
 ) -> Sent<'p> {
     let mut req = first;
     let mut i = 0;
@@ -3909,20 +4503,46 @@ async fn send_to_pool<'p>(
         let target = tries[i];
         // Dropped, and so no longer counted, if this attempt is abandoned for the next.
         let in_flight = pool.start(target);
+        let span = trace.map(|server| AttemptSpan::start(&mut req, server));
+        let method = req.method().clone();
         let sent = Instant::now();
-        let result = within(deadline, state.client.request(req)).await;
+        // A connector's target goes down its tunnel; any other through the shared client.
+        let result = match target.connector() {
+            Some(name) => within(deadline, state.connectors.send(name, req)).await,
+            None => {
+                // HTTP/2 has no `Upgrade`: a WebSocket on such a pool still goes in HTTP/1.1, which
+                // a server that speaks both (most gRPC servers' frameworks do) can take.
+                let client = if pool.http2 && !req.headers().contains_key(header::UPGRADE) {
+                    &state.h2_client
+                } else {
+                    &state.client
+                };
+                within(deadline, async {
+                    client.request(req).await.map_err(UpstreamError::from)
+                })
+                .await
+            }
+        };
         let waited = sent.elapsed();
+        if let (Some(span), Some(shipper)) = (span, state.metrics.span_shipper()) {
+            shipper.record(span.finish(&method, target, path, &result, i));
+        }
         if let Ok(outcome) = &result {
             match outcome {
                 Ok(resp) => pool.answered(target, resp.status().as_u16()),
                 Err(e) => {
-                    let class = UpstreamResult::classify(e);
+                    let class = UpstreamResult::classify(&**e);
                     if matches!(
                         class,
                         UpstreamResult::ConnectError | UpstreamResult::TlsError
                     ) {
-                        let error = crate::upstream::error_chain(e);
-                        pool.connect_failed(target, &error);
+                        let error = crate::upstream::error_chain(&**e);
+                        if target.connector().is_some() {
+                            let away = crate::connect::is_not_connected(&**e);
+                            pool.connector_failed(target, &error, away);
+                        } else {
+                            pool.connect_failed(target, &error);
+                        }
                         if let Some(next) = tries.get(i + 1) {
                             if let Some(r) = again(next) {
                                 state.metrics.upstream_stats(&target.label).record(class);
@@ -3953,6 +4573,75 @@ async fn send_to_pool<'p>(
     }
 }
 
+/// An upstream attempt's CLIENT span, from when it is sent. Made only for a request being
+/// recorded, so the attempts of a trace are recorded with it or not at all.
+struct AttemptSpan {
+    ctx: crate::telemetry::TraceContext,
+    start_unix_nano: u128,
+}
+
+impl AttemptSpan {
+    /// A CLIENT span under `server`, the request's SERVER span, named to the upstream in the
+    /// attempt's `traceparent` so the app's span hangs under the attempt that reached it.
+    ///
+    /// `tracestate` is the caller's, about its trace, and goes on with it: the W3C spec says a
+    /// participant passes it on whether or not it rewrites `traceparent`. A request that arrived
+    /// without a valid `traceparent` is a trace this edge started, which a `tracestate` sent with
+    /// it is not about, so that one is dropped.
+    fn start(req: &mut Request<Body>, server: crate::telemetry::TraceContext) -> AttemptSpan {
+        let ctx = server.child();
+        let headers = req.headers_mut();
+        if let Ok(v) = HeaderValue::from_str(&crate::telemetry::traceparent_header(&ctx)) {
+            headers.insert(HeaderName::from_static("traceparent"), v);
+        }
+        if !server.continues_caller() {
+            headers.remove("tracestate");
+        }
+        AttemptSpan {
+            ctx,
+            start_unix_nano: unix_nanos(),
+        }
+    }
+
+    /// The span, once the attempt (attempt number `resends`, from 0) came to `result`.
+    fn finish(
+        self,
+        method: &Method,
+        target: &crate::pool::Target,
+        path: &str,
+        result: &Result<
+            Result<hyper::Response<hyper::body::Incoming>, UpstreamError>,
+            tokio::time::error::Elapsed,
+        >,
+        resends: usize,
+    ) -> crate::telemetry::ClientSpan {
+        let (method, method_original) =
+            crate::telemetry::ServerSpan::normalize_method(method.as_str());
+        let (server_address, server_port) = crate::telemetry::ClientSpan::server_of(&target.base);
+        let (status_code, failure) = match result {
+            Ok(Ok(resp)) => (Some(resp.status().as_u16()), None),
+            Ok(Err(e)) => (
+                None,
+                Some(UpstreamResult::classify(&**e).label().to_string()),
+            ),
+            Err(_) => (None, Some(UpstreamResult::Timeout.label().to_string())),
+        };
+        crate::telemetry::ClientSpan {
+            ctx: self.ctx,
+            method,
+            method_original,
+            url_full: format!("{}{path}", crate::redact::userinfo(&target.base)),
+            server_address,
+            server_port,
+            status_code,
+            failure,
+            resend_count: resends as u32,
+            start_unix_nano: self.start_unix_nano,
+            end_unix_nano: unix_nanos(),
+        }
+    }
+}
+
 async fn within<F: Future>(
     deadline: Option<tokio::time::Instant>,
     fut: F,
@@ -3973,6 +4662,21 @@ fn text(status: StatusCode, msg: &str) -> Response<Body> {
     resp
 }
 
+/// A rate limit's `429`, saying when to come back: `Retry-After` is `wait` in whole seconds,
+/// rounded up, since a client that waits the rounded-down figure is refused again.
+fn rate_limited(wait: Duration) -> Response<Body> {
+    let mut resp = text(StatusCode::TOO_MANY_REQUESTS, "Too Many Requests");
+    let secs = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
+    retry_after(&mut resp, secs);
+    resp
+}
+
+/// `Retry-After: <secs>`, at least `1`: `0` would invite an immediate retry the edge refuses.
+fn retry_after(resp: &mut Response<Body>, secs: u64) {
+    resp.headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from(secs.max(1)));
+}
+
 /// What `finish()` decided about a request, carried back on the response.
 ///
 /// Threading a span handle through `finish` would mean editing all 38 of its call sites, and the one
@@ -3982,7 +4686,7 @@ fn text(status: StatusCode, msg: &str) -> Response<Body> {
 /// builds the span. One producer, one consumer.
 #[derive(Clone, Debug)]
 struct FinishInfo {
-    outcome: String,
+    outcome: Outcome,
     status: u16,
     elapsed: Duration,
     request_id: String,
@@ -4019,12 +4723,58 @@ pub(crate) struct AccessLine {
     record: crate::logship::AccessRecord,
 }
 
+impl AccessLine {
+    pub(crate) fn new(started: Instant, record: crate::logship::AccessRecord) -> AccessLine {
+        AccessLine { started, record }
+    }
+}
+
 /// Write one access line: to stdout, and to `[log.ship]` when configured. Shipping is a single
 /// non-blocking `try_send` onto a bounded queue — it never awaits and never touches the network,
 /// so a slow or absent collector costs dropped telemetry rather than request latency.
-fn write_access_line(metrics: &Metrics, line: AccessLine) {
+pub(crate) fn write_access_line(metrics: &Metrics, line: AccessLine) {
+    write_access_line_as(metrics, line, crate::accesslog::EgressLogFormat::Json, None);
+}
+
+/// [`write_access_line`], the stdout line as `format` says (`egress.log_format`): the JSON line,
+/// Squid's ([`crate::accesslog::squid_line`], with what `hop` adds), or both. Squid's line is
+/// written to stdout as it is, not inside a JSON log event, so a Squid parser reads it. What
+/// `[log.ship]` gets is the JSON record whatever `format` is.
+pub(crate) fn write_access_line_as(
+    metrics: &Metrics,
+    line: AccessLine,
+    format: crate::accesslog::EgressLogFormat,
+    hop: Option<crate::accesslog::SquidHop<'_>>,
+) {
     let mut r = line.record;
     r.duration_ms = line.started.elapsed().as_millis() as u64;
+    for line in format.lines() {
+        match line {
+            crate::accesslog::EgressLine::Json => json_access_line(&r),
+            crate::accesslog::EgressLine::Squid => {
+                let mut text = crate::accesslog::squid_line(
+                    &r,
+                    hop.unwrap_or_default(),
+                    std::time::SystemTime::now(),
+                );
+                text.push('\n');
+                // One write of the whole line, under stdout's lock, so it is never interleaved
+                // with another line.
+                let _ = std::io::Write::write_all(&mut std::io::stdout().lock(), text.as_bytes());
+            }
+        }
+    }
+    if let Some(shipper) = metrics.log_shipper() {
+        r.ts = rfc3339_now();
+        r.edge_id = shipper.edge_id().to_string();
+        shipper.record(r);
+    }
+}
+
+/// The JSON access line, through `tracing`.
+fn json_access_line(r: &crate::logship::AccessRecord) {
+    let egress = r.egress.as_ref();
+    let proxy = r.proxy.as_ref();
     info!(
         request_id = %r.request_id,
         method = %r.method,
@@ -4042,19 +4792,29 @@ fn write_access_line(metrics: &Metrics, line: AccessLine) {
         bytes_in = r.bytes_in,
         bytes_out = r.bytes_out,
         tls_version = r.tls_version.as_deref(),
+        tls_group = r.tls_group.as_deref(),
         client_cert = r.client_cert.as_deref(),
+        egress_destination = egress.and_then(|e| e.destination.as_deref()),
+        egress_address = egress.and_then(|e| e.address.as_deref()),
+        egress_reason = egress.and_then(|e| e.reason.as_deref()),
+        egress_end = egress.and_then(|e| e.end.as_deref()),
+        proxy_tls = proxy.and_then(|p| p.tls),
+        proxy_tls_version = proxy.and_then(|p| p.tls_version.as_deref()),
+        proxy_cipher = proxy.and_then(|p| p.cipher.as_deref()),
+        proxy_client_cert = proxy.and_then(|p| p.client_cert),
+        proxy_client_cert_verified = proxy.and_then(|p| p.client_cert_verified),
+        proxy_client_cn = proxy.and_then(|p| p.client_cn.as_deref()),
+        proxy_aws_vpce_id = proxy.and_then(|p| p.aws_vpce_id.as_deref()),
         "request"
     );
-    if let Some(shipper) = metrics.log_shipper() {
-        r.ts = rfc3339_now();
-        r.edge_id = shipper.edge_id().to_string();
-        shipper.record(r);
-    }
 }
 
 /// An upstream base URL as the access log records it: `scheme://host:port`, without any userinfo
 /// a configured URL might carry.
 pub(crate) fn upstream_for_log(base: &str) -> String {
+    if let Some(name) = crate::connect::target_name(base) {
+        return format!("connector://{name}");
+    }
     match base.parse::<axum::http::Uri>() {
         Ok(uri) => {
             let scheme = uri.scheme_str().unwrap_or("http");
@@ -4118,7 +4878,7 @@ fn finish(
     path: &str,
     ip: IpAddr,
     started: Instant,
-    outcome: &str,
+    outcome: Outcome,
     mut resp: Response<Body>,
 ) -> Response<Body> {
     // Echo the request id on every response (including error responses) so a client / upstream /
@@ -4137,23 +4897,47 @@ fn finish(
     // query string never reach the line or the collector.
     let status = resp.status().as_u16();
     resp.extensions_mut().insert(FinishInfo {
-        outcome: outcome.to_string(),
+        outcome,
         status,
         elapsed,
         request_id: request_id.to_string(),
         target: path.to_string(),
         client_ip: ip,
     });
-    // Managed mode: count every finished request (proxied or rejected) toward the usage delta, and
-    // — when the edge denied it — the drainable `blocked` figure. Cheap (relaxed atomic adds) and
-    // inert unless a control plane drains it for reporting.
-    metrics.add_usage_request(outcome);
+    // The usage delta counts this request in `handle`, from the `FinishInfo` above.
     resp
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_principal_header_refuses_the_headers_this_config_authenticates_by() {
+        let configured = ["X-Token", "X-Amzn-Mtls-Clientcert"];
+        for name in [
+            "x-token",
+            "X-Amzn-Mtls-Clientcert",
+            "Authorization",
+            "x-api-key",
+            "True-Client-IP",
+            "traceparent",
+        ] {
+            let err = principal_header(name, &configured).unwrap_err().to_string();
+            assert!(
+                err.contains("sets, strips or authenticates by"),
+                "{name}: {err}"
+            );
+        }
+        assert_eq!(
+            principal_header("X-EdgeGuard-Principal", &configured)
+                .unwrap()
+                .unwrap()
+                .as_str(),
+            "x-edgeguard-principal"
+        );
+        assert!(principal_header("  ", &configured).unwrap().is_none());
+    }
 
     /// Every feature that reads the whole response forces buffering on its own; with none of
     /// them, the switch decides.
@@ -4246,8 +5030,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn capture_for_span_redacts_content_when_dlp_is_configured() {
+    #[tokio::test]
+    async fn capture_for_span_redacts_content_when_dlp_is_configured() {
         // With a DLP engine, captured content is redacted before it can be emitted — even in
         // `report` mode, which does not rewrite the forwarded body. This is the safety guarantee for
         // gateway content capture (top-20 #14): PII/secrets never leave the box via a span.
@@ -4261,26 +5045,31 @@ mod tests {
         assert!(dlp.is_some(), "report mode should build a DLP engine");
         let body = b"please email alice@example.com about the invoice";
 
-        let redacted = capture_for_span(dlp.as_ref(), body, 4096);
+        let redacted = capture_for_span(dlp.as_ref(), body, 4096).await.unwrap();
         assert!(
             !redacted.contains("alice@example.com"),
             "email must be redacted before capture: {redacted}"
         );
 
         // Without a DLP engine, capture is verbatim (an explicit `capture_content` opt-in).
-        let raw = capture_for_span(None, body, 4096);
+        let raw = capture_for_span(None, body, 4096).await.unwrap();
         assert!(raw.contains("alice@example.com"));
 
         // The size cap still applies to the captured content.
-        assert!(capture_for_span(None, body, 8).len() < body.len());
+        assert!(capture_for_span(None, body, 8).await.unwrap().len() < body.len());
     }
 
     /// Drive a sequence of byte frames through a redact-mode `DlpStreamScanner` and return the
     /// concatenated emitted output (frames + final flush) as a string.
     fn run_stream_redact(frames: &[&[u8]]) -> String {
+        run_stream_redact_ids(frames, &[])
+    }
+
+    fn run_stream_redact_ids(frames: &[&[u8]], ids: &[&str]) -> String {
         let engine = crate::dlp::DlpEngine::build(&crate::config::DlpCfg {
             mode: "redact".into(),
             stream_redact: true,
+            national_ids: ids.iter().map(|s| s.to_string()).collect(),
             ..Default::default()
         })
         .unwrap()
@@ -4304,6 +5093,32 @@ mod tests {
         // An email split across two SSE frames is still redacted whole (carry holds the boundary).
         let out = run_stream_redact(&[b"hello jane.d", b"oe@example.com bye"]);
         assert_eq!(out, "hello [REDACTED:email] bye");
+    }
+
+    #[test]
+    fn stream_redaction_holds_an_ids_context_word_with_it() {
+        // The ID crosses the point the first frame emits up to, its context word just before it:
+        // both are held back, so the next scan still sees `IC` and redacts the number.
+        let head = "x".repeat(300);
+        let tail = "y".repeat(250);
+        for ids in [["my_mykad"], ["id_nik"]] {
+            let (word, id) = if ids[0] == "my_mykad" {
+                ("IC", "880101145678")
+            } else {
+                ("NIK", "3201014501900001")
+            };
+            let frame = format!("{head} {word} {id} {tail}");
+            for split in [frame.len(), frame.len() - 100] {
+                let (a, b) = frame.split_at(split);
+                let out = run_stream_redact_ids(&[a.as_bytes(), b.as_bytes()], &ids);
+                assert!(!out.contains(id), "{ids:?} split at {split}: {out}");
+                assert!(
+                    out.contains(&format!(" {word} [REDACTED:{}] ", ids[0])),
+                    "{out}"
+                );
+                assert!(out.starts_with(&head) && out.ends_with(&tail));
+            }
+        }
     }
 
     #[test]
@@ -4741,38 +5556,120 @@ mod tests {
         let f = forwarders(true, Count(1), &["10.0.0.0/20"]);
         let peer: SocketAddr = "10.9.0.7:5000".parse().unwrap();
         let xff = headers_with("x-forwarded-for", "1.2.3.4");
-        assert!(!f.believes(peer.ip()));
+        assert!(!f.believes(peer.ip(), None));
         assert_eq!(
-            f.resolve(&xff, peer, peer.ip()),
+            f.resolve(&xff, peer, peer.ip(), None),
             (peer.ip(), Some(ForwardedFor::UntrustedPeer))
         );
         assert_eq!(
-            f.resolve(&HeaderMap::new(), peer, peer.ip()),
+            f.resolve(&HeaderMap::new(), peer, peer.ip(), None),
             (peer.ip(), Some(ForwardedFor::Absent))
         );
         // The list is matched against the TCP peer, never the client a PROXY header named.
         let named: SocketAddr = "10.0.1.5:5000".parse().unwrap();
         assert_eq!(
-            f.resolve(&xff, named, peer.ip()),
+            f.resolve(&xff, named, peer.ip(), None),
             (named.ip(), Some(ForwardedFor::UntrustedPeer))
         );
         // A listed peer: main's hop counting, unchanged.
         let alb: IpAddr = "10.0.1.5".parse().unwrap();
-        assert!(f.believes(alb));
+        assert!(f.believes(alb, None));
         assert_eq!(
             f.resolve(
                 &headers_with("x-forwarded-for", "6.6.6.6, 1.2.3.4"),
                 peer,
-                alb
+                alb,
+                None
             ),
             ("1.2.3.4".parse().unwrap(), Some(ForwardedFor::Used))
         );
         // Off: nothing is read or counted.
         let off = forwarders(false, Count(1), &[]);
-        assert_eq!(off.resolve(&xff, peer, alb), (peer.ip(), None));
-        assert!(!off.believes(alb));
+        assert_eq!(off.resolve(&xff, peer, alb, None), (peer.ip(), None));
+        assert!(!off.believes(alb, None));
         // An empty list believes everyone, as 0.7 did.
-        assert!(forwarders(true, Count(1), &[]).believes(peer.ip()));
+        assert!(forwarders(true, Count(1), &[]).believes(peer.ip(), None));
+    }
+
+    /// A certificate with `uri` as its URI name, as `[tls.client_auth]` would attach it.
+    fn cert_named(uri: &str) -> crate::client_auth::ClientCert {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        params
+            .subject_alt_names
+            .push(rcgen::SanType::URI(uri.try_into().unwrap()));
+        let der = params.self_signed(&key).unwrap().der().to_vec();
+        crate::client_auth::ClientCert::from_der(&der)
+    }
+
+    #[test]
+    fn trusted_forwarder_names_believe_the_proxy_by_its_certificate() {
+        use crate::config::ForwardedHops::{Auto, Count};
+        let named = |names: &[&str], list: &[&str]| crate::config::ServerCfg {
+            trust_forwarded_for: true,
+            trusted_forwarders: list.iter().map(|s| s.to_string()).collect(),
+            trusted_forwarder_names: names.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        };
+        let f = Forwarders::from_cfg(&named(&["spiffe://prod.example/ingress/*"], &[])).unwrap();
+        assert!(!f.trusts_any_peer());
+        let lb = cert_named("spiffe://prod.example/ingress/envoy");
+        let app = cert_named("spiffe://prod.example/web/app");
+        let peer: SocketAddr = "10.9.0.7:5000".parse().unwrap();
+        let xff = headers_with("x-forwarded-for", "6.6.6.6, 1.2.3.4");
+        // The proxy, by its certificate, from an address listed nowhere.
+        assert!(f.believes(peer.ip(), Some(&lb)));
+        assert_eq!(
+            f.resolve(&xff, peer, peer.ip(), Some(&lb)),
+            ("1.2.3.4".parse().unwrap(), Some(ForwardedFor::Used))
+        );
+        // Another certificate, or none: served as the connection's client, and counted.
+        for cert in [Some(&app), None] {
+            assert!(!f.believes(peer.ip(), cert));
+            assert_eq!(
+                f.resolve(&xff, peer, peer.ip(), cert),
+                (peer.ip(), Some(ForwardedFor::UntrustedPeer))
+            );
+        }
+
+        // With addresses too, both must match.
+        let both = Forwarders::from_cfg(&named(
+            &["spiffe://prod.example/ingress/*"],
+            &["10.0.0.0/20"],
+        ))
+        .unwrap();
+        let alb: IpAddr = "10.0.1.5".parse().unwrap();
+        assert!(both.believes(alb, Some(&lb)));
+        assert!(
+            !both.believes(alb, Some(&app)),
+            "the right address, the wrong name"
+        );
+        assert!(!both.believes(alb, None));
+        assert!(
+            !both.believes(peer.ip(), Some(&lb)),
+            "the right name, the wrong address"
+        );
+        // "auto" walks addresses, so it still needs the list; with one, names gate the walk.
+        let auto = |names: &[&str], list: &[&str]| {
+            let mut c = named(names, list);
+            c.forwarded_hops = Auto;
+            Forwarders::from_cfg(&c)
+        };
+        assert!(format!("{:#}", auto(&["lb.internal"], &[]).unwrap_err()).contains("\"auto\""));
+        assert!(auto(&["lb.internal"], &["10.0.0.0/20"]).is_ok());
+
+        // Refused: any certificate, an empty or malformed entry, names that would do nothing.
+        let err =
+            |c: crate::config::ServerCfg| format!("{:#}", Forwarders::from_cfg(&c).unwrap_err());
+        assert!(err(named(&["*"], &[])).contains("every certificate"));
+        assert!(err(named(&[""], &[])).contains("must not be empty"));
+        assert!(err(named(&["a*b"], &[])).contains("may only end an entry"));
+        let mut off = named(&["lb.internal"], &[]);
+        off.trust_forwarded_for = false;
+        assert!(err(off).contains("trust_forwarded_for is off"));
+        let mut hops = named(&["lb.internal"], &[]);
+        hops.forwarded_hops = Count(2);
+        assert!(Forwarders::from_cfg(&hops).is_ok());
     }
 
     #[test]
@@ -4786,7 +5683,7 @@ mod tests {
             for l in lines {
                 h.append("x-forwarded-for", HeaderValue::from_str(l).unwrap());
             }
-            f.resolve(&h, peer, alb)
+            f.resolve(&h, peer, alb, None)
         };
         let used = |ip: &str| (ip.parse::<IpAddr>().unwrap(), Some(ForwardedFor::Used));
         // One trusted hop (the CDN's entry), then the client.
@@ -5001,5 +5898,39 @@ mod tests {
                 .map(|s| s.as_str()),
             Some("default-src 'self'; report-uri /__edgeguard/csp-report")
         );
+    }
+
+    #[test]
+    fn trailers_and_grpc_are_told_by_their_headers() {
+        let headers = |pairs: &[(&str, &str)]| {
+            let mut h = HeaderMap::new();
+            for (k, v) in pairs {
+                h.append(
+                    HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                    HeaderValue::from_str(v).unwrap(),
+                );
+            }
+            h
+        };
+        assert!(accepts_trailers(&headers(&[("te", "trailers")])));
+        assert!(accepts_trailers(&headers(&[(
+            "te",
+            "gzip;q=0.5, Trailers"
+        )])));
+        assert!(accepts_trailers(&headers(&[
+            ("te", "gzip"),
+            ("te", "trailers")
+        ])));
+        assert!(!accepts_trailers(&headers(&[("te", "gzip")])));
+        assert!(!accepts_trailers(&headers(&[])));
+
+        let ct = |v: &str| headers(&[("content-type", v)]);
+        assert!(is_grpc(&ct("application/grpc")));
+        assert!(is_grpc(&ct("Application/GRPC+proto")));
+        assert!(is_grpc(&ct("application/grpc; charset=utf-8")));
+        assert!(!is_grpc(&ct("application/grpc-web")));
+        assert!(!is_grpc(&ct("application/grpc-web+proto")));
+        assert!(!is_grpc(&ct("application/json")));
+        assert!(!is_grpc(&headers(&[])));
     }
 }

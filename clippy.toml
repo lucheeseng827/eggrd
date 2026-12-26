@@ -1,0 +1,10 @@
+# reqwest is built with `rustls-tls-webpki-roots-no-provider`: it brings no rustls crypto provider
+# of its own and PANICS at `build()` ("No provider set") unless a process default is installed.
+# Every reqwest client is built from `tls::reqwest_builder()` (or `tls::reqwest_client()`), which
+# installs one first, so a new client in a path nothing else initialised (a CLI subcommand, a
+# library embedder, a test) cannot crash.
+disallowed-methods = [
+    { path = "reqwest::Client::builder", reason = "use edgeguard::tls::reqwest_builder(): it installs the crypto provider reqwest needs" },
+    { path = "reqwest::Client::new", reason = "use edgeguard::tls::reqwest_client(): it installs the crypto provider reqwest needs" },
+    { path = "reqwest::ClientBuilder::new", reason = "use edgeguard::tls::reqwest_builder(): it installs the crypto provider reqwest needs" },
+]

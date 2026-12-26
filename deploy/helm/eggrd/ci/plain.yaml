@@ -1,0 +1,9 @@
+# TLS off, behind a balancer that terminates it and sends plain HTTP; one replica (no PDB); extras.
+upstream: http://web.app.svc.cluster.local:8080
+replicaCount: 1
+tls:
+  mode: "off"
+allowedHosts: ["app.example.com", "*.app.example.com"]
+serverExtra:
+  max_connections: 512
+  header_read_timeout: "20s"

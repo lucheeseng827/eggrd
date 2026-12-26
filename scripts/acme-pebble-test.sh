@@ -75,7 +75,7 @@ if grep -q 'skipping' "$out"; then
   echo "::error::an ACME test skipped instead of running — the rig is not configured" >&2
   fail=1
 fi
-for t in acme_http01_issues_against_pebble acme_renewal_through_the_redirect_listener_against_pebble acme_dns01_wildcard_issues_against_pebble acme_ari_window_and_replacing_renewal_against_pebble; do
+for t in acme_http01_issues_against_pebble acme_renewal_through_the_redirect_listener_against_pebble acme_dns01_wildcard_issues_against_pebble acme_dns01_wildcard_through_route53_against_pebble acme_ari_window_and_replacing_renewal_against_pebble; do
   if ! grep -q "acme::tests::$t \.\.\. ok" "$out"; then
     echo "::error::$t did not pass" >&2
     fail=1
@@ -83,4 +83,4 @@ for t in acme_http01_issues_against_pebble acme_renewal_through_the_redirect_lis
 done
 rm -f "$out"
 [ "$fail" -eq 0 ] || exit 1
-echo "ACME issuance (HTTP-01 and DNS-01 wildcard), renewal and ARI proven against Pebble."
+echo "ACME issuance (HTTP-01, DNS-01 wildcard, and through Route 53), renewal and ARI proven against Pebble."

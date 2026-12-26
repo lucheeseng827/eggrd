@@ -1,0 +1,20 @@
+{{- if .Values.adminService.enabled }}
+# The admin port, for Prometheus in the cluster. ClusterIP only: the admin listener has no
+# authentication, so never expose it through an Ingress or a LoadBalancer.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "eggrd.fullname" . }}-admin
+  labels:
+    {{- include "eggrd.labels" . | nindent 4 }}
+  {{- with .Values.adminService.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "eggrd.selectorLabels" . | nindent 4 }}
+  ports:
+    - { name: admin, port: {{ int .Values.ports.admin }}, targetPort: admin, protocol: TCP }
+{{- end }}

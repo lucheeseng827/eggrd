@@ -1,0 +1,18 @@
+# X-Forwarded-For believed from the balancer by the name in the TLS client certificate it
+# presents, on a network whose addresses it shares with others; the CA that issues it, from a
+# Secret.
+forwarding:
+  trustForwardedFor: true
+  trustedForwarderNames: ["spiffe://prod.example/ns/ingress/*"]
+extraVolumes:
+  - name: client-ca
+    secret: { secretName: eggrd-client-ca }
+extraVolumeMounts:
+  - { name: client-ca, mountPath: /etc/eggrd-client-ca, readOnly: true }
+config: |
+  [tls.client_auth]
+  mode = "optional"
+  ca_path = "/etc/eggrd-client-ca/ca.crt"
+
+  [waf]
+  mode = "report"

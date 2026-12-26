@@ -74,6 +74,7 @@ pub fn lint(cfg: &Config) -> Vec<Finding> {
     lint_upstream_tls(cfg, &mut f);
     lint_pools(cfg, &mut f);
     lint_auth(cfg, &mut f);
+    lint_api_key_names(cfg, &mut f);
     lint_ratelimit(cfg, &mut f);
     lint_tls(cfg, &mut f);
     lint_client_auth(cfg, &mut f);
@@ -83,11 +84,266 @@ pub fn lint(cfg: &Config) -> Vec<Finding> {
     lint_cors(cfg, &mut f);
     lint_unknown_keys(cfg, &mut f);
     lint_forwarded(cfg, &mut f);
+    lint_allowed_hosts(cfg, &mut f);
+    lint_egress(cfg, &mut f);
     lint_proxy_protocol(cfg, &mut f);
     lint_secrets(cfg, &mut f);
+    lint_ops_endpoints(cfg, &mut f);
     lint_control_plane(cfg, &mut f);
     lint_outbound(cfg, &mut f);
     f
+}
+
+/// `[egress]`: a forward proxy that anyone can reach is an open proxy, the first thing a scanner
+/// looks for. Shipped with egress mode itself (`docs/EGRESS-MODE.md` §5), never after it.
+fn lint_egress(cfg: &Config, f: &mut Vec<Finding>) {
+    let e = &cfg.egress;
+    if !e.enabled {
+        return;
+    }
+    // A config that does not build is `build_runtime`'s error, reported as the startup error.
+    let Ok(Some(policy)) = crate::egress::Policy::build(cfg) else {
+        return;
+    };
+    let everything = |s: &String| crate::access::Cidr::parse(s).is_ok_and(|c| c.is_everything());
+    let auth = policy.auth.is_some();
+    let loopback = policy.listen.ip().is_loopback();
+    // Who may connect is `sources` alone (empty: loopback only); `auth = "basic"` then asks
+    // those it admits who they are, and never widens it. A non-loopback `listen` without
+    // `sources` is a proxy no workload elsewhere can use; one with every address in `sources`
+    // and no `auth` is an open proxy; with `auth`, the credentials are the only gate.
+    if !loopback {
+        if e.sources.is_empty() {
+            f.push(Finding::error(format!(
+                "egress.listen = {:?} is reachable from other hosts, but egress.sources is \
+                 empty, so only loopback clients are admitted (reason `source`), with \
+                 egress.auth or without. List the workloads' ranges in egress.sources, or \
+                 listen on 127.0.0.1.",
+                e.listen
+            )));
+        } else if let Some(all) = e.sources.iter().find(|s| everything(s)) {
+            if auth {
+                f.push(Finding::warn(format!(
+                    "egress.sources lists {all:?}: with egress.listen = {:?}, anyone who can \
+                     reach the port may try credentials, which are then the only gate and \
+                     cross the network in the clear (the listener is plain HTTP). List the \
+                     workloads' ranges instead.",
+                    e.listen
+                )));
+            } else {
+                f.push(Finding::error(format!(
+                    "egress.sources lists {all:?} and egress.auth = \"none\": with \
+                     egress.listen = {:?}, this is an open proxy that anyone who can reach the \
+                     port may use to connect out from this network. List the workloads' ranges \
+                     instead, and set egress.auth = \"basic\" if every address must be able to \
+                     ask.",
+                    e.listen
+                )));
+            }
+        }
+    } else if let Some(all) = e.sources.iter().find(|s| everything(s)) {
+        f.push(Finding::warn(format!(
+            "egress.sources lists {all:?}: every client address. Harmless on a loopback listen, \
+             an open proxy the day egress.listen changes."
+        )));
+    }
+    if auth {
+        let open = e.sources.iter().any(everything);
+        lint_egress_auth(cfg, loopback || open, f);
+    }
+    lint_egress_list("egress.allow", &policy.dest, f);
+    for p in &e.principal {
+        if let Some(list) = policy.principals.get(&p.name) {
+            lint_egress_list(&format!("egress.principal {:?} allow", p.name), list, f);
+        }
+    }
+    if !e.public_only {
+        f.push(Finding::warn(
+            "egress.public_only = false: a listed name that resolves to a private, loopback or \
+             link-local address (169.254.169.254, the cloud metadata service, included) is \
+             connected to. Keep it true and list internal ranges as cidr entries.",
+        ));
+    }
+    if let Some(parent) = policy.parent.as_ref().filter(|p| p.credentials_in_clear()) {
+        f.push(Finding::warn(format!(
+            "egress.parent = {:?} is http:// with credentials on a host that is not loopback: \
+             its Proxy-Authorization crosses the network in the clear on every connection, \
+             readable by anyone on the path. Use an https:// parent, or a link that is \
+             protected (a private network, a VPN).",
+            parent.shown()
+        )));
+    }
+}
+
+/// What one destination list opens: every name or address, and addresses that are not public.
+/// `what` names the list: `egress.allow`, or a principal's.
+fn lint_egress_list(what: &str, list: &crate::egress::DestList, f: &mut Vec<Finding>) {
+    let wide = list.everything();
+    if !wide.is_empty() {
+        f.push(Finding::warn(format!(
+            "{what} lists {}: every {}. Egress mode then only keeps workloads off the ports not \
+             listed (and, with public_only, off internal addresses); list the destinations they \
+             need instead.",
+            wide.join(", "),
+            if wide.iter().all(|w| w == "*") {
+                "host name"
+            } else {
+                "destination"
+            }
+        )));
+    }
+    let private = list.private_ranges();
+    if !private.is_empty() {
+        let metadata = "169.254.169.254".parse::<std::net::IpAddr>().ok();
+        let opens_metadata = private.iter().any(|r| {
+            crate::access::Cidr::parse(r)
+                .ok()
+                .zip(metadata)
+                .is_some_and(|(c, ip)| c.contains(ip))
+        });
+        let msg = format!(
+            "{what} lists {}, which {} not public: workloads may connect to those internal \
+             addresses, and to any name that resolves into them, even with public_only.{}",
+            private.join(", "),
+            if private.len() == 1 { "is" } else { "are" },
+            if opens_metadata {
+                " That includes the cloud metadata address 169.254.169.254, which hands out \
+                 the instance's credentials."
+            } else {
+                ""
+            }
+        );
+        f.push(if opens_metadata {
+            Finding::warn(msg)
+        } else {
+            Finding::info(msg)
+        });
+    }
+}
+
+/// `egress.auth = "basic"`: who can sign in, and what a principal list names. `said_clear`: the
+/// network warning was given already (or the listener is on loopback).
+fn lint_egress_auth(cfg: &Config, said_clear: bool, f: &mut Vec<Finding>) {
+    let users = &cfg.auth.users;
+    let keys = &cfg.auth.api_keys;
+    let key_user = crate::egress::who::KEY_USER;
+    if users.keys().all(|u| u == key_user) && keys.is_empty() {
+        f.push(Finding::warn(
+            "egress.auth = \"basic\", but [auth] has no users and no api_keys: every egress \
+             request is answered 407.",
+        ));
+    }
+    if users.contains_key(key_user) {
+        f.push(Finding::warn(format!(
+            "auth.users has a user named {key_user:?}: on the egress listener that name takes an \
+             API key as its password and is never checked as a user."
+        )));
+    }
+    // The users' values, as `auth.mode = "basic"` has them checked; said once when it does.
+    if cfg.auth.mode != "basic" {
+        lint_user_values(cfg, "the egress listener's users", f);
+    }
+    // Each key's principal: `apikey:<name>`, or a bare key's `apikey:<id>`.
+    let key_principals: Vec<String> = keys
+        .iter()
+        .filter(|k| !k.key.trim().is_empty())
+        .map(crate::config::ApiKey::principal)
+        .collect();
+    let principals = &cfg.egress.principal;
+    // A user's entry that names no user. An `apikey:<x>` entry that names no key never gets here:
+    // loading refuses it (`egress::who::check_key_lists`), and `doctor` reports that as the
+    // config's build error.
+    for p in principals {
+        let name = p.name.as_str();
+        if name.starts_with("apikey:")
+            || (name != key_user && users.contains_key(name))
+            || key_principals.iter().any(|k| k == name)
+        {
+            continue;
+        }
+        f.push(Finding::warn(format!(
+            "egress.principal {name:?} is neither a user in auth.users nor an API key's principal \
+             (apikey:<name>, or a bare key's apikey:<id>): its list applies to no one."
+        )));
+    }
+    if !principals.is_empty() {
+        let unlisted: Vec<&str> = key_principals
+            .iter()
+            .filter(|k| principals.iter().all(|p| &p.name != *k))
+            .map(String::as_str)
+            .collect();
+        if !unlisted.is_empty() {
+            f.push(Finding::warn(format!(
+                "auth.api_keys has keys with no egress.principal entry ({}): they get \
+                 egress.allow, while other callers have lists of their own. A bare key that \
+                 replaces a listed one has a new apikey:<id>: name the keys, or add its entry in \
+                 the same change that adds the key, before removing the old one.",
+                unlisted.join(", ")
+            )));
+        }
+        if cfg.log.principal != crate::accesslog::PrincipalLogMode::Full {
+            f.push(Finding::warn(format!(
+                "egress.principal names callers by their principal as they sign in (a user's \
+                 name, a key's apikey:<name> or a bare key's apikey:<id>), but log.principal = \
+                 {:?} records them otherwise: take the names from auth.users and auth.api_keys, \
+                 or from a key's principal as log.principal = \"full\" would record it, not from \
+                 the access log.",
+                format!("{:?}", cfg.log.principal).to_lowercase()
+            )));
+        }
+    }
+    if !said_clear {
+        f.push(Finding::info(
+            "egress.auth = \"basic\": the listener is plain HTTP, so Proxy-Authorization crosses \
+             the network between a workload and eggrd in the clear. Keep that network trusted, \
+             and egress.sources to the workloads' ranges.",
+        ));
+    }
+}
+
+/// Each `auth.users` value: a hash that does not parse (the shipped placeholder) is an error, a
+/// plaintext password a warning. `whose` says whose users they are in the message.
+fn lint_user_values(cfg: &Config, whose: &str, f: &mut Vec<Finding>) {
+    for (user, value) in &cfg.auth.users {
+        if value.starts_with("$argon2") {
+            // A real PHC string parses; the shipped placeholder ($argon2id$REPLACE_ME$…)
+            // does not, and would reject every login.
+            if PasswordHash::new(value).is_err() {
+                f.push(Finding::error(format!(
+                    "auth.users[\"{user}\"] ({whose}) is not a valid argon2 hash (the shipped \
+                     placeholder?): it can never sign in. Run `edgeguard --hash` and paste the \
+                     result."
+                )));
+            }
+        } else {
+            f.push(Finding::warn(format!(
+                "auth.users[\"{user}\"] ({whose}) is a plaintext password (dev convenience). \
+                 Replace it with an argon2 hash (`edgeguard --hash`) before exposing anything."
+            )));
+        }
+    }
+}
+
+/// Where API keys are used (`auth.mode = "apikey"`, or the egress listener's user `key`): each key
+/// with no name. Its `apikey:<id>` comes from the key, so rotating the key changes the consumer
+/// id in usage reports and metrics, and the principal an `[[egress.principal]]` list names.
+fn lint_api_key_names(cfg: &Config, f: &mut Vec<Finding>) {
+    let used = cfg.auth.mode == "apikey" || (cfg.egress.enabled && cfg.egress.auth == "basic");
+    if !used {
+        return;
+    }
+    for (i, k) in cfg.auth.api_keys.iter().enumerate() {
+        if k.name.is_some() || k.key.trim().is_empty() {
+            continue;
+        }
+        f.push(Finding::warn(format!(
+            "auth.api_keys[{i}] has no name, so it is known as apikey:{}, an id derived from the \
+             key: when the key is rotated, its consumer id in usage reports and metrics and its \
+             egress.principal name change with it. Name it: {{ name = \"...\", key = \"...\" }} \
+             in auth.api_keys, or name=key in EDGEGUARD_NAMED_API_KEYS.",
+            k.derived_id()
+        )));
+    }
 }
 
 fn lint_auth(cfg: &Config, f: &mut Vec<Finding>) {
@@ -102,30 +358,13 @@ fn lint_auth(cfg: &Config, f: &mut Vec<Finding>) {
                     "auth.mode = \"basic\" but auth.users is empty: no one can authenticate.",
                 ));
             }
-            for (user, value) in &cfg.auth.users {
-                if value.starts_with("$argon2") {
-                    // A real PHC string parses; the shipped placeholder ($argon2id$REPLACE_ME$…)
-                    // does not, and would reject every login.
-                    if PasswordHash::new(value).is_err() {
-                        f.push(Finding::error(format!(
-                            "auth.users[\"{user}\"] is not a valid argon2 hash (the shipped \
-                             placeholder?): no one can authenticate. Run `edgeguard --hash` and \
-                             paste the result."
-                        )));
-                    }
-                } else {
-                    f.push(Finding::warn(format!(
-                        "auth.users[\"{user}\"] is a plaintext password (dev convenience). Replace \
-                         it with an argon2 hash (`edgeguard --hash`) before exposing anything."
-                    )));
-                }
-            }
+            lint_user_values(cfg, "auth.mode = \"basic\"", f);
         }
         "apikey" => {
             if cfg.auth.api_keys.is_empty() {
                 f.push(Finding::error(
-                    "auth.mode = \"apikey\" but no api_keys are set (config or EDGEGUARD_API_KEYS): \
-                     no request can authenticate.",
+                    "auth.mode = \"apikey\" but no api_keys are set (config, EDGEGUARD_API_KEYS \
+                     or EDGEGUARD_NAMED_API_KEYS): no request can authenticate.",
                 ));
             }
         }
@@ -139,6 +378,13 @@ fn lint_auth(cfg: &Config, f: &mut Vec<Finding>) {
             }
         }
         _ => {} // unknown modes are already rejected by build_runtime
+    }
+    if cfg.auth.mode != "jwt" && !cfg.auth.jwt.require.is_empty() {
+        f.push(Finding::warn(format!(
+            "auth.jwt.require is set but auth.mode = {:?}: only a verified JWT's claims are \
+             checked, so nothing is required. Set auth.mode = \"jwt\", or remove it.",
+            cfg.auth.mode
+        )));
     }
 }
 
@@ -226,6 +472,15 @@ fn lint_tls(cfg: &Config, f: &mut Vec<Finding>) {
         return;
     }
 
+    if cfg.tls.post_quantum == "off" {
+        f.push(Finding::info(
+            "tls.post_quantum = \"off\": the listener accepts classical key exchange only \
+             (X25519, P-256, P-384), so a client's traffic recorded today could be decrypted \
+             later by a quantum computer. Remove the line (\"prefer\") unless a client fails \
+             with it.",
+        ));
+    }
+
     if cfg.tls.self_signed {
         f.push(Finding::warn(
             "tls.self_signed = true: the certificate proves no identity, so browsers show an \
@@ -281,13 +536,22 @@ fn lint_tls(cfg: &Config, f: &mut Vec<Finding>) {
                     cfg.tls.redirect_status
                 )));
             }
-            if cfg.tls.redirect_hosts.is_empty() {
+            if cfg.tls.redirect_hosts.is_empty() && cfg.server.allowed_hosts.is_empty() {
                 f.push(Finding::info(
                     "tls.redirect_hosts is empty: the redirect listener reflects whatever Host \
                      header it is sent. That is the usual behaviour, but listing the hostnames \
                      you actually serve stops a forged Host from producing a redirect that \
                      appears to come from your domain.",
                 ));
+            }
+            // Behind a Service or balancer, the port the world reaches is usually not ours.
+            if cfg.tls.redirect_to_port == 0 && cfg.server.port != 443 {
+                f.push(Finding::info(format!(
+                    "tls.redirect_port = {p} sends visitors to https://<host>:{port}/. Behind a \
+                     Service or load balancer that the world reaches on 443, set \
+                     tls.redirect_to_port = 443 so they are sent to https://<host>/ instead.",
+                    port = cfg.server.port
+                )));
             }
             if p == 80 && cfg.tls.acme.enabled {
                 f.push(Finding::info(
@@ -362,8 +626,9 @@ fn lint_cert_expiry(cfg: &Config, f: &mut Vec<Finding>) {
 }
 
 /// Every client certificate the config presents, by where it is configured, for the expiry lint.
-/// Only sections that would use theirs: an enabled collector, a JWKS URL, managed mode. One taken
-/// from `[outbound]` is reported as `outbound`'s.
+/// Only sections that would use theirs: an enabled collector, a JWKS URL (in managed mode, one
+/// the policy may push), managed mode, an `https://` egress parent. One taken from `[outbound]`
+/// is reported as `outbound`'s.
 fn client_cert_paths(cfg: &Config) -> Vec<(&'static str, &str)> {
     let mut out: Vec<(&'static str, &str)> = vec![("upstream_tls", &cfg.upstream_tls.cert_path)];
     out.extend(
@@ -372,16 +637,24 @@ fn client_cert_paths(cfg: &Config) -> Vec<(&'static str, &str)> {
             .iter()
             .map(|t| ("[[upstream_tls.targets]]", t.cert_path.as_str())),
     );
-    for client in cfg.outbound_clients().into_iter().filter(|c| c.enabled) {
-        if let Some((cert, _, origin)) =
-            crate::outbound::Settings::of(client.outbound, client.url).identity
-        {
+    let enabled = cfg.outbound_clients().into_iter().filter(|c| c.enabled);
+    let clients = enabled.map(|c| (c.section, c.outbound, c.url));
+    // In managed mode, the JWKS client a pushed policy can turn on presents this file's.
+    let pushed = cfg
+        .pushed_jwks_outbound()
+        .map(|outbound| ("auth.jwt", outbound, "https://"));
+    for (section, outbound, url) in clients.chain(pushed) {
+        if let Some((cert, _, origin)) = crate::outbound::Settings::of(outbound, url).identity {
             let what = match origin {
-                crate::outbound::Origin::Section => client.section,
+                crate::outbound::Origin::Section => section,
                 crate::outbound::Origin::Outbound => "outbound",
             };
             out.push((what, cert));
         }
+    }
+    // An `https://` egress parent has no keys of its own: it presents `[outbound]`'s.
+    if crate::egress::parent::takes_outbound(cfg) {
+        out.push(("outbound", cfg.outbound.client_cert_path.as_str()));
     }
     out.retain(|(_, path)| !path.is_empty());
     out
@@ -618,10 +891,18 @@ fn lint_client_auth(cfg: &Config, f: &mut Vec<Finding>) {
         Err(e) => f.push(Finding::error(format!(
             "{e:#}: EdgeGuard will refuse to start"
         ))),
+        // The proxies' names are read from the certificates too: then a client without one is
+        // still told apart from the balancer.
         Ok(Some(auth))
             if auth.mode() == crate::client_auth::Mode::Optional
                 && cfg.auth.mode != "mtls"
-                && cfg.tls.client_auth.forward_client_cert == "off" =>
+                && cfg.tls.client_auth.forward_client_cert == "off"
+                && cfg.server.trusted_forwarder_names.is_empty()
+                && (cfg.trusted_client_cert_header.name.trim().is_empty()
+                    || cfg
+                        .trusted_client_cert_header
+                        .trusted_proxy_names
+                        .is_empty()) =>
         {
             f.push(Finding::warn(
                 "tls.client_auth.mode = \"optional\" with neither auth.mode = \"mtls\" nor \
@@ -639,6 +920,26 @@ fn lint_client_auth(cfg: &Config, f: &mut Vec<Finding>) {
 /// `[[upstream_tls.targets]]` entry that names no configured upstream is almost always a typo, and
 /// it fails quietly: that upstream gets the default settings.
 fn lint_upstream_tls(cfg: &Config, f: &mut Vec<Finding>) {
+    if cfg.upstream_tls.post_quantum == "off" {
+        f.push(Finding::info(
+            "upstream_tls.post_quantum = \"off\": connections to upstreams and every other \
+             server this edge calls offer classical key exchange only (X25519, P-256, P-384). \
+             Remove the line (\"prefer\") unless a server or middlebox fails on the larger \
+             ClientHello.",
+        ));
+    }
+    for t in cfg
+        .upstream_tls
+        .targets
+        .iter()
+        .filter(|t| t.post_quantum == "off")
+    {
+        f.push(Finding::info(format!(
+            "[[upstream_tls.targets]] target = {:?} sets post_quantum = \"off\": that upstream \
+             is offered classical key exchange only.",
+            t.target
+        )));
+    }
     if let Err(e) = crate::upstream::UpstreamTls::from_cfg(&cfg.upstream_tls) {
         f.push(Finding::error(format!(
             "{e:#}: EdgeGuard will refuse to start"
@@ -663,7 +964,7 @@ fn lint_upstream_tls(cfg: &Config, f: &mut Vec<Finding>) {
                     (hc.kind == crate::pool::CheckKind::Http).then(|| {
                         p.targets
                             .iter()
-                            .filter(|t| !t.base.starts_with("https://"))
+                            .filter(|t| !crate::outbound::is_https(&t.base))
                             .map(|t| hc.base_for(t))
                             .collect::<Vec<_>>()
                     })
@@ -801,7 +1102,8 @@ fn lint_outbound(cfg: &Config, f: &mut Vec<Finding>) {
         let users = crate::outbound::inheritors(cfg);
         f.push(Finding::info(if users.is_empty() {
             "[outbound] is set, but no client this config turns on takes anything from it: each \
-             is off or sets its own keys."
+             is off, sets its own keys or takes none of those set (the CA and the certificate \
+             reach https:// only, and an egress parent never takes the proxy)."
                 .to_string()
         } else {
             let users: Vec<String> = users
@@ -837,29 +1139,83 @@ fn lint_unknown_keys(cfg: &Config, f: &mut Vec<Finding>) {
     }
 }
 
-/// `server.trust_forwarded_for`, `forwarded_hops` and `trusted_forwarders`: a reminder that the
-/// header is believed and which entry is the client, the peers it is believed from, and a hop
-/// count that has no effect.
+/// `server.allowed_hosts`. Entries that are not hosts fail the build, which `doctor` reports; this
+/// checks what the list leaves out.
+fn lint_allowed_hosts(cfg: &Config, f: &mut Vec<Finding>) {
+    let Ok(hosts) = crate::hosts::AllowedHosts::parse(&cfg.server.allowed_hosts) else {
+        return;
+    };
+    if hosts.is_empty() {
+        if cfg.tls.enabled {
+            f.push(Finding::info(
+                "server.allowed_hosts is empty: a request for any name is served, a scanner that \
+                 addresses this edge by its IP included, and the app receives whatever Host the \
+                 client chose. List the names this edge serves (the certificate's, at least), and \
+                 anything else is answered 421.",
+            ));
+        }
+    } else {
+        let names = cfg
+            .tls
+            .acme
+            .domains
+            .iter()
+            .filter(|_| cfg.tls.enabled && cfg.tls.acme.enabled)
+            .map(|d| ("tls.acme.domains", d))
+            .chain(
+                cfg.tls
+                    .redirect_hosts
+                    .iter()
+                    .map(|d| ("tls.redirect_hosts", d)),
+            );
+        for (key, name) in names {
+            if !hosts.covers(name) {
+                f.push(Finding::warn(format!(
+                    "{key} has {name:?}, which server.allowed_hosts does not cover: requests for \
+                     it are answered 421. Add it to allowed_hosts, or drop it from {key}."
+                )));
+            }
+        }
+    }
+    // The interim spelling of this setting, from before it existed.
+    for rule in &cfg.waf.rules {
+        if rule.target == "headers" && rule.pattern.to_ascii_lowercase().contains("^host:") {
+            f.push(Finding::info(format!(
+                "waf.rules {:?} matches the Host line: server.allowed_hosts does that without a \
+                 regex, answers 421 before the WAF, and also checks HTTP/2's :authority. Replace \
+                 the rule with allowed_hosts = [<your names>].",
+                rule.id
+            )));
+        }
+    }
+}
+
+/// `server.trust_forwarded_for`, `forwarded_hops`, `trusted_forwarders` and
+/// `trusted_forwarder_names`: a reminder that the header is believed and which entry is the client,
+/// the peers it is believed from, and a hop count that has no effect.
 fn lint_forwarded(cfg: &Config, f: &mut Vec<Finding>) {
     use crate::config::ForwardedHops;
     let s = &cfg.server;
-    let listed = !s.trusted_forwarders.is_empty();
+    let listed = !s.trusted_forwarders.is_empty() || !s.trusted_forwarder_names.is_empty();
     if s.trust_forwarded_for && !listed {
         f.push(Finding::warn(
-            "server.trust_forwarded_for = true without server.trusted_forwarders: \
-             X-Forwarded-For is believed on every connection, so anything that reaches this \
-             port directly (another pod, a host in the network) writes its own and chooses the \
-             client address rate limits, [access] and the log use. List the proxies, e.g. \
-             trusted_forwarders = [\"10.0.0.0/20\"] for a load balancer's subnets. From 0.9 \
-             this combination fails startup.",
+            "server.trust_forwarded_for = true without server.trusted_forwarders or \
+             server.trusted_forwarder_names: X-Forwarded-For is believed on every connection, so \
+             anything that reaches this port directly (another pod, a host in the network) \
+             writes its own and chooses the client address rate limits, [access] and the log \
+             use. List the proxies, e.g. trusted_forwarders = [\"10.0.0.0/20\"] for a load \
+             balancer's subnets, or trusted_forwarder_names for the name in the certificate it \
+             presents. From 0.9 this combination fails startup.",
         ));
         let header = &cfg.trusted_client_cert_header;
-        if !header.name.is_empty() && !header.trusted_proxies.is_empty() {
+        if !header.name.is_empty()
+            && !(header.trusted_proxies.is_empty() && header.trusted_proxy_names.is_empty())
+        {
             f.push(Finding::warn(
-                "trusted_client_cert_header.trusted_proxies is set but \
-                 server.trusted_forwarders is not: the certificate header is believed only \
-                 from the balancer, X-Forwarded-For from anyone. Set trusted_forwarders, \
-                 usually to the same ranges.",
+                "[trusted_client_cert_header] is believed only from the balancer \
+                 (trusted_proxies, trusted_proxy_names), X-Forwarded-For from anyone. Set \
+                 server.trusted_forwarders or trusted_forwarder_names, usually to the same \
+                 ranges or names.",
             ));
         }
     }
@@ -994,16 +1350,69 @@ fn lint_secrets(cfg: &Config, f: &mut Vec<Finding>) {
              EDGEGUARD_JWT_SECRET_FILE) so the secret isn't committed.",
         ));
     }
-    if !cfg.auth.api_keys.is_empty() && !env_sourced("EDGEGUARD_API_KEYS") {
+    if !cfg.auth.api_keys.is_empty()
+        && !env_sourced("EDGEGUARD_API_KEYS")
+        && !env_sourced("EDGEGUARD_NAMED_API_KEYS")
+    {
         f.push(Finding::info(
-            "auth.api_keys are listed in the config file; prefer the EDGEGUARD_API_KEYS env var (or \
-             EDGEGUARD_API_KEYS_FILE).",
+            "auth.api_keys are listed in the config file; prefer the EDGEGUARD_NAMED_API_KEYS \
+             (name=key) or EDGEGUARD_API_KEYS env var (or its _FILE form).",
         ));
     }
     if !cfg.control_plane.edge_token.is_empty() && !env_sourced("EDGEGUARD_CP_EDGE_TOKEN") {
         f.push(Finding::info(
             "control_plane.edge_token is set in the config file; prefer EDGEGUARD_CP_EDGE_TOKEN (or \
              EDGEGUARD_CP_EDGE_TOKEN_FILE).",
+        ));
+    }
+    if !cfg.server.ops_token.is_empty() && !env_sourced("EDGEGUARD_OPS_TOKEN") {
+        f.push(Finding::info(
+            "server.ops_token is set in the config file; prefer EDGEGUARD_OPS_TOKEN (or \
+             EDGEGUARD_OPS_TOKEN_FILE).",
+        ));
+    }
+}
+
+/// The ops data endpoints answer anyone: they are on the public port (no `server.admin_port`)
+/// and no `server.ops_token` guards them, on an edge that authenticates its callers, so
+/// `/__edgeguard/metrics` names them. The finding's text, which the edge also logs at startup;
+/// `None` when they are not open.
+pub fn open_ops_endpoints(cfg: &Config) -> Option<String> {
+    (ops_endpoints_unguarded(cfg) && cfg.auth.mode != "none").then(|| {
+        "/__edgeguard/metrics, /tls and /upstreams answer anyone who reaches the public port: \
+             the metrics name the consumers this edge authenticates, and /tls and /upstreams \
+             describe what is behind it. Set server.admin_port to serve them on a private \
+             listener, or server.ops_token (EDGEGUARD_OPS_TOKEN) to require a bearer token."
+            .to_string()
+    })
+}
+
+/// The ops data endpoints are on the public port (no `server.admin_port`) and no
+/// `server.ops_token` guards them: whoever reaches the port reads them.
+fn ops_endpoints_unguarded(cfg: &Config) -> bool {
+    cfg.server.admin_port == 0 && cfg.server.ops_token.trim().is_empty()
+}
+
+/// Who can read the ops data endpoints, and how strong the token is that closes them.
+fn lint_ops_endpoints(cfg: &Config, f: &mut Vec<Finding>) {
+    if let Some(open) = open_ops_endpoints(cfg) {
+        f.push(Finding::warn(open));
+    }
+    // The egress listener's per-destination series name where the workloads go.
+    if ops_endpoints_unguarded(cfg) && cfg.egress.enabled && cfg.metrics.consumer_series_max > 0 {
+        f.push(Finding::warn(
+            "/__edgeguard/metrics answers anyone who reaches the public port, and with [egress] \
+             on its edgeguard_egress_destination_* series name the destinations the workloads \
+             reach (host:port). Set server.admin_port to serve it on a private listener, \
+             server.ops_token (EDGEGUARD_OPS_TOKEN) to require a bearer token, or \
+             metrics.consumer_series_max = 0 to turn the per-destination series off.",
+        ));
+    }
+    let token = cfg.server.ops_token.trim();
+    if !token.is_empty() && token.chars().count() < 16 {
+        f.push(Finding::warn(
+            "server.ops_token is shorter than 16 characters: on a public port it can be guessed. \
+             Use a random one (e.g. `openssl rand -hex 24`).",
         ));
     }
 }
@@ -1046,8 +1455,9 @@ fn lint_control_plane(cfg: &Config, f: &mut Vec<Finding>) {
         f.push(Finding::warn(
             "control_plane.cache_path is empty: the control-plane policy is kept in memory only, \
              so a restart while the control plane is unreachable starts on this config file alone \
-             — typically looser than the pushed policy. Set cache_path to keep the last policy on \
-             disk (it holds the policy's secrets; it is written 0600).",
+             — typically looser than the pushed policy — and loses the usage it has not reported. \
+             Set cache_path to keep the last policy, and unsent usage beside it, on disk (written \
+             0600; the policy holds its secrets).",
         ));
     } else {
         let dir = std::path::Path::new(&cp.cache_path)
@@ -1056,8 +1466,8 @@ fn lint_control_plane(cfg: &Config, f: &mut Vec<Finding>) {
             .unwrap_or(std::path::Path::new("."));
         if !dir.is_dir() {
             f.push(Finding::warn(format!(
-                "control_plane.cache_path {:?}: directory {} does not exist, so the policy cannot \
-                 be kept and a restart would start without it.",
+                "control_plane.cache_path {:?}: directory {} does not exist, so neither the policy \
+                 nor unsent usage can be kept, and a restart would start without them.",
                 cp.cache_path,
                 dir.display()
             )));
@@ -1073,6 +1483,49 @@ mod tests {
 
     fn has_error(f: &[Finding]) -> bool {
         f.iter().any(|x| x.level == Level::Error)
+    }
+
+    #[test]
+    fn post_quantum_off_is_noted_and_prefer_says_nothing() {
+        let pq = |f: &[Finding]| -> Vec<String> {
+            f.iter()
+                .filter(|x| x.message.contains("post_quantum"))
+                .map(|x| {
+                    assert_eq!(x.level, Level::Info, "{x:?}");
+                    x.message.clone()
+                })
+                .collect()
+        };
+        let mut cfg = Config::default();
+        cfg.tls.enabled = true;
+        cfg.tls.self_signed = true;
+        assert!(
+            pq(&lint(&cfg)).is_empty(),
+            "prefer is the default: nothing to say"
+        );
+
+        cfg.tls.post_quantum = "off".into();
+        cfg.upstream_tls.post_quantum = "off".into();
+        cfg.upstream_tls.targets = vec![crate::config::UpstreamTlsTarget {
+            target: "https://legacy.internal".into(),
+            post_quantum: "off".into(),
+            ..Default::default()
+        }];
+        let notes = pq(&lint(&cfg));
+        assert_eq!(notes.len(), 3, "{notes:?}");
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.starts_with("upstream_tls.post_quantum = \"off\"")),
+            "{notes:?}"
+        );
+        assert!(
+            notes.iter().any(|n| n.contains("legacy.internal")),
+            "{notes:?}"
+        );
+        assert!(notes
+            .iter()
+            .any(|n| n.starts_with("tls.post_quantum = \"off\"")));
     }
 
     #[test]
@@ -1316,6 +1769,97 @@ mod tests {
     }
 
     #[test]
+    fn allowed_hosts_is_checked_against_the_names_the_certificate_and_redirects_carry() {
+        let has = |cfg: &Config, level: Level, needle: &str| {
+            lint(cfg)
+                .iter()
+                .any(|f| f.level == level && f.message.contains(needle))
+        };
+        let mut cfg = Config::default();
+        cfg.tls.enabled = true;
+        assert!(has(&cfg, Level::Info, "server.allowed_hosts is empty"));
+        cfg.tls.enabled = false;
+        assert!(!has(&cfg, Level::Info, "server.allowed_hosts is empty"));
+
+        cfg.tls.enabled = true;
+        cfg.tls.acme.enabled = true;
+        cfg.tls.acme.domains = vec!["app.example.com".into(), "*.example.org".into()];
+        cfg.tls.redirect_hosts = vec!["www.example.com".into()];
+        cfg.server.allowed_hosts = vec!["app.example.com".into()];
+        assert!(!has(&cfg, Level::Info, "server.allowed_hosts is empty"));
+        assert!(has(
+            &cfg,
+            Level::Warn,
+            "tls.acme.domains has \"*.example.org\""
+        ));
+        assert!(has(
+            &cfg,
+            Level::Warn,
+            "tls.redirect_hosts has \"www.example.com\""
+        ));
+        assert!(!has(&cfg, Level::Warn, "\"app.example.com\", which"));
+        cfg.server.allowed_hosts = vec![
+            "app.example.com".into(),
+            "*.example.org".into(),
+            "www.example.com".into(),
+        ];
+        assert!(!has(
+            &cfg,
+            Level::Warn,
+            "which server.allowed_hosts does not cover"
+        ));
+
+        // The WAF rule it replaces.
+        cfg.waf.rules = vec![crate::config::WafRule {
+            id: "host-allowlist".into(),
+            target: "headers".into(),
+            pattern: "(?mi)^host:[ \\t]*(?:evil)".into(),
+        }];
+        assert!(has(
+            &cfg,
+            Level::Info,
+            "waf.rules \"host-allowlist\" matches the Host line"
+        ));
+
+        // An entry that is not a host is a build error, which doctor reports as one.
+        cfg.waf.rules.clear();
+        cfg.server.allowed_hosts = vec!["app.example.com:443".into()];
+        assert!(lint(&cfg).iter().all(|f| !f
+            .message
+            .contains("which server.allowed_hosts does not cover")));
+    }
+
+    #[test]
+    fn a_jwt_requirement_without_jwt_auth_is_flagged() {
+        let raw = r#"
+            [auth]
+            mode = "apikey"
+            api_keys = ["k"]
+            [auth.jwt]
+            require = { scope = "api:write", "realm_access.roles" = ["admin", "ops"] }
+        "#;
+        let cfg: Config = toml::from_str(raw).unwrap();
+        // Both forms parse: a string, and a list of values all required.
+        assert_eq!(
+            cfg.auth.jwt.require["realm_access.roles"].values(),
+            ["admin".to_string(), "ops".to_string()]
+        );
+        assert_eq!(
+            cfg.auth.jwt.require["scope"].values(),
+            ["api:write".to_string()]
+        );
+        let flagged = |cfg: &Config| {
+            lint(cfg)
+                .iter()
+                .any(|f| f.level == Level::Warn && f.message.contains("auth.jwt.require is set"))
+        };
+        assert!(flagged(&cfg));
+        let mut jwt = cfg.clone();
+        jwt.auth.mode = "jwt".into();
+        assert!(!flagged(&jwt));
+    }
+
+    #[test]
     fn trusting_forwarded_for_without_the_proxies_listed_is_flagged() {
         let mut cfg = Config::default();
         let has = |cfg: &Config, level: Level, needle: &str| {
@@ -1330,16 +1874,31 @@ mod tests {
         cfg.server.trusted_forwarders = vec!["10.0.0.0/20".into()];
         assert!(!has(&cfg, Level::Warn, "without server.trusted_forwarders"));
         assert!(!has(&cfg, Level::Info, "connects directly"));
+        // Names list the proxies as well as addresses do.
+        cfg.server.trusted_forwarders.clear();
+        cfg.server.trusted_forwarder_names = vec!["spiffe://prod.example/ingress/*".into()];
+        assert!(!has(&cfg, Level::Warn, "without server.trusted_forwarders"));
+        assert!(!has(&cfg, Level::Info, "connects directly"));
+        cfg.server.trusted_forwarder_names.clear();
+        cfg.server.trusted_forwarders = vec!["10.0.0.0/20".into()];
 
         // The certificate header guarded by its peer, the address header not: only with the
         // header read.
+        let guarded = "X-Forwarded-For from anyone";
         cfg.trusted_client_cert_header.name = "X-Client-Cert".into();
         cfg.trusted_client_cert_header.trusted_proxies = vec!["10.0.0.0/20".into()];
-        assert!(!has(&cfg, Level::Warn, "trusted_proxies is set but"));
+        assert!(!has(&cfg, Level::Warn, guarded));
         cfg.server.trusted_forwarders.clear();
-        assert!(has(&cfg, Level::Warn, "trusted_proxies is set but"));
+        assert!(has(&cfg, Level::Warn, guarded));
+        // Guarded by the balancer's name: the same.
+        cfg.trusted_client_cert_header.trusted_proxies.clear();
+        cfg.trusted_client_cert_header.trusted_proxy_names = vec!["lb.internal".into()];
+        assert!(has(&cfg, Level::Warn, guarded));
+        cfg.server.trusted_forwarder_names = vec!["lb.internal".into()];
+        assert!(!has(&cfg, Level::Warn, guarded));
+        cfg.server.trusted_forwarder_names.clear();
         cfg.server.trust_forwarded_for = false;
-        assert!(!has(&cfg, Level::Warn, "trusted_proxies is set but"));
+        assert!(!has(&cfg, Level::Warn, guarded));
         cfg.trusted_client_cert_header = Default::default();
 
         // "auto" is named for what it does.
@@ -1483,6 +2042,52 @@ mod tests {
         assert!(warns.iter().any(|x| x.message.contains("= 30s")), "{f:?}");
     }
 
+    /// `optional` client authentication nothing reads is flagged; certificates the proxies'
+    /// names are read from are something that reads them.
+    #[test]
+    fn optional_client_auth_is_flagged_only_while_nothing_reads_the_certificate() {
+        let dir = std::env::temp_dir().join(format!(
+            "eg-doctor-ca-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "doctor test CA");
+        let ca = params
+            .self_signed(&rcgen::KeyPair::generate().unwrap())
+            .unwrap();
+        let ca_path = dir.join("ca.pem");
+        std::fs::write(&ca_path, ca.pem()).unwrap();
+
+        let mut cfg = Config::default();
+        cfg.tls.enabled = true;
+        cfg.tls.client_auth.mode = "optional".into();
+        cfg.tls.client_auth.ca_path = ca_path.to_string_lossy().into_owned();
+        let flagged = |cfg: &Config| {
+            lint(cfg)
+                .iter()
+                .any(|f| f.level == Level::Warn && f.message.contains("nothing uses them"))
+        };
+        assert!(flagged(&cfg));
+        // X-Forwarded-For believed by the balancer's certificate name.
+        cfg.server.trust_forwarded_for = true;
+        cfg.server.trusted_forwarder_names = vec!["lb.internal".into()];
+        assert!(!flagged(&cfg));
+        cfg.server.trusted_forwarder_names.clear();
+        // The certificate header believed by the balancer's certificate name.
+        cfg.trusted_client_cert_header.name = "X-Client-Cert".into();
+        cfg.trusted_client_cert_header.trusted_proxy_names = vec!["lb.internal".into()];
+        assert!(!flagged(&cfg));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn client_auth_without_tls_or_without_a_ca_is_an_error() {
         let mut cfg = Config::default();
@@ -1612,6 +2217,9 @@ mod tests {
             ..Default::default()
         };
         assert!(warned(&cfg), "the check uses the target's own settings");
+        // The same for a target written `HTTPS://`: a URL's scheme is case-insensitive.
+        cfg.upstreams[0].targets = vec!["HTTPS://a.internal:8443".into()];
+        assert!(warned(&cfg), "an upper-case scheme is https:// too");
     }
 
     #[test]
@@ -1706,6 +2314,32 @@ mod tests {
 
         cfg.tls.redirect_port = 80;
         assert!(!has_error(&lint(&cfg)));
+    }
+
+    #[test]
+    fn a_redirect_to_a_port_other_than_443_is_noted_until_redirect_to_port_is_set() {
+        let mut cfg = Config::default();
+        cfg.tls.enabled = true;
+        cfg.tls.self_signed = true;
+        cfg.tls.cert_path = "/tmp/c.pem".into();
+        cfg.tls.key_path = "/tmp/k.pem".into();
+        cfg.server.port = 8443;
+        let noted = |cfg: &Config| {
+            lint(cfg)
+                .iter()
+                .any(|x| x.message.contains("set tls.redirect_to_port = 443"))
+        };
+        // No redirect listener: nothing to note.
+        assert!(!noted(&cfg));
+        cfg.tls.redirect_port = 8080;
+        assert!(noted(&cfg));
+        assert!(!has_error(&lint(&cfg)), "a note, not an error");
+        cfg.tls.redirect_to_port = 443;
+        assert!(!noted(&cfg));
+        // On 443 itself, the redirect needs no port anyway.
+        cfg.tls.redirect_to_port = 0;
+        cfg.server.port = 443;
+        assert!(!noted(&cfg));
     }
 
     #[test]
@@ -1812,7 +2446,8 @@ mod tests {
             info(&f),
             [
                 "[outbound] is set, but no client this config turns on takes anything from it: \
-              each is off or sets its own keys."
+                 each is off, sets its own keys or takes none of those set (the CA and the \
+                 certificate reach https:// only, and an egress parent never takes the proxy)."
             ]
         );
         assert!(
@@ -1862,6 +2497,224 @@ mod tests {
             format!("{e:#}").contains("outbound.ca_path is not a setting"),
             "{e:#}"
         );
+    }
+
+    /// A URL's scheme is case-insensitive: a section on `HTTPS://` takes `[outbound]`'s TLS
+    /// settings as one on `https://` does, and is listed among its users.
+    #[test]
+    fn an_upper_case_https_section_is_one_of_outbound_users() {
+        let mut cfg = Config::default();
+        cfg.outbound.extra_ca_path = "/etc/eggrd/corp-ca.pem".into();
+        cfg.inherit_outbound();
+        cfg.log.ship.enabled = true;
+        cfg.log.ship.url = "HTTPS://logs.corp.example/ingest".into();
+        let info: Vec<String> = lint(&cfg)
+            .into_iter()
+            .filter(|x| x.level == Level::Info && x.message.starts_with("[outbound]"))
+            .map(|x| x.message)
+            .collect();
+        assert_eq!(info, ["[outbound] is used by log.ship (extra_ca_path)."]);
+    }
+
+    /// In managed mode the policy replaces `[auth]`, `jwks_url` included, but the JWKS client still
+    /// reaches it with this file's keys: a policy that sets one makes it a user of `[outbound]`,
+    /// so it is listed as one and the certificate it would present is linted.
+    #[test]
+    fn in_managed_mode_a_pushed_jwks_url_is_one_of_outbound_users() {
+        let (dir, cert, key) = expired_pair("pushed-jwks");
+        let mut cfg = Config::default();
+        cfg.outbound.client_cert_path = cert.clone();
+        cfg.outbound.client_key_path = key.clone();
+        cfg.outbound.proxy = "http://egress:3128".into();
+        cfg.inherit_outbound();
+        let info = |f: &[Finding]| {
+            f.iter()
+                .filter(|x| x.level == Level::Info && x.message.starts_with("[outbound]"))
+                .map(|x| x.message.clone())
+                .collect::<Vec<_>>()
+        };
+        let expired = |f: &[Finding], what: &str| {
+            f.iter()
+                .filter(|x| x.message.starts_with(what) && x.message.contains("expired"))
+                .count()
+        };
+
+        // Unmanaged, with no jwks_url: nothing takes [outbound], nothing is linted.
+        let f = lint(&cfg);
+        assert!(
+            info(&f)[0].starts_with("[outbound] is set, but no client"),
+            "{f:?}"
+        );
+        assert_eq!(expired(&f, "outbound: "), 0, "{f:?}");
+
+        // Managed: the JWKS client a policy may turn on is listed, and its certificate linted.
+        // The control plane's client presents a certificate of its own here, so `outbound`'s
+        // is linted only for the JWKS client; it still takes the proxy.
+        let (cp_dir, cp_cert, cp_key) = expired_pair("pushed-jwks-cp");
+        cfg.control_plane.enabled = true;
+        cfg.control_plane.url = "https://cp.example".into();
+        cfg.control_plane.outbound.client_cert_path = cp_cert;
+        cfg.control_plane.outbound.client_key_path = cp_key;
+        let f = lint(&cfg);
+        assert_eq!(
+            info(&f),
+            [
+                "[outbound] is used by control_plane (proxy), auth.jwt if the control plane \
+                 pushes a jwks_url (client_cert_path, proxy)."
+            ]
+        );
+        assert_eq!(expired(&f, "outbound: "), 1, "{f:?}");
+        assert_eq!(
+            crate::outbound::inheritors(&cfg),
+            [
+                ("control_plane", vec!["proxy"]),
+                (
+                    crate::outbound::PUSHED_JWKS,
+                    vec!["client_cert_path", "proxy"]
+                )
+            ]
+        );
+
+        // A jwks_url in this file is counted as it is unmanaged, and not twice.
+        cfg.auth.jwt.jwks_url = "https://idp.example/jwks".into();
+        let f = lint(&cfg);
+        assert_eq!(
+            info(&f),
+            ["[outbound] is used by control_plane (proxy), auth.jwt (client_cert_path, proxy)."]
+        );
+        assert_eq!(expired(&f, "outbound: "), 1, "{f:?}");
+
+        // An http:// one takes no TLS from this file, and the policy replaces it all the same:
+        // the JWKS client a policy may push is still counted.
+        cfg.auth.jwt.jwks_url = "http://127.0.0.1:9000/jwks".into();
+        let f = lint(&cfg);
+        assert_eq!(
+            info(&f),
+            [
+                "[outbound] is used by control_plane (proxy), auth.jwt (proxy), auth.jwt if the \
+                 control plane pushes a jwks_url (client_cert_path, proxy)."
+            ]
+        );
+        assert_eq!(expired(&f, "outbound: "), 1, "{f:?}");
+        cfg.auth.jwt.jwks_url.clear();
+
+        // [auth.jwt]'s own keys: it takes nothing from [outbound], and its own certificate is
+        // linted as auth.jwt's.
+        cfg.auth.jwt.outbound.client_cert_path = cert;
+        cfg.auth.jwt.outbound.client_key_path = key;
+        cfg.auth.jwt.outbound.proxy = "none".into();
+        let f = lint(&cfg);
+        assert_eq!(info(&f), ["[outbound] is used by control_plane (proxy)."]);
+        assert_eq!(expired(&f, "auth.jwt: "), 1, "{f:?}");
+        assert_eq!(expired(&f, "outbound: "), 0, "{f:?}");
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(cp_dir);
+    }
+
+    /// An `https://` egress parent takes `[outbound]`'s CA and certificate: it is one of its users,
+    /// and the certificate it presents is linted. Not its proxy, as it is dialled directly; not
+    /// an `http://` parent, nor one of a listener that is off.
+    #[test]
+    fn an_https_egress_parent_is_one_of_outbound_users() {
+        let (dir, cert, key) = expired_pair("egress-parent");
+        let mut cfg = Config::default();
+        cfg.outbound.extra_ca_path = cert.clone();
+        cfg.outbound.client_cert_path = cert;
+        cfg.outbound.client_key_path = key;
+        cfg.outbound.proxy = "http://egress:3128".into();
+        cfg.inherit_outbound();
+        cfg.egress.enabled = true;
+        cfg.egress.parent = "https://squid.internal:3129".into();
+        let info = |f: &[Finding]| {
+            f.iter()
+                .filter(|x| x.level == Level::Info && x.message.starts_with("[outbound]"))
+                .map(|x| x.message.clone())
+                .collect::<Vec<_>>()
+        };
+        let expired = |f: &[Finding]| {
+            f.iter()
+                .filter(|x| x.message.starts_with("outbound: ") && x.message.contains("expired"))
+                .count()
+        };
+        let unused = [
+            "[outbound] is set, but no client this config turns on takes anything from it: each \
+             is off, sets its own keys or takes none of those set (the CA and the certificate \
+             reach https:// only, and an egress parent never takes the proxy).",
+        ];
+        let f = lint(&cfg);
+        assert_eq!(
+            info(&f),
+            ["[outbound] is used by egress.parent (extra_ca_path, client_cert_path)."]
+        );
+        assert_eq!(expired(&f), 1, "{f:?}");
+        assert_eq!(
+            crate::outbound::inheritors(&cfg),
+            [("egress.parent", vec!["extra_ca_path", "client_cert_path"])]
+        );
+
+        // Beside a section that takes the proxy too, each is listed with what it takes.
+        cfg.log.ship.enabled = true;
+        cfg.log.ship.url = "https://logs.internal/ingest".into();
+        let f = lint(&cfg);
+        assert_eq!(
+            info(&f),
+            [
+                "[outbound] is used by log.ship (extra_ca_path, client_cert_path, proxy), \
+                 egress.parent (extra_ca_path, client_cert_path)."
+            ]
+        );
+        assert_eq!(
+            expired(&f),
+            1,
+            "linted once, however many present it: {f:?}"
+        );
+        cfg.log.ship.enabled = false;
+
+        // A plain-http parent takes nothing from [outbound]; nor does one of a listener that is off.
+        cfg.egress.parent = "http://squid.internal:3128".into();
+        let f = lint(&cfg);
+        assert_eq!(info(&f), unused);
+        assert_eq!(expired(&f), 0, "{f:?}");
+        cfg.egress.parent = "https://squid.internal:3129".into();
+        cfg.egress.enabled = false;
+        let f = lint(&cfg);
+        assert_eq!(info(&f), unused);
+        assert_eq!(expired(&f), 0, "{f:?}");
+        cfg.egress.enabled = true;
+
+        // The CA alone: only it is listed, and no certificate is linted.
+        let (cert, key) = (
+            cfg.outbound.client_cert_path.clone(),
+            cfg.outbound.client_key_path.clone(),
+        );
+        cfg.outbound.client_cert_path.clear();
+        cfg.outbound.client_key_path.clear();
+        cfg.inherit_outbound();
+        let f = lint(&cfg);
+        assert_eq!(
+            info(&f),
+            ["[outbound] is used by egress.parent (extra_ca_path)."]
+        );
+        assert_eq!(expired(&f), 0, "{f:?}");
+
+        // The certificate alone: only it is listed, and it is linted.
+        cfg.outbound.extra_ca_path.clear();
+        cfg.outbound.client_cert_path = cert;
+        cfg.outbound.client_key_path = key;
+        cfg.inherit_outbound();
+        let f = lint(&cfg);
+        assert_eq!(
+            info(&f),
+            ["[outbound] is used by egress.parent (client_cert_path)."]
+        );
+        assert_eq!(expired(&f), 1, "{f:?}");
+
+        // Only the proxy set: nothing an https:// parent takes.
+        cfg.outbound.client_cert_path.clear();
+        cfg.outbound.client_key_path.clear();
+        cfg.inherit_outbound();
+        assert_eq!(info(&lint(&cfg)), unused);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// `lint` reads the certificate on disk — but only when TLS is on and a path is set.
@@ -1969,6 +2822,24 @@ mod tests {
             "{:?}",
             errors(&cfg)
         );
+        // Route 53 without AWS credentials in the environment.
+        cfg.tls.acme.dns.provider = "route53".into();
+        cfg.tls.acme.dns.zone_id = "Z0123456789ABC".into();
+        for var in [
+            "AWS_ACCESS_KEY_ID",
+            "AWS_ROLE_ARN",
+            "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+            "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+        ] {
+            std::env::remove_var(var);
+        }
+        assert!(
+            errors(&cfg)
+                .iter()
+                .any(|m| m.contains("$AWS_ACCESS_KEY_ID")),
+            "{:?}",
+            errors(&cfg)
+        );
         cfg.tls.acme.challenge = "tls-alpn-01".into();
         assert!(errors(&cfg).iter().any(|m| m.contains("tls-alpn-01")));
     }
@@ -2020,5 +2891,373 @@ mod tests {
         // Renewing, past the ⅔ point but with weeks left: only informational.
         assert_eq!(levels(14, RenewPlan::Acme), vec![Level::Info]);
         assert!(levels(200, RenewPlan::None).is_empty());
+    }
+
+    #[test]
+    fn ops_endpoints_on_the_public_port_are_flagged_unless_closed() {
+        let open = |admin_port: u16, token: &str, mode: &str| {
+            let mut cfg = Config::default();
+            cfg.server.admin_port = admin_port;
+            cfg.server.ops_token = token.into();
+            cfg.auth.mode = mode.into();
+            lint(&cfg)
+                .iter()
+                .any(|f| f.level == Level::Warn && f.message.contains("answer anyone"))
+        };
+        assert!(
+            open(0, "", "apikey"),
+            "public port, no token, callers named"
+        );
+        assert!(!open(9090, "", "apikey"), "a private listener");
+        assert!(!open(0, "ops-0123456789abcdef", "apikey"), "a token");
+        assert!(!open(0, "", "none"), "no callers to name");
+
+        let mut cfg = Config::default();
+        cfg.server.ops_token = "short".into();
+        assert!(lint(&cfg)
+            .iter()
+            .any(|f| f.level == Level::Warn && f.message.contains("shorter than 16")));
+        cfg.server.ops_token = "ops-0123456789abcdef".into();
+        assert!(!lint(&cfg)
+            .iter()
+            .any(|f| f.message.contains("shorter than 16")));
+    }
+
+    #[test]
+    fn egress_destination_series_on_an_unguarded_public_metrics_endpoint_are_flagged() {
+        let named = |enabled: bool, admin_port: u16, token: &str, cap: usize| {
+            let mut cfg = Config::default();
+            cfg.egress.enabled = enabled;
+            cfg.server.admin_port = admin_port;
+            cfg.server.ops_token = token.into();
+            cfg.metrics.consumer_series_max = cap;
+            lint(&cfg).iter().any(|f| {
+                f.level == Level::Warn && f.message.contains("edgeguard_egress_destination_")
+            })
+        };
+        assert!(named(true, 0, "", 100), "public port, no token, series on");
+        assert!(!named(false, 0, "", 100), "no egress listener");
+        assert!(!named(true, 9090, "", 100), "a private admin listener");
+        assert!(!named(true, 0, "ops-0123456789abcdef", 100), "a token");
+        assert!(!named(true, 0, "", 0), "the series off");
+    }
+
+    #[test]
+    fn an_egress_proxy_others_can_reach_with_nothing_saying_who_may_is_an_error() {
+        use crate::config::EgressEntryCfg;
+        let egress = |f: &[Finding]| -> Vec<(Level, String)> {
+            f.iter()
+                .filter(|x| x.message.contains("egress."))
+                .map(|x| (x.level, x.message.clone()))
+                .collect()
+        };
+        let mut cfg = Config::default();
+        cfg.egress.allow = vec![EgressEntryCfg {
+            host: ".pypi.org".into(),
+            ..Default::default()
+        }];
+        // Off: nothing said, whatever it holds.
+        cfg.egress.listen = "0.0.0.0:3128".into();
+        assert!(egress(&lint(&cfg)).is_empty());
+        // On, on loopback, a plain list: nothing to say.
+        cfg.egress.enabled = true;
+        cfg.egress.listen = "127.0.0.1:3128".into();
+        assert!(egress(&lint(&cfg)).is_empty(), "{:?}", egress(&lint(&cfg)));
+        // Reachable from other hosts with no sources: an error.
+        cfg.egress.listen = "0.0.0.0:3128".into();
+        let found = egress(&lint(&cfg));
+        assert!(
+            found
+                .iter()
+                .any(|(l, m)| *l == Level::Error && m.contains("egress.sources is empty")),
+            "{found:?}"
+        );
+        // Sources of every address: still open.
+        cfg.egress.sources = vec!["0.0.0.0/0".into()];
+        let found = egress(&lint(&cfg));
+        assert!(
+            found
+                .iter()
+                .any(|(l, m)| *l == Level::Error && m.contains("open proxy")),
+            "{found:?}"
+        );
+        // A real list closes it.
+        cfg.egress.sources = vec!["10.0.0.0/8".into()];
+        assert!(egress(&lint(&cfg)).is_empty());
+        // Wide destination lists, private ranges and public_only = false are each said.
+        cfg.egress.allow.push(EgressEntryCfg {
+            host: "*".into(),
+            ..Default::default()
+        });
+        cfg.egress.allow.push(EgressEntryCfg {
+            cidr: "::/0".into(),
+            ..Default::default()
+        });
+        cfg.egress.allow.push(EgressEntryCfg {
+            cidr: "10.20.0.0/16".into(),
+            ..Default::default()
+        });
+        let found = egress(&lint(&cfg));
+        assert!(
+            found
+                .iter()
+                .any(|(l, m)| *l == Level::Warn && m.contains("lists *, ::/0")),
+            "{found:?}"
+        );
+        assert!(
+            found
+                .iter()
+                .any(|(l, m)| *l == Level::Info && m.contains("10.20.0.0/16, which is not public")),
+            "{found:?}"
+        );
+        cfg.egress.allow.push(EgressEntryCfg {
+            cidr: "128.0.0.0/2".into(),
+            ..Default::default()
+        });
+        let found = egress(&lint(&cfg));
+        assert!(
+            found
+                .iter()
+                .any(|(l, m)| *l == Level::Warn && m.contains("169.254.169.254")),
+            "a range holding the metadata address: {found:?}"
+        );
+        cfg.egress.public_only = false;
+        assert!(egress(&lint(&cfg))
+            .iter()
+            .any(|(l, m)| *l == Level::Warn && m.contains("public_only = false")));
+    }
+
+    #[test]
+    fn a_parent_given_credentials_in_the_clear_is_warned_about() {
+        use crate::config::EgressEntryCfg;
+        let clear = |parent: &str| -> Vec<String> {
+            let mut cfg = Config::default();
+            cfg.egress.enabled = true;
+            cfg.egress.listen = "127.0.0.1:3128".into();
+            cfg.egress.allow = vec![EgressEntryCfg {
+                host: ".pypi.org".into(),
+                ..Default::default()
+            }];
+            cfg.egress.parent = parent.into();
+            lint(&cfg)
+                .into_iter()
+                .filter(|x| x.level == Level::Warn && x.message.contains("egress.parent"))
+                .map(|x| x.message)
+                .collect()
+        };
+        let found = clear("http://eggrd:hunter2@proxy.corp:3128");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].contains("in the clear") && found[0].contains("https://"),
+            "{found:?}"
+        );
+        // Named redacted, never with its password.
+        assert!(!found[0].contains("hunter2"), "{found:?}");
+        // No credentials, loopback, or TLS: nothing crosses the network in the clear.
+        for quiet in [
+            "http://proxy.corp:3128",
+            "http://eggrd:pw@127.0.0.1:3129",
+            "http://eggrd:pw@localhost:3129",
+            "https://eggrd:pw@proxy.corp:3128",
+        ] {
+            assert!(clear(quiet).is_empty(), "{quiet}: {:?}", clear(quiet));
+        }
+    }
+
+    #[test]
+    fn egress_auth_never_opens_the_listener_and_what_it_names_is_checked() {
+        use crate::config::{EgressEntryCfg, EgressPrincipalCfg};
+        let egress = |cfg: &Config| -> Vec<(Level, String)> {
+            lint(cfg)
+                .into_iter()
+                .filter(|x| x.message.contains("egress.") || x.message.contains("auth.users"))
+                .map(|x| (x.level, x.message))
+                .collect()
+        };
+        let has = |cfg: &Config, level: Level, needle: &str| {
+            egress(cfg)
+                .iter()
+                .any(|(l, m)| *l == level && m.contains(needle))
+        };
+        let mut cfg = Config::default();
+        cfg.egress.enabled = true;
+        cfg.egress.listen = "0.0.0.0:3128".into();
+        // No sources: loopback only, an error, with auth or without.
+        assert!(has(&cfg, Level::Error, "egress.sources is empty"));
+        cfg.egress.auth = "basic".into();
+        cfg.auth.users.insert("alice".into(), "pw".into());
+        assert!(
+            has(&cfg, Level::Error, "egress.sources is empty"),
+            "{:?}",
+            egress(&cfg)
+        );
+        // Every address and no auth: the open proxy, an error.
+        cfg.egress.sources = vec!["0.0.0.0/0".into()];
+        cfg.egress.auth = "none".into();
+        assert!(has(&cfg, Level::Error, "open proxy"), "{:?}", egress(&cfg));
+        // Every address with auth: a warning that the credentials are the only gate.
+        cfg.egress.auth = "basic".into();
+        assert!(!egress(&cfg).iter().any(|(l, _)| *l == Level::Error));
+        assert!(
+            has(&cfg, Level::Warn, "the only gate"),
+            "{:?}",
+            egress(&cfg)
+        );
+        // The workloads' ranges with auth: the clear-text note only.
+        cfg.egress.sources = vec!["10.0.0.0/8".into()];
+        assert!(!egress(&cfg).iter().any(|(l, _)| *l == Level::Error));
+        assert!(has(&cfg, Level::Info, "in the clear"));
+        // The users' values are checked for the egress listener when the reverse proxy does not
+        // use Basic: a plaintext value warned of, the shipped placeholder an error.
+        assert!(
+            has(&cfg, Level::Warn, "plaintext password"),
+            "{:?}",
+            egress(&cfg)
+        );
+        cfg.auth
+            .users
+            .insert("bob".into(), "$argon2id$REPLACE_ME$xxx".into());
+        assert!(
+            has(&cfg, Level::Error, "auth.users[\"bob\"]"),
+            "{:?}",
+            egress(&cfg)
+        );
+        cfg.auth.users.remove("bob");
+        // A principal that names no one, and a user named `key`, are warned of.
+        cfg.auth.api_keys = vec!["k-1".into(), "k-2".into()];
+        let key_principal =
+            crate::auth::match_api_key(&cfg.auth.api_keys, "k-1").expect("a key's principal");
+        let other_key =
+            crate::auth::match_api_key(&cfg.auth.api_keys, "k-2").expect("a key's principal");
+        let entry = |name: &str, allow: Vec<EgressEntryCfg>| EgressPrincipalCfg {
+            name: name.into(),
+            allow,
+        };
+        cfg.egress.principal = vec![
+            entry("alice", Vec::new()),
+            entry(&key_principal, Vec::new()),
+        ];
+        assert!(
+            !has(&cfg, Level::Warn, "applies to no one"),
+            "{:?}",
+            egress(&cfg)
+        );
+        // k-2 has no entry while others have lists: said, with the rotation advice.
+        assert!(
+            egress(&cfg).iter().any(|(l, m)| *l == Level::Warn
+                && m.contains("no egress.principal entry")
+                && m.contains(&other_key)),
+            "{:?}",
+            egress(&cfg)
+        );
+        cfg.egress.principal.push(entry("mallory", Vec::new()));
+        cfg.auth.users.insert("key".into(), "x".into());
+        assert!(has(&cfg, Level::Warn, "\"mallory\""));
+        assert!(has(&cfg, Level::Warn, "named \"key\""));
+        // A stale key override (a rotated key) is no warning: loading refuses it, and doctor
+        // reports that as the config's build error.
+        cfg.egress
+            .principal
+            .push(entry("apikey:00000000deadbeef", Vec::new()));
+        assert!(crate::egress::Policy::build(&cfg).is_err());
+        cfg.egress.principal.pop();
+        // Names taken from a hashed log would match no one.
+        cfg.log.principal = crate::accesslog::PrincipalLogMode::Hash;
+        assert!(
+            has(&cfg, Level::Warn, "log.principal = \"hash\""),
+            "{:?}",
+            egress(&cfg)
+        );
+        // A principal's own list gets the destination warnings, naming the principal.
+        cfg.egress.principal = vec![entry(
+            "alice",
+            vec![
+                EgressEntryCfg {
+                    host: "*".into(),
+                    ..Default::default()
+                },
+                EgressEntryCfg {
+                    cidr: "169.254.0.0/16".into(),
+                    ..Default::default()
+                },
+            ],
+        )];
+        assert!(
+            has(
+                &cfg,
+                Level::Warn,
+                "egress.principal \"alice\" allow lists \"*\""
+            ) || has(
+                &cfg,
+                Level::Warn,
+                "egress.principal \"alice\" allow lists *"
+            ),
+            "{:?}",
+            egress(&cfg)
+        );
+        assert!(
+            has(&cfg, Level::Warn, "169.254.169.254")
+                && egress(&cfg)
+                    .iter()
+                    .any(|(_, m)| m.contains("\"alice\"") && m.contains("169.254.0.0/16")),
+            "{:?}",
+            egress(&cfg)
+        );
+        // No one to sign in: every request would be 407.
+        cfg.auth.users.clear();
+        cfg.auth.api_keys.clear();
+        cfg.egress.principal.clear();
+        assert!(has(&cfg, Level::Warn, "407"));
+    }
+
+    #[test]
+    fn unnamed_keys_are_warned_of_and_named_ones_match_principal_lists() {
+        use crate::config::{ApiKey, EgressPrincipalCfg};
+        let warned = |cfg: &Config, needle: &str| {
+            lint(cfg)
+                .iter()
+                .any(|x| x.level == Level::Warn && x.message.contains(needle))
+        };
+        let unnamed = |cfg: &Config| -> Vec<String> {
+            lint(cfg)
+                .into_iter()
+                .filter(|x| x.message.contains("has no name"))
+                .map(|x| x.message)
+                .collect()
+        };
+        let mut cfg = Config::default();
+        cfg.auth.api_keys = vec![ApiKey::named("ci-runner", "k-1"), "k-2".into()];
+        // Keys that nothing uses: not a word.
+        assert!(unnamed(&cfg).is_empty());
+        cfg.auth.mode = "apikey".into();
+        let said = unnamed(&cfg);
+        assert_eq!(said.len(), 1, "{said:?}");
+        let id = ApiKey::bare("k-2").derived_id();
+        assert!(said[0].contains("auth.api_keys[1]"), "{said:?}");
+        assert!(said[0].contains(&format!("apikey:{id}")), "{said:?}");
+        assert!(!said[0].contains("k-2"), "never the key: {said:?}");
+        // The egress listener's user `key` uses them too.
+        cfg.auth.mode = "none".into();
+        cfg.egress.enabled = true;
+        cfg.egress.auth = "basic".into();
+        cfg.egress.sources = vec!["10.0.0.0/8".into()];
+        assert_eq!(unnamed(&cfg).len(), 1);
+
+        // A list named by a key's name applies to it; one named by a name no key has is refused
+        // at load (doctor's build error), not a warning.
+        let entry = |name: &str| EgressPrincipalCfg {
+            name: name.into(),
+            allow: Vec::new(),
+        };
+        cfg.egress.principal = vec![entry("apikey:ci-runner"), entry(&format!("apikey:{id}"))];
+        assert!(!warned(&cfg, "applies to no one"), "{:?}", lint(&cfg));
+        assert!(crate::egress::Policy::build(&cfg).is_ok());
+        cfg.egress.principal.push(entry("apikey:deploy"));
+        let e = format!("{:#}", crate::egress::Policy::build(&cfg).unwrap_err());
+        assert!(
+            e.contains("egress.principal \"apikey:deploy\" names no configured API key"),
+            "{e}"
+        );
+        assert!(!warned(&cfg, "apikey:deploy"), "{:?}", lint(&cfg));
     }
 }

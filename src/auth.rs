@@ -7,7 +7,7 @@
 //! the per-key rate limiter keys on. The internal `/__edgeguard/*` endpoints never reach the
 //! engine; they are separate routes outside the proxy fallback.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -20,7 +20,7 @@ use serde_json::Value;
 use tokio::sync::RwLock;
 use tracing::warn;
 
-use crate::config::{AuthCfg, JwtCfg};
+use crate::config::{ApiKey, AuthCfg, JwtCfg};
 use crate::password::{Check, PasswordChecks};
 
 /// The outcome of an authentication attempt.
@@ -35,6 +35,10 @@ pub enum Decision {
     AllowJwt(Option<String>, Arc<Value>),
     /// Rejected. Carries the challenge to advertise in `WWW-Authenticate` (if any).
     Deny(Challenge),
+    /// A verified JWT without a claim `auth.jwt.require` asks for: `403`, `insufficient_scope`.
+    /// Carries the required scopes, for the challenge's `scope` attribute (RFC 6750 §3.1), when
+    /// `scope` is among the requirements.
+    InsufficientScope(Option<String>),
     /// Not decided: the password needed hashing and every slot `auth.max_concurrent_hashes`
     /// allows was taken. Answered `503` with `Retry-After`, not `401`: the credentials may be good.
     Busy,
@@ -60,7 +64,7 @@ pub enum AuthEngine {
         stand_in: Option<String>,
     },
     ApiKey {
-        keys: Vec<String>,
+        keys: Vec<ApiKey>,
         header: HeaderName,
     },
     Jwt(Box<JwtValidator>),
@@ -80,18 +84,19 @@ impl AuthEngine {
             "none" => Ok(AuthEngine::Open),
             "basic" => Ok(AuthEngine::Basic {
                 checks: PasswordChecks::new(cfg.max_concurrent_hashes)?,
-                // The first hashed user's parameters (that parse: not the shipped placeholder):
-                // a missing name then costs what one of them costs. Plaintext users (dev mode)
-                // answer at once anyway.
-                stand_in: cfg
-                    .users
-                    .values()
-                    .filter(|v| is_argon2(v))
-                    .find_map(|v| crate::password::stand_in_for(v)),
+                stand_in: stand_in(&cfg.users),
             }),
             "apikey" => {
                 let header = HeaderName::from_bytes(cfg.api_key_header.as_bytes())
                     .context("invalid auth.api_key_header")?;
+                // An empty header (`X-API-Key:`) or `Bearer ` presents "", and would match it.
+                if let Some(i) = cfg.api_keys.iter().position(|k| k.key.trim().is_empty()) {
+                    anyhow::bail!(
+                        "auth.api_keys[{i}] is empty: a request with an empty key would be let in; \
+                         remove it"
+                    );
+                }
+                check_api_key_names(&cfg.api_keys)?;
                 Ok(AuthEngine::ApiKey {
                     keys: cfg.api_keys.clone(),
                     header,
@@ -183,6 +188,14 @@ impl AuthEngine {
             },
             AuthEngine::Jwt(v) => match bearer_token(headers) {
                 Some(token) => match v.verify_claims(token).await {
+                    Ok(claims) if !v.satisfies(&claims) => {
+                        // No subject here: `log.principal` decides how it is logged, in the
+                        // access line.
+                        tracing::debug!(
+                            "refused: the token lacks a claim auth.jwt.require asks for"
+                        );
+                        Decision::InsufficientScope(v.required_scope())
+                    }
                     Ok(claims) => Decision::AllowJwt(subject(&claims), Arc::new(claims)),
                     Err(_) => Decision::Deny(Challenge::Bearer),
                 },
@@ -205,6 +218,44 @@ fn is_argon2(stored: &str) -> bool {
     stored.starts_with("$argon2")
 }
 
+/// What a name that is not a user is checked against: the first hashed user's parameters (that
+/// parse: not the shipped placeholder), so a missing name costs what one of them costs.
+/// Plaintext users (dev mode) answer at once anyway.
+pub(crate) fn stand_in(users: &BTreeMap<String, String>) -> Option<String> {
+    users
+        .values()
+        .filter(|v| is_argon2(v))
+        .find_map(|v| crate::password::stand_in_for(v))
+}
+
+/// Whether `pass` is `user`'s password in `users` (`auth.users`). A stored value beginning with
+/// `$argon2` is a PHC hash, checked by `checks` off the async workers; otherwise it is compared as
+/// plaintext (dev mode), in constant time. A name that is not configured is checked against
+/// `stand_in` when there is one, so it takes as long to refuse as a wrong password. The reverse
+/// proxy's `Authorization: Basic` and the egress listener's `Proxy-Authorization` both come here.
+pub(crate) async fn check_user(
+    users: &BTreeMap<String, String>,
+    checks: &PasswordChecks,
+    stand_in: Option<&str>,
+    user: &str,
+    pass: &str,
+) -> Check {
+    match (users.get(user), stand_in) {
+        (Some(stored), _) if is_argon2(stored) => checks.check(user, stored, pass).await,
+        // Length-leaking but adequate for dev mode; swap to hashes for anything real.
+        (Some(stored), _) => match constant_time_eq(stored.as_bytes(), pass.as_bytes()) {
+            true => Check::Valid,
+            false => Check::Invalid,
+        },
+        // Whatever the stand-in says, the name is not a user; only a full house is passed on.
+        (None, Some(stand_in)) => match checks.check(user, stand_in, pass).await {
+            Check::Busy => Check::Busy,
+            Check::Valid | Check::Invalid => Check::Invalid,
+        },
+        (None, None) => Check::Invalid,
+    }
+}
+
 /// Check HTTP Basic credentials against the configured users, and the user they name. A stored
 /// value beginning with `$argon2` is a PHC hash, checked by `checks` off the async workers;
 /// otherwise it is compared as plaintext (dev mode). A name that is not configured is checked
@@ -218,20 +269,7 @@ async fn check_basic(
     let Some((user, pass)) = basic_credentials(headers) else {
         return (Check::Invalid, None);
     };
-    let check = match (cfg.users.get(&user), stand_in) {
-        (Some(stored), _) if is_argon2(stored) => checks.check(&user, stored, &pass).await,
-        // Length-leaking but adequate for dev mode; swap to hashes for anything real.
-        (Some(stored), _) => match constant_time_eq(stored.as_bytes(), pass.as_bytes()) {
-            true => Check::Valid,
-            false => Check::Invalid,
-        },
-        // Whatever the stand-in says, the name is not a user; only a full house is passed on.
-        (None, Some(stand_in)) => match checks.check(&user, stand_in, &pass).await {
-            Check::Busy => Check::Busy,
-            Check::Valid | Check::Invalid => Check::Invalid,
-        },
-        (None, None) => Check::Invalid,
-    };
+    let check = check_user(&cfg.users, checks, stand_in, &user, &pass).await;
     (check, Some(user))
 }
 
@@ -257,33 +295,81 @@ fn bearer_token(headers: &HeaderMap) -> Option<&str> {
 
 /// Check a request against the set of accepted API keys. A key may be presented either as
 /// `Authorization: Bearer <key>` or in the configured header (default `X-API-Key`). Returns
-/// the principal (a stable, non-reversible id derived from the matched key) on success. The
+/// the principal (the matched key's `apikey:<name>`, or its derived `apikey:<id>`) on success. The
 /// comparison is constant-time and scans *all* keys so timing doesn't reveal which key — if
 /// any — matched.
-pub fn verify_api_key(keys: &[String], header: &HeaderName, headers: &HeaderMap) -> Option<String> {
+pub fn verify_api_key(keys: &[ApiKey], header: &HeaderName, headers: &HeaderMap) -> Option<String> {
     let presented = headers
         .get(header)
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .or_else(|| bearer_token(headers))?;
+    match_api_key(keys, presented)
+}
 
-    let mut matched: Option<&String> = None;
+/// The principal of the key in `keys` that `presented` is, compared in constant time against
+/// every key. [`verify_api_key`]'s match, and the egress listener's for a key given as the
+/// password of `Proxy-Authorization` (user `key`).
+pub(crate) fn match_api_key(keys: &[ApiKey], presented: &str) -> Option<String> {
+    // Never a key, whatever is configured: loading refuses an empty key, and this holds anyway.
+    if presented.trim().is_empty() {
+        return None;
+    }
+    let mut matched: Option<&ApiKey> = None;
     for key in keys {
         // Don't short-circuit: always compare against every key.
-        if constant_time_eq(key.as_bytes(), presented.as_bytes()) {
+        if constant_time_eq(key.key.as_bytes(), presented.as_bytes()) {
             matched = Some(key);
         }
     }
-    matched.map(|k| format!("apikey:{}", short_id(k)))
+    // `apikey:<name>`, or a bare key's `apikey:<id>` (a SHA-256 prefix: the same on every
+    // version, never the key).
+    matched.map(ApiKey::principal)
 }
 
-/// A short, stable, non-reversible id for a secret, used only as a rate-limiter bucket key so
-/// the plaintext secret isn't held as a map key or risk being logged.
-fn short_id(secret: &str) -> String {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    secret.hash(&mut h);
-    format!("{:016x}", h.finish())
+/// At load, wherever API keys are used (`auth.mode = "apikey"`, and the egress listener's user
+/// `key`): each key's name, if it has one, follows [`crate::config::check_api_key_name`]'s
+/// rules; no two keys share a principal (a name used twice, or a name that is another key's
+/// derived id); and one key is not given two names. Each error says which entry, never the key,
+/// and an invalid name is not quoted either (it may be a key put in the wrong field).
+pub(crate) fn check_api_key_names(keys: &[ApiKey]) -> Result<()> {
+    let mut principals: HashMap<String, usize> = HashMap::new();
+    for (i, k) in keys.iter().enumerate() {
+        if let Some(name) = &k.name {
+            if let Err(why) = crate::config::check_api_key_name(name) {
+                anyhow::bail!(
+                    "auth.api_keys[{i}]'s name is not a valid key name (1-64 of A-Z a-z 0-9 . _ \
+                     -): {why}"
+                );
+            }
+        }
+        let id = k.id();
+        if let Some(&j) = principals.get(&id) {
+            // The same named entry twice (same name, same key): a repeat, not a clash.
+            anyhow::ensure!(
+                k.name.is_none() || keys[j] != *k,
+                "auth.api_keys[{i}] repeats auth.api_keys[{j}]; remove one"
+            );
+            // The same key, unnamed, twice: one caller, listed twice. Harmless, as before.
+            anyhow::ensure!(
+                k.name.is_none() && keys[j].name.is_none(),
+                "auth.api_keys[{i}] and auth.api_keys[{j}] are both apikey:{id}: each key needs \
+                 a principal of its own; rename one"
+            );
+        }
+        principals.insert(id, i);
+    }
+    // One key under two principals: which one a request got would be the last entry's.
+    for (i, k) in keys.iter().enumerate() {
+        if let Some(j) = keys[..i].iter().position(|o| o.key == k.key) {
+            anyhow::ensure!(
+                keys[j].name == k.name,
+                "auth.api_keys[{i}] is the same key as auth.api_keys[{j}], under another name: \
+                 a key has one principal; remove one"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Hash a password into an Argon2id PHC string suitable for an `auth.users` value. Used by
@@ -300,7 +386,7 @@ pub fn hash_password(password: &str) -> Result<String> {
         .map_err(|e| anyhow::anyhow!("hashing password: {e}"))
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     // Compare across the longer input and fold the length difference into the accumulator,
     // rather than short-circuiting on a length mismatch — an early return would let timing
     // distinguish secrets of different lengths. `usize` accumulator so a length delta that is
@@ -330,6 +416,8 @@ pub struct JwtValidator {
     alg: Algorithm,
     validation: Validation,
     keys: KeySource,
+    /// `auth.jwt.require`: each claim's name and the values it must hold.
+    require: Vec<(String, Vec<String>)>,
 }
 
 enum KeySource {
@@ -368,11 +456,42 @@ impl JwtValidator {
             KeySource::Static(Arc::new(static_key(cfg, alg)?))
         };
 
+        let mut require = Vec::with_capacity(cfg.require.len());
+        for (name, values) in &cfg.require {
+            anyhow::ensure!(
+                !name.trim().is_empty() && !name.split('.').any(str::is_empty),
+                "auth.jwt.require has a claim name {name:?} that names no claim"
+            );
+            let values = values.values();
+            anyhow::ensure!(
+                !values.is_empty() && values.iter().all(|v| !v.trim().is_empty()),
+                "auth.jwt.require.{name} requires nothing: give it a value, or remove it"
+            );
+            require.push((name.clone(), values.to_vec()));
+        }
+
         Ok(JwtValidator {
             alg,
             validation,
             keys,
+            require,
         })
+    }
+
+    /// Whether verified `claims` hold every value `auth.jwt.require` asks for.
+    pub fn satisfies(&self, claims: &Value) -> bool {
+        self.require.iter().all(|(name, values)| {
+            let claim = claim_at(claims, name);
+            values.iter().all(|want| claim_holds(name, claim, want))
+        })
+    }
+
+    /// The scopes `auth.jwt.require` asks for, space-separated, when it asks for any.
+    pub fn required_scope(&self) -> Option<String> {
+        self.require
+            .iter()
+            .find(|(name, _)| name == "scope" || name == "scp")
+            .map(|(_, values)| values.join(" "))
     }
 
     /// Verify a raw token string, returning its principal on success.
@@ -400,6 +519,35 @@ impl JwtValidator {
 
         let data = decode::<Value>(token, &key, &self.validation).context("JWT rejected")?;
         Ok(data.claims)
+    }
+}
+
+/// The claim `name` names: a top-level claim of that name (which may itself contain dots, as a
+/// namespaced claim like `https://example.com/roles` does), or else the dotted path into nested
+/// ones (`realm_access.roles`).
+fn claim_at<'a>(claims: &'a Value, name: &str) -> Option<&'a Value> {
+    claims.get(name).or_else(|| {
+        name.split('.')
+            .try_fold(claims, |value, segment| value.get(segment))
+    })
+}
+
+/// Whether `claim` holds `want`: equal to it as a string, a number or a boolean, or an element of
+/// an array. A top-level `scope` or `scp` string is a space-separated list (RFC 8693 §4.2).
+fn claim_holds(name: &str, claim: Option<&Value>, want: &str) -> bool {
+    let scalar = |v: &Value| match v {
+        Value::String(s) => s == want,
+        Value::Number(n) => n.to_string() == want,
+        Value::Bool(b) => b.to_string() == want,
+        _ => false,
+    };
+    match claim {
+        Some(Value::String(s)) if name == "scope" || name == "scp" => {
+            s.split_whitespace().any(|t| t == want)
+        }
+        Some(Value::Array(items)) => items.iter().any(scalar),
+        Some(other) => scalar(other),
+        None => false,
     }
 }
 
@@ -764,7 +912,7 @@ mod tests {
 
     #[test]
     fn api_key_accepts_via_bearer_and_header_rejects_unknown() {
-        let keys = vec!["sk_live_abc".to_string(), "sk_live_def".to_string()];
+        let keys: Vec<ApiKey> = vec!["sk_live_abc".into(), "sk_live_def".into()];
         let header = HeaderName::from_static("x-api-key");
 
         // Custom header.
@@ -784,8 +932,29 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_api_key_is_refused_at_load_and_never_matches() {
+        for empty in ["", "   "] {
+            let cfg = AuthCfg {
+                mode: "apikey".into(),
+                api_keys: vec!["sk_live_abc".into(), empty.into()],
+                ..Default::default()
+            };
+            let e = format!("{:#}", AuthEngine::build(&cfg).err().unwrap());
+            assert!(e.contains("auth.api_keys[1]"), "{e}");
+        }
+        // Were one configured anyway, an empty presented key is still no key.
+        let keys = vec![ApiKey::bare("")];
+        let header = HeaderName::from_static("x-api-key");
+        assert!(verify_api_key(&keys, &header, &headers_with("x-api-key", "")).is_none());
+        assert!(
+            verify_api_key(&keys, &header, &headers_with("authorization", "Bearer ")).is_none()
+        );
+        assert!(match_api_key(&keys, "").is_none());
+    }
+
+    #[test]
     fn api_key_principal_is_stable_and_not_the_raw_key() {
-        let keys = vec!["super-secret-key".to_string()];
+        let keys = vec![ApiKey::bare("super-secret-key")];
         let header = HeaderName::from_static("x-api-key");
         let p1 = verify_api_key(
             &keys,
@@ -798,7 +967,84 @@ mod tests {
             &headers_with("x-api-key", "super-secret-key"),
         );
         assert_eq!(p1, p2);
-        assert!(!p1.unwrap().contains("super-secret-key"));
+        assert!(!p1.as_deref().unwrap().contains("super-secret-key"));
+        // A fixed value: the first 8 bytes of the key's SHA-256. Were it to change, every unnamed
+        // key's consumer id and principal list would move with it.
+        // `printf %s super-secret-key | sha256sum | cut -c1-16`.
+        assert_eq!(p1.as_deref(), Some("apikey:baf698c16450117d"));
+    }
+
+    #[test]
+    fn a_named_keys_principal_is_its_name() {
+        let keys = vec![
+            ApiKey::named("ci-runner", "sk_live_abc"),
+            ApiKey::bare("sk_live_def"),
+        ];
+        let header = HeaderName::from_static("x-api-key");
+        assert_eq!(
+            verify_api_key(&keys, &header, &headers_with("x-api-key", "sk_live_abc")).as_deref(),
+            Some("apikey:ci-runner")
+        );
+        assert_eq!(
+            match_api_key(&keys, "sk_live_def"),
+            Some(ApiKey::bare("sk_live_def").principal())
+        );
+        let cfg = AuthCfg {
+            mode: "apikey".into(),
+            api_keys: keys,
+            ..Default::default()
+        };
+        assert!(AuthEngine::build(&cfg).is_ok());
+    }
+
+    #[test]
+    fn bad_duplicate_and_colliding_key_names_are_refused_at_load() {
+        let build = |keys: Vec<ApiKey>| {
+            let cfg = AuthCfg {
+                mode: "apikey".into(),
+                api_keys: keys,
+                ..Default::default()
+            };
+            AuthEngine::build(&cfg)
+                .err()
+                .map(|e| format!("{e:#}"))
+                .unwrap_or_default()
+        };
+        for bad in ["", "ci runner", "a:b", &"x".repeat(65)] {
+            let e = build(vec![ApiKey::named(bad, "k-1")]);
+            assert!(e.contains("auth.api_keys[0]'s name"), "{bad:?}: {e}");
+            assert!(!e.contains("k-1"), "never the key: {e}");
+            if !bad.is_empty() {
+                assert!(!e.contains(bad), "nor the name: {e}");
+            }
+        }
+        // A name used twice.
+        let e = build(vec![ApiKey::named("ci", "k-1"), ApiKey::named("ci", "k-2")]);
+        assert!(
+            e.contains("auth.api_keys[1] and auth.api_keys[0] are both apikey:ci"),
+            "{e}"
+        );
+        // A name that is another key's derived id: the shape is reserved, so refused as a name.
+        let id = ApiKey::bare("k-1").derived_id();
+        let e = build(vec![ApiKey::bare("k-1"), ApiKey::named(id.as_str(), "k-2")]);
+        assert!(
+            e.contains("auth.api_keys[1]'s name") && e.contains("16 lowercase hex digits"),
+            "{e}"
+        );
+        assert!(!e.contains(&id), "the name is not quoted: {e}");
+        // The same named entry twice: a repeat, said as one.
+        let e = build(vec![ApiKey::named("ci", "k-1"), ApiKey::named("ci", "k-1")]);
+        assert!(
+            e.contains("auth.api_keys[1] repeats auth.api_keys[0]; remove one"),
+            "{e}"
+        );
+        // One key under two names, or named and bare.
+        let e = build(vec![ApiKey::named("a", "k-1"), ApiKey::named("b", "k-1")]);
+        assert!(e.contains("the same key as auth.api_keys[0]"), "{e}");
+        let e = build(vec![ApiKey::bare("k-1"), ApiKey::named("b", "k-1")]);
+        assert!(e.contains("the same key as auth.api_keys[0]"), "{e}");
+        // The same bare key twice is one caller, as before.
+        assert_eq!(build(vec!["k-1".into(), "k-1".into()]), "");
     }
 
     // --- JWT (HS256, no network) ---
@@ -1046,5 +1292,122 @@ mod tests {
     fn parse_jwks_rejects_empty_and_garbage() {
         assert!(parse_jwks("not json").is_err());
         assert!(parse_jwks(r#"{"keys":[]}"#).is_err());
+    }
+
+    fn requiring(require: &[(&str, crate::config::ClaimValues)]) -> JwtValidator {
+        JwtValidator::build(&JwtCfg {
+            algorithm: "HS256".into(),
+            secret: "s".into(),
+            require: require
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.clone()))
+                .collect(),
+            ..Default::default()
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn required_claims_are_read_as_scopes_lists_strings_and_nested_paths() {
+        use crate::config::ClaimValues::{All, One};
+        let v = requiring(&[("scope", One("api:write".into()))]);
+        assert!(v.satisfies(&json!({ "scope": "api:read api:write" })));
+        assert!(!v.satisfies(&json!({ "scope": "api:read" })));
+        assert!(
+            !v.satisfies(&json!({ "scope": "api:writer" })),
+            "a whole scope, not a prefix"
+        );
+        assert!(!v.satisfies(&json!({})));
+        assert_eq!(v.required_scope().as_deref(), Some("api:write"));
+
+        // Every value listed: both scopes, here in an array (`scp`, as some issuers write it).
+        let v = requiring(&[("scp", All(vec!["api:read".into(), "api:write".into()]))]);
+        assert!(v.satisfies(&json!({ "scp": ["api:write", "api:read"] })));
+        assert!(!v.satisfies(&json!({ "scp": ["api:read"] })));
+        assert!(v.satisfies(&json!({ "scp": "api:read api:write" })));
+        assert_eq!(v.required_scope().as_deref(), Some("api:read api:write"));
+
+        // Any other string claim is compared whole; a number or boolean as written.
+        let v = requiring(&[("role", One("admin".into())), ("tier", One("2".into()))]);
+        assert!(v.satisfies(&json!({ "role": "admin", "tier": 2 })));
+        assert!(!v.satisfies(&json!({ "role": "admin ops", "tier": 2 })));
+        assert!(!v.satisfies(&json!({ "role": "admin", "tier": "3" })));
+        assert_eq!(v.required_scope(), None);
+        let v = requiring(&[("email_verified", One("true".into()))]);
+        assert!(v.satisfies(&json!({ "email_verified": true })));
+        assert!(!v.satisfies(&json!({ "email_verified": false })));
+
+        // A dotted name walks nested claims; a claim whose name has dots is read whole first.
+        let v = requiring(&[("realm_access.roles", One("admin".into()))]);
+        assert!(v.satisfies(&json!({ "realm_access": { "roles": ["user", "admin"] } })));
+        assert!(!v.satisfies(&json!({ "realm_access": { "roles": ["user"] } })));
+        let v = requiring(&[("https://example.com/roles", One("admin".into()))]);
+        assert!(v.satisfies(&json!({ "https://example.com/roles": ["admin"] })));
+
+        // Nothing required: anything verified passes.
+        assert!(requiring(&[]).satisfies(&json!({})));
+    }
+
+    #[test]
+    fn a_requirement_that_names_nothing_or_requires_nothing_is_refused() {
+        use crate::config::ClaimValues::{All, One};
+        let err = |name: &str, v: crate::config::ClaimValues| {
+            let e = JwtValidator::build(&JwtCfg {
+                algorithm: "HS256".into(),
+                secret: "s".into(),
+                require: [(name.to_string(), v)].into_iter().collect(),
+                ..Default::default()
+            })
+            .err()
+            .expect("refused");
+            format!("{e:#}")
+        };
+        assert!(err("", One("x".into())).contains("names no claim"));
+        assert!(err("a..b", One("x".into())).contains("names no claim"));
+        assert!(err("scope", One(" ".into())).contains("requires nothing"));
+        assert!(err("scope", All(vec![])).contains("requires nothing"));
+    }
+
+    #[tokio::test]
+    async fn a_verified_token_without_the_scope_is_insufficient_not_unauthorized() {
+        let cfg = AuthCfg {
+            mode: "jwt".into(),
+            jwt: JwtCfg {
+                algorithm: "HS256".into(),
+                secret: "topsecret".into(),
+                require: [(
+                    "scope".to_string(),
+                    crate::config::ClaimValues::One("api:write".into()),
+                )]
+                .into_iter()
+                .collect(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let engine = AuthEngine::build(&cfg).unwrap();
+        let bearer = |claims: Value| {
+            let mut h = HeaderMap::new();
+            let token = hs_token("topsecret", claims);
+            h.insert(
+                axum::http::header::AUTHORIZATION,
+                HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
+            );
+            h
+        };
+        let d = engine
+            .authorize(
+                &cfg,
+                &bearer(json!({ "sub": "a", "exp": far_future(), "scope": "api:read" })),
+            )
+            .await;
+        assert!(matches!(d, Decision::InsufficientScope(Some(ref s)) if s == "api:write"));
+        let d = engine
+            .authorize(
+                &cfg,
+                &bearer(json!({ "sub": "a", "exp": far_future(), "scope": "api:write" })),
+            )
+            .await;
+        assert!(matches!(d, Decision::AllowJwt(Some(ref s), _) if s == "a"));
     }
 }

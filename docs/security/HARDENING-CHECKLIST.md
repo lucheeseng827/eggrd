@@ -32,7 +32,7 @@ Commands use `app.example.com` for the public name, `EDGE` for the edge's addres
 | [Request validation](#request-validation) | 060–079 | 5 |
 | [WAF](#waf) | 080–099 | 4 |
 | [Authentication](#authentication) | 100–119 | 6 |
-| [Rate limiting](#rate-limiting) | 120–139 | 5 |
+| [Rate limiting](#rate-limiting) | 120–139 | 6 |
 | [Response headers](#response-headers) | 140–159 | 7 |
 | [Upstream](#upstream) | 160–179 | 6 |
 | [Secrets and files](#secrets-and-files) | 180–199 | 5 |
@@ -437,14 +437,14 @@ everyone out); too high lets the client choose.
 | AWS ALB, `routing.http.xff_header_processing.mode = append` (default) | 1 | AWS documentation; behaviour run with an nginx stand-in in [aws-alb](../../deploy/reference/aws-alb/) |
 | GCP external Application Load Balancer | **2** | Google documentation; stand-in in aws-alb (`configs/gcp-alb.toml`) |
 | CloudFront → ALB | 2 | AWS documentation; stand-in in aws-alb (`configs/cloudfront-alb.toml`) |
-| Cloudflare | 1 | Cloudflare documentation only |
+| Cloudflare | 1 | **Measured** behind a real zone on 0.8 (2026-11-14): the visitor is the rightmost entry; a visitor's own `X-Forwarded-For` was replaced, not appended to. Stand-in in [cloudflare](../../deploy/reference/cloudflare/) (`smoke.sh`) |
 | Azure Application Gateway (v2 writes `ip:port` entries) | 1 | Microsoft documentation; the `ip:port` form **measured** on 0.7.0 with an nginx stand-in: `198.51.100.5:43210` and `[2001:db8::7]:51234` resolve to the address, port stripped (`result="used"`) |
 | nginx `$proxy_add_x_forwarded_for`, nginx replacing the header | 1 | **Measured** with nginx stand-ins (append, replace) |
 | Traefik | 1 | Traefik documentation only |
 | Anything else (Cloud Run and other Google Front End services included) | measure first | — |
 
-None of these balancers was run here; a row "from documentation" is the vendor's statement, not a
-test. **Measure your own chain whatever the table says** (the verify step below).
+Cloudflare is the one front here run for real; a row "from documentation" is the vendor's
+statement, not a test. **Measure your own chain whatever the table says** (the verify step below).
 
 **Config.**
 ```toml
@@ -1067,6 +1067,47 @@ a cloud WAF / IP-reputation feed in front of the balancer.
 **Verify.**
 ```sh
 # the "hit-and-run probers" and "requests after the first 429" queries in LOGGING-AND-EVIDENCE.md
+```
+
+### EG-HARD-125 · One-time-code endpoints are limited for what they cost, not only for guessing
+
+**Severity:** High · **[App]** · **[Gap]** · **Reference:** —
+
+**Why.** An endpoint that sends a code by SMS spends money on every call, so it is attacked for
+the bill: SMS pumping sends codes to premium-rate numbers whose revenue the attacker shares, from
+many addresses, and the cost shows up on the provider's invoice weeks later. The endpoint that
+checks a code is a guessing target instead: a six-digit code has a million values. They need
+different limits, so they get separate routes: a tight hourly limit on sending, a per-minute one
+on checking. EG-HARD-121's login limit is per minute, which is far too loose for sending.
+
+A route limit is per IP, so it slows each source and no more. What stops pumping is per
+destination number and per country, and eggrd cannot key a limit on a field in the request body
+([Gap]). Do those in the app or in the SMS provider's fraud controls ([App]): at most a few codes
+per number per hour, an allowlist of the countries you serve, a code that expires within minutes,
+and a code that stops working after five wrong tries.
+
+**Config.** Adjust the paths to your app's; keep the two names, they label the metrics.
+```toml
+[[ratelimit.routes]]
+path = "/api/otp/send"
+rate = "5/hour"
+burst = 3
+name = "otp-send"
+
+[[ratelimit.routes]]
+path = "/api/otp/verify"
+rate = "10/min"
+burst = 5
+name = "otp-verify"
+```
+
+**Verify.** `tests/otp_routes.rs` runs this block: the fourth send is refused with `429` and a
+`Retry-After` of minutes, while checking a code is still admitted.
+```sh
+for i in 1 2 3 4; do
+  curl -s -o /dev/null -w '%{http_code} ' -X POST https://app.example.com/api/otp/send
+done; echo    # the fourth is 429
+# PromQL  edgeguard_route_requests_total{route="otp-send"}; rate(edgeguard_ratelimit_hits_total{scope="route"}[1h])
 ```
 
 ---

@@ -1,0 +1,4 @@
+# Python requests for the matrix: the official image and requests, pinned. Built by matrix.sh,
+# with the network (PyPI); the matrix itself runs without one.
+FROM docker.io/library/python:3.12.8-alpine3.21
+RUN pip install --no-cache-dir --disable-pip-version-check requests==2.32.3

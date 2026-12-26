@@ -95,8 +95,77 @@ pub struct AccessRecord {
     pub bytes_out: Option<u64>,
     /// `TLSv1.3` or `TLSv1.2` when the listener terminated TLS.
     pub tls_version: Option<String>,
+    /// The key-exchange group the TLS handshake negotiated: `X25519MLKEM768` (post-quantum),
+    /// `X25519`, `secp256r1` or `secp384r1`; `null` without TLS.
+    pub tls_group: Option<String>,
     /// The verified client certificate's name (`[tls.client_auth]`), as `log.principal` records it.
     pub client_cert: Option<String>,
+    /// A request on the egress listener (`[egress]`, 0.8): where it asked to go and what became of
+    /// it. `null` for the reverse proxy's requests. Its bytes are `bytes_in` (client to
+    /// destination) and `bytes_out`, and a tunnel's `duration_ms` is how long it was open.
+    pub egress: Option<EgressRecord>,
+    /// What a trusted load balancer's PROXY v2 header said about the client's connection to it
+    /// (`server.proxy_protocol`): `null` when the connection had no such header or it said
+    /// nothing this edge reads.
+    pub proxy: Option<ProxyRecord>,
+}
+
+/// The PROXY v2 TLV fields of an [`AccessRecord`]. Each key is always present, `null` when the
+/// header did not say.
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+pub struct ProxyRecord {
+    /// `PP2_TYPE_SSL`: the client connected to the balancer over TLS.
+    pub tls: Option<bool>,
+    /// The TLS version it used, e.g. `TLSv1.3`.
+    pub tls_version: Option<String>,
+    /// The cipher it used.
+    pub cipher: Option<String>,
+    /// It presented a client certificate to the balancer.
+    pub client_cert: Option<bool>,
+    /// The balancer verified that certificate.
+    pub client_cert_verified: Option<bool>,
+    /// The certificate's common name, as `log.principal` records a name.
+    pub client_cn: Option<String>,
+    /// The AWS PrivateLink endpoint it came through (`vpce-…`).
+    pub aws_vpce_id: Option<String>,
+}
+
+impl ProxyRecord {
+    /// The record of `tlvs`, naming the common name as `names` says.
+    pub fn of(
+        tlvs: &crate::proxy_protocol::ProxyTlvs,
+        names: crate::accesslog::PrincipalLogMode,
+    ) -> ProxyRecord {
+        let ssl = tlvs.ssl.as_ref();
+        ProxyRecord {
+            tls: ssl.map(|s| s.tls),
+            tls_version: ssl.and_then(|s| s.version.clone()),
+            cipher: ssl.and_then(|s| s.cipher.clone()),
+            client_cert: ssl.map(|s| s.client_cert),
+            client_cert_verified: ssl.map(|s| s.verified),
+            client_cn: ssl
+                .and_then(|s| s.cn.as_deref())
+                .and_then(|cn| names.apply(cn)),
+            aws_vpce_id: tlvs.aws_vpce_id.clone(),
+        }
+    }
+}
+
+/// The egress fields of an [`AccessRecord`]. Each key is always present, `null` when it does not
+/// apply.
+#[derive(Debug, Clone, Serialize)]
+pub struct EgressRecord {
+    /// `host:port` asked for.
+    pub destination: Option<String>,
+    /// The address connected to (the parent's, through `egress.parent`), or, for a
+    /// `private-address` refusal, the address refused.
+    pub address: Option<String>,
+    /// Why it was refused or failed (`X-Eggrd-Egress`): `source`, `not-listed`, `port`,
+    /// `private-address`, `parent-refused`, `method`, `parent-unreachable`, ...
+    pub reason: Option<String>,
+    /// How a tunnel ended: `closed`, `idle_timeout`, `max_tunnel_life`, `error`, `no_upgrade`,
+    /// `shutdown`.
+    pub end: Option<String>,
 }
 
 /// Counters for the shipper itself.
@@ -171,6 +240,16 @@ pub fn spawn(
     edge_id: String,
     shutdown: watch::Receiver<bool>,
 ) -> Result<Option<LogShipper>> {
+    Ok(spawn_joinable(cfg, edge_id, shutdown)?.map(|(shipper, _)| shipper))
+}
+
+/// [`spawn`], with the background task's handle: it ends once `shutdown` is true (or its sender
+/// is gone) and what was queued has been flushed, so a caller can wait for that last flush.
+pub fn spawn_joinable(
+    cfg: &LogShipCfg,
+    edge_id: String,
+    shutdown: watch::Receiver<bool>,
+) -> Result<Option<(LogShipper, tokio::task::JoinHandle<()>)>> {
     if !cfg.enabled || cfg.url.is_empty() {
         return Ok(None);
     }
@@ -197,8 +276,8 @@ pub fn spawn(
             .context("building the log shipper's HTTP client")?,
     };
     info!(url = %crate::redact::userinfo(&cfg.url), batch = task.batch, ?task.interval, "access-log shipping enabled");
-    tokio::spawn(task.run(rx, shutdown));
-    Ok(Some(shipper))
+    let handle = tokio::spawn(task.run(rx, shutdown));
+    Ok(Some((shipper, handle)))
 }
 
 struct ShipTask {
@@ -230,8 +309,10 @@ impl ShipTask {
                 // it promises.
                 biased;
 
-                _ = shutdown.changed() => {
-                    if *shutdown.borrow() {
+                changed = shutdown.changed() => {
+                    // A sender that is gone can never say stop: taken as stop, rather than an
+                    // error that this biased loop would take again on every pass.
+                    if changed.is_err() || *shutdown.borrow() {
                         break;
                     }
                 }
@@ -355,7 +436,10 @@ mod tests {
             "bytes_in",
             "bytes_out",
             "tls_version",
+            "tls_group",
             "client_cert",
+            "egress",
+            "proxy",
         ];
         expected.sort_unstable();
         let mut keys = keys;
@@ -389,7 +473,10 @@ mod tests {
             bytes_in: None,
             bytes_out: None,
             tls_version: None,
+            tls_group: None,
             client_cert: None,
+            egress: None,
+            proxy: None,
         }
     }
 
@@ -601,6 +688,61 @@ mod tests {
             1,
             "shutdown must drain the buffer"
         );
+    }
+
+    /// `main` gives the shipper a stop of its own, flipped only after the listeners have drained,
+    /// and waits for the handle: a record written during the drain (an egress tunnel's
+    /// `end: "shutdown"`) is shipped, not dropped as queue-full by a shipper already gone.
+    #[tokio::test]
+    async fn a_joinable_shipper_ships_what_came_before_its_stop_then_ends() {
+        let (url, hits, bodies) = spawn_collector(200).await;
+        let (first_phase, _first_rx) = watch::channel(false);
+        let (ship_stop, rx) = watch::channel(false);
+        let mut c = cfg(&url);
+        c.batch = 100;
+        c.interval_secs = 3_600;
+        let (s, handle) = spawn_joinable(&c, "edge-1".into(), rx).unwrap().unwrap();
+        s.record(rec("before"));
+        // The listeners' signal: the shipper is not on it, and keeps taking records.
+        first_phase.send(true).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !handle.is_finished(),
+            "the shipper stopped on the first phase"
+        );
+        s.record(rec("during-the-drain"));
+        ship_stop.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("the shipper ends once stopped")
+            .unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        let body = bodies.lock().unwrap()[0].clone();
+        assert!(
+            body.contains("\"before\"") && body.contains("\"during-the-drain\""),
+            "{body}"
+        );
+        assert_eq!(s.stats().sent.load(Ordering::Relaxed), 2);
+        assert_eq!(s.stats().dropped_queue_full.load(Ordering::Relaxed), 0);
+    }
+
+    /// A stop whose sender is gone is a stop: the shipper flushes and ends, rather than taking the
+    /// closed channel again on every pass of its biased loop.
+    #[tokio::test]
+    async fn a_stop_whose_sender_is_gone_ends_the_shipper() {
+        let (url, hits, _) = spawn_collector(200).await;
+        let (stop, rx) = watch::channel(false);
+        let mut c = cfg(&url);
+        c.batch = 100;
+        c.interval_secs = 3_600;
+        let (s, handle) = spawn_joinable(&c, "edge-1".into(), rx).unwrap().unwrap();
+        s.record(rec("a"));
+        drop(stop);
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("the shipper ends")
+            .unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

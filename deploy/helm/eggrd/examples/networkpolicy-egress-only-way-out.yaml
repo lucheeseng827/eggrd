@@ -1,0 +1,75 @@
+# An example, not chart values and not part of the chart: a NetworkPolicy for the WORKLOADS'
+# namespace that makes eggrd's egress listener their only way out. Their pods may send packets to
+# two places only: the cluster DNS (to look up the proxy's name) and eggrd's egress port. Anything
+# else they open, to the internet or to another pod, is dropped by the network plugin, so a
+# workload that ignores HTTPS_PROXY gets a timeout rather than a way round the allow list.
+#
+#   helm install eggrd deploy/helm/eggrd -n eggrd-edge ... \
+#     --set egress.enabled=true --set 'egress.sources={10.42.0.0/16}' \
+#     --set networkPolicy.enabled=true \
+#     --set 'egress.networkPolicyFrom[0].namespaceSelector.matchLabels.kubernetes\.io/metadata\.name=apps'
+#   kubectl apply -n apps -f deploy/helm/eggrd/examples/networkpolicy-egress-only-way-out.yaml
+#
+# and in the workloads: HTTPS_PROXY=http://eggrd-egress.eggrd-edge.svc.cluster.local:3128 (and
+# http_proxy for absolute-form http://, lowercase for curl, HTTP_PROXY too for other clients), NO_PROXY=.svc,.cluster.local if they call in-cluster
+# Services, which this policy then also has to admit (add a rule per Service's pods).
+#
+# Edit before applying:
+# - `namespace: apps` (here and below): the workloads' namespace. `podSelector: {}` covers every
+#   pod in it; narrow it to restrict some pods only.
+# - `eggrd-edge` and `app.kubernetes.io/instance: eggrd`: the namespace and release eggrd runs as.
+# - `port: 3128`: egress.port, the PORT IN THE POD, not egress.service.port. A NetworkPolicy
+#   sees the packet after the Service has been translated to a pod address, so it matches the
+#   pod's port, and the Service's address never appears in it.
+# - DNS: kube-system's pods labelled k8s-app=kube-dns (CoreDNS on most distributions, k3s
+#   included). With NodeLocal DNSCache the pods ask a link-local address on the node instead;
+#   add an ipBlock rule for it (169.254.20.10/32 by default), port 53.
+#
+# It needs a network plugin that enforces NetworkPolicy egress rules (Calico, Cilium, k3s's
+# built-in kube-router; not flannel alone). The policy only restricts the workloads: eggrd's own
+# namespace keeps its way out, and the chart's own NetworkPolicy (networkPolicy.enabled) admits
+# the egress port from egress.networkPolicyFrom only, so name the workloads' namespace there too.
+#
+# NetworkPolicies are additive: a pod's allowed egress is the union of every policy that selects
+# it. If another policy in the namespace already grants these pods broader egress (an allow-all,
+# an ipBlock to 0.0.0.0/0, a policy some tool installed), this one closes nothing. Before relying
+# on it, list them (`kubectl get networkpolicy -n apps`) and check that no other policy selecting
+# these pods grants egress; then check on the cluster that a direct connection from a workload pod
+# fails (`curl --noproxy '*' https://example.com` times out) and one through the proxy works.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: egress-only-through-eggrd
+  namespace: apps
+spec:
+  podSelector: {}
+  policyTypes:
+    - Egress
+  egress:
+    # The cluster DNS, to look up eggrd-egress.eggrd-edge.svc. Names outside the cluster still
+    # resolve, but no packet may go to their addresses. (The queries themselves are a narrow
+    # channel out through the cluster's resolver; this policy does not close it.)
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # eggrd's egress listener, in eggrd's pods only.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: eggrd-edge
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: eggrd
+              app.kubernetes.io/instance: eggrd
+      ports:
+        - protocol: TCP
+          port: 3128

@@ -28,9 +28,13 @@ use crate::policy::Policy;
 /// background task. `path` is the config file the binary was started with. In managed mode the
 /// file is only the bottom layer: `policy` rebuilds with the control-plane policy on top, so an
 /// edit to the file never drops what the control plane pushed.
-pub async fn watch(path: PathBuf, policy: Arc<Policy>) -> Result<()> {
+///
+/// `loaded` is the file as startup read it ([`Snapshot::of`], taken before `Config::load`): when
+/// the watcher starts and the file differs from it, it was edited in between, and is reloaded at
+/// once rather than taken for the starting point.
+pub async fn watch(path: PathBuf, policy: Arc<Policy>, loaded: Snapshot) -> Result<()> {
     let reloading = path.clone();
-    watch_file(path, move || match reload(&reloading, &policy) {
+    watch_file(path, loaded.0, move || match reload(&reloading, &policy) {
         Ok(()) => info!(path = %reloading.display(), "config reloaded"),
         Err(e) => error!(
             error = crate::redact::display(&e),
@@ -41,8 +45,8 @@ pub async fn watch(path: PathBuf, policy: Arc<Policy>) -> Result<()> {
 }
 
 /// Call `on_change` each time the file at `path` leads somewhere else or holds something else
-/// than at the last look. Runs until the watcher stops.
-async fn watch_file(path: PathBuf, mut on_change: impl FnMut()) -> Result<()> {
+/// than at the last look, the first look being `loaded`. Runs until the watcher stops.
+async fn watch_file(path: PathBuf, loaded: Seen, mut on_change: impl FnMut()) -> Result<()> {
     let (tx, mut rx) = mpsc::channel::<()>(8);
 
     // notify invokes this closure from its own (non-async) thread on each FS event. Any change in
@@ -79,7 +83,11 @@ async fn watch_file(path: PathBuf, mut on_change: impl FnMut()) -> Result<()> {
     }
     info!(path = %path.display(), "config hot-reload enabled");
 
+    // Watching from here on: anything that changed since startup read the file was missed.
     let mut seen = Seen::of(&path);
+    if seen != loaded {
+        on_change();
+    }
     while rx.recv().await.is_some() {
         // Coalesce the burst of events most editors (and the kubelet) emit per update.
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -97,6 +105,17 @@ async fn watch_file(path: PathBuf, mut on_change: impl FnMut()) -> Result<()> {
     Ok(())
 }
 
+/// The config file as startup read it: take it before `Config::load` and hand it to [`watch`].
+/// Taken before, not after, so an edit in between shows as a difference (and a reload) rather
+/// than becoming the baseline.
+pub struct Snapshot(Seen);
+
+impl Snapshot {
+    pub fn of(path: &Path) -> Snapshot {
+        Snapshot(Seen::of(path))
+    }
+}
+
 /// What a reload would read: where the config path leads (through any symlinks) and a digest of
 /// what it holds. `None` for what cannot be read at the moment.
 #[derive(Debug, PartialEq, Eq)]
@@ -110,7 +129,7 @@ impl Seen {
         Seen {
             target: std::fs::canonicalize(path).ok(),
             digest: std::fs::read(path).ok().map(|bytes| {
-                ring::digest::digest(&ring::digest::SHA256, &bytes)
+                aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &bytes)
                     .as_ref()
                     .to_vec()
             }),
@@ -195,8 +214,9 @@ mod tests {
     async fn counting(path: PathBuf) -> (Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
         let reloads = Arc::new(AtomicUsize::new(0));
         let count = Arc::clone(&reloads);
+        let baseline = Seen::of(&path);
         let task = tokio::spawn(async move {
-            let _ = watch_file(path, move || {
+            let _ = watch_file(path, baseline, move || {
                 count.fetch_add(1, Ordering::SeqCst);
             })
             .await;
@@ -277,6 +297,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// An edit between startup reading the file and the watcher starting is not lost: the
+    /// watcher compares with what startup read and reloads once.
+    #[tokio::test]
+    async fn an_edit_made_before_the_watcher_starts_is_reloaded() {
+        let dir = scratch("early");
+        let path = dir.join("edgeguard.toml");
+        std::fs::write(&path, "[ratelimit]\nenabled = false\n").unwrap();
+        let loaded = Snapshot::of(&path);
+        std::fs::write(&path, "[ratelimit]\nenabled = true\n").unwrap();
+        let reloads = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&reloads);
+        let task = tokio::spawn(async move {
+            let _ = watch_file(path, loaded.0, move || {
+                count.fetch_add(1, Ordering::SeqCst);
+            })
+            .await;
+        });
+        settles_at(&reloads, 1, "the edit made before watching").await;
+        task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_mount_point_is_read_from_the_mount_table() {
         let table = "\
@@ -340,6 +382,107 @@ mod tests {
         drop(f);
         assert!(reload(&path, &policy).is_err());
         assert!(swap.load().ip_limiter.is_some()); // previous (working) policy retained
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_reload_whose_key_list_names_no_key_keeps_the_running_config() {
+        let dir = scratch("orphan-key-list");
+        let path = dir.join("edgeguard.toml");
+        let with = |ratelimit: &str, list: &str| {
+            format!(
+                "{ratelimit}\n[auth]\napi_keys = [{{ name = \"ci-runner\", key = \"k-1\" }}]\n\
+                 [egress]\nauth = \"basic\"\n[[egress.principal]]\nname = \"{list}\"\n\
+                 allow = [{{ host = \"a.test\" }}]\n"
+            )
+        };
+        std::fs::write(
+            &path,
+            with("[ratelimit]\nenabled = false", "apikey:ci-runner"),
+        )
+        .unwrap();
+        let local = Arc::new(Config::load(path.to_str()).unwrap());
+        let swap = Arc::new(arc_swap::ArcSwap::from_pointee(
+            crate::build_runtime(Arc::clone(&local)).unwrap(),
+        ));
+        let policy = Policy::new(local, Arc::clone(&swap), Arc::default()).unwrap();
+
+        // The list now names an id no key has (as after the bare-key id change), and the same
+        // edit turns rate limiting on: refused whole, the running config kept.
+        std::fs::write(
+            &path,
+            with(
+                "[ratelimit]\nenabled = true\nrate = \"10/sec\"\nburst = 5",
+                "apikey:00000000deadbeef",
+            ),
+        )
+        .unwrap();
+        let e = format!("{:#}", reload(&path, &policy).unwrap_err());
+        assert!(e.contains("names no configured API key"), "{e}");
+        assert!(e.contains("auth.api_keys[0] = apikey:ci-runner"), "{e}");
+        assert!(
+            swap.load().ip_limiter.is_none(),
+            "the running config is kept"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn under_a_pushed_auth_a_reload_refuses_the_file_a_restart_would() {
+        let dir = scratch("orphan-key-list-pushed");
+        let path = dir.join("edgeguard.toml");
+        let with = |list: &str| {
+            format!(
+                "[auth]\napi_keys = [{{ name = \"ci-runner\", key = \"k-1\" }}]\n\
+                 [egress]\nauth = \"basic\"\n[[egress.principal]]\nname = \"{list}\"\n\
+                 allow = [{{ host = \"a.test\" }}]\n"
+            )
+        };
+        std::fs::write(&path, with("apikey:ci-runner")).unwrap();
+        let local = Arc::new(Config::load(path.to_str()).unwrap());
+        let swap = Arc::new(arc_swap::ArcSwap::from_pointee(
+            crate::build_runtime(Arc::clone(&local)).unwrap(),
+        ));
+        let policy = Policy::new(local, Arc::clone(&swap), Arc::default()).unwrap();
+        // The control plane's `[auth]` replaces the file's: its keys bind no local list.
+        policy
+            .apply_pushed(crate::policy::Pushed {
+                etag: "\"p1\"".into(),
+                body: "[auth]\nmode = \"apikey\"\n\
+                       api_keys = [{ name = \"ops\", key = \"k-pushed\" }]\n"
+                    .into(),
+            })
+            .unwrap();
+        let running = || swap.load().cfg.egress.principal[0].name.clone();
+        assert!(swap.load().cfg.auth.from_control_plane);
+
+        // A file that still checks out on its own reloads as before.
+        std::fs::write(&path, with("apikey:ci-runner").replace("a.test", "b.test")).unwrap();
+        reload(&path, &policy).unwrap();
+        assert_eq!(swap.load().cfg.egress.principal[0].allow[0].host, "b.test");
+
+        // A list that names no key of the file's own: the merged config alone would take it (the
+        // pushed `[auth]` skips the check), but a restart builds the file on its own first and
+        // refuses it, so the reload refuses it too and the running config is kept.
+        std::fs::write(&path, with("apikey:00000000deadbeef")).unwrap();
+        let e = format!("{:#}", reload(&path, &policy).unwrap_err());
+        assert!(e.contains("names no configured API key"), "{e}");
+        assert!(e.contains("as a restart loads it"), "{e}");
+        assert_eq!(running(), "apikey:ci-runner", "the running config is kept");
+        assert!(
+            swap.load().cfg.auth.from_control_plane,
+            "and its pushed auth"
+        );
+
+        // The same file, at a restart: `build_state` on the file alone refuses it.
+        let restart = Config::load(path.to_str()).unwrap();
+        let e = match crate::build_state(Arc::new(restart)) {
+            Ok(_) => panic!("a restart on this file must be refused"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(e.contains("names no configured API key"), "{e}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

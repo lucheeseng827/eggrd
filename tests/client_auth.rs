@@ -19,14 +19,26 @@ use edgeguard::config::Config;
 use edgeguard::serve::{serve, ListenerStats, ServeOpts};
 use edgeguard::{build_router, build_state};
 
-/// An upstream that answers with the `X-Forwarded-Client-Cert` it received, or `none`.
+/// An upstream that answers with the `X-Forwarded-Client-Cert` it received, or `none`; on
+/// `/principal`, with every `X-EdgeGuard-Principal` it received instead.
 async fn echo_upstream() -> SocketAddr {
-    let app = Router::new().fallback(any(|headers: HeaderMap| async move {
-        headers
-            .get("x-forwarded-client-cert")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("none")
-            .to_string()
+    let app = Router::new().fallback(any(|uri: axum::http::Uri, headers: HeaderMap| async move {
+        let name = match uri.path() {
+            "/principal" => "x-edgeguard-principal",
+            "/xff" => "x-forwarded-for",
+            "/proto" => "x-forwarded-proto",
+            _ => "x-forwarded-client-cert",
+        };
+        let values: Vec<&str> = headers
+            .get_all(name)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect();
+        if values.is_empty() {
+            "none".to_string()
+        } else {
+            values.join(",")
+        }
     }));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -76,7 +88,7 @@ async fn edge(dir: &Dir, server_ca: &Ca, mut cfg: Config) -> Edge {
 /// A client trusting `server_ca`, presenting `identity` if given. A fresh connection per request,
 /// so each one is a handshake the listener verifies.
 fn client(server_ca: &Ca, identity: Option<&Leaf>) -> reqwest::Client {
-    let mut builder = reqwest::Client::builder()
+    let mut builder = edgeguard::tls::reqwest_builder()
         .add_root_certificate(reqwest::Certificate::from_pem(server_ca.pem.as_bytes()).unwrap())
         .pool_max_idle_per_host(0);
     if let Some(leaf) = identity {
@@ -109,7 +121,7 @@ fn cfg(mode: &str, ca_path: String) -> Config {
 }
 
 fn sha256_hex(der: &[u8]) -> String {
-    ring::digest::digest(&ring::digest::SHA256, der)
+    aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, der)
         .as_ref()
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -192,6 +204,30 @@ async fn the_mtls_allow_list_admits_only_the_names_it_lists() {
             .unwrap()
             .0,
         401
+    );
+}
+
+/// B4 with mTLS: the app is told the certificate's name, the principal the access log records,
+/// and never a name the client wrote.
+#[tokio::test]
+async fn with_forward_principal_the_app_is_told_the_certificates_name() {
+    let dir = Dir::new();
+    let (server_ca, client_ca) = (Ca::new("server"), Ca::new("client"));
+    let mut c = cfg("required", dir.write("client-ca.pem", &client_ca.pem));
+    c.auth.mode = "mtls".into();
+    c.auth.forward_principal = "X-EdgeGuard-Principal".into();
+    let edge = edge(&dir, &server_ca, c).await;
+    let leaf = client_ca.client_with(vec![uri("spiffe://prod.example/ns/web/frontend")], "web", 3);
+    let resp = client(&server_ca, Some(&leaf))
+        .get(format!("https://localhost:{}/principal", edge.addr.port()))
+        .header("x-edgeguard-principal", "spiffe://prod.example/ns/admin")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.text().await.unwrap(),
+        "spiffe://prod.example/ns/web/frontend"
     );
 }
 
@@ -462,4 +498,81 @@ fn trusted_proxy_names_need_client_authentication_on_the_listener() {
     c.tls.enabled = false;
     c.trusted_client_cert_header.name.clear();
     assert!(build_state(Arc::new(c)).is_ok());
+}
+
+/// What the app sees as `path` (`/xff`, `/proto`) when `client` sends `X-Forwarded-For: xff` and
+/// `X-Forwarded-Proto: http`. The names need the TLS listener, which sends `https` whoever writes the
+/// header: the hop to the edge was TLS.
+async fn seen(client: &reqwest::Client, edge: &Edge, path: &str, xff: &str) -> String {
+    client
+        .get(format!("https://localhost:{}{path}", edge.addr.port()))
+        .header("x-forwarded-for", xff)
+        .header("x-forwarded-proto", "http")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn trusted_forwarder_names_believe_x_forwarded_for_from_the_proxys_certificate() {
+    let dir = Dir::new();
+    let (server_ca, client_ca) = (Ca::new("server"), Ca::new("client"));
+    let mut c = cfg("optional", dir.write("client-ca.pem", &client_ca.pem));
+    c.server.trust_forwarded_for = true;
+    c.server.trusted_forwarder_names = vec!["spiffe://prod.example/ingress/*".into()];
+    let balancer = client_ca.client_with(vec![uri("spiffe://prod.example/ingress/envoy")], "lb", 1);
+    // The same CA vouches for it, but it is not the balancer.
+    let other = client_ca.client_with(vec![uri("spiffe://prod.example/web/app")], "app", 2);
+    let from = |leaf: Option<&Leaf>| client(&server_ca, leaf);
+
+    let edge = edge(&dir, &server_ca, c.clone()).await;
+    // The balancer, by its certificate's name, from an address listed nowhere: its entry is the
+    // client.
+    let lb = from(Some(&balancer));
+    assert_eq!(
+        seen(&lb, &edge, "/xff", "6.6.6.6, 203.0.113.9").await,
+        "203.0.113.9"
+    );
+    assert_eq!(seen(&lb, &edge, "/proto", "203.0.113.9").await, "https");
+    // Anyone else, with a certificate from the same CA or none: served as its connection's
+    // client.
+    for client in [from(Some(&other)), from(None)] {
+        assert_eq!(
+            seen(&client, &edge, "/xff", "203.0.113.9").await,
+            "127.0.0.1"
+        );
+        assert_eq!(seen(&client, &edge, "/proto", "203.0.113.9").await, "https");
+    }
+    // With addresses too, both must match.
+    c.server.trusted_forwarders = vec!["10.0.0.0/8".into()];
+    let elsewhere = self::edge(&dir, &server_ca, c.clone()).await;
+    assert_eq!(
+        seen(&lb, &elsewhere, "/xff", "203.0.113.9").await,
+        "127.0.0.1",
+        "the right name from the wrong address"
+    );
+    c.server.trusted_forwarders = vec!["127.0.0.1".into()];
+    let both = self::edge(&dir, &server_ca, c).await;
+    assert_eq!(seen(&lb, &both, "/xff", "203.0.113.9").await, "203.0.113.9");
+}
+
+#[test]
+fn trusted_forwarder_names_need_client_authentication_on_the_listener() {
+    let mut c = Config::default();
+    c.server.trust_forwarded_for = true;
+    c.server.trusted_forwarder_names = vec!["lb.internal".into()];
+    for tls in [false, true] {
+        c.tls.enabled = tls;
+        let e = match build_state(Arc::new(c.clone())) {
+            Ok(_) => panic!("tls = {tls}: built"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(
+            e.contains("trusted_forwarder_names needs [tls.client_auth] mode"),
+            "tls = {tls}: {e}"
+        );
+    }
 }

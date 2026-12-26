@@ -214,7 +214,7 @@ async fn a_buffered_body_is_sent_again_and_a_streamed_one_is_not() {
     let (a, gone) = (up("a").await, dead().await);
     let edge = edge(cfg(&[&gone, &a.url])).await;
     let post = |edge: &Edge| {
-        reqwest::Client::new()
+        edgeguard::tls::reqwest_client()
             .post(format!("{}/orders", edge.url))
             .body("hello")
             .send()
@@ -256,7 +256,7 @@ async fn hangs_up() -> String {
 async fn a_request_that_reached_its_target_is_never_sent_again() {
     let (b, rude) = (up("b").await, hangs_up().await);
     let edge = edge(cfg(&[&rude, &b.url])).await;
-    let resp = reqwest::Client::new()
+    let resp = edgeguard::tls::reqwest_client()
         .post(format!("{}/orders", edge.url))
         .body("charge the card")
         .send()
@@ -1452,7 +1452,7 @@ fn hashing(targets: &[&str], on: &str) -> Config {
 }
 
 async fn get_with(edge: &Edge, headers: &[(&str, &str)]) -> reqwest::Response {
-    let mut req = reqwest::Client::new().get(format!("{}/orders", edge.url));
+    let mut req = edgeguard::tls::reqwest_client().get(format!("{}/orders", edge.url));
     for (name, value) in headers {
         req = req.header(*name, *value);
     }

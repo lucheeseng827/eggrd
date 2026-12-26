@@ -16,19 +16,24 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 
 use edgeguard::config::Config;
-use edgeguard::cp::{poll_loop, CpClient};
+use edgeguard::cp::{poll_loop, CpClient, UsageDelta};
 use edgeguard::policy::{Policy, Pushed};
 use edgeguard::{build_router, build_state};
 
 /// A pushed policy this edge can tell apart from its local config: an API key is required.
 const LOCKED: &str = "[auth]\nmode = \"apikey\"\napi_keys = [\"k1\"]\n";
 
-/// What the stub control plane serves, and every `If-None-Match` it was sent.
+/// What the stub control plane serves, and every `If-None-Match` and usage report it was sent.
 #[derive(Default)]
 struct CpState {
     policy: Option<(String, String)>,
     if_none_match: Vec<String>,
     served: usize,
+    /// Answer policy pulls `503`, as a control plane that is up but cannot serve policy.
+    policy_down: bool,
+    /// Every pull, answered or not.
+    pulls: usize,
+    reports: Vec<serde_json::Value>,
 }
 
 struct StubCp {
@@ -42,6 +47,10 @@ impl StubCp {
     async fn start(etag: &str, body: &str) -> StubCp {
         async fn policy(State(st): State<Arc<Mutex<CpState>>>, headers: HeaderMap) -> Response {
             let mut st = st.lock().unwrap();
+            st.pulls += 1;
+            if st.policy_down {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
             let inm = headers
                 .get("if-none-match")
                 .and_then(|v| v.to_str().ok())
@@ -60,12 +69,20 @@ impl StubCp {
                 None => StatusCode::NOT_FOUND.into_response(),
             }
         }
+        async fn usage(
+            State(st): State<Arc<Mutex<CpState>>>,
+            Json(body): Json<serde_json::Value>,
+        ) -> StatusCode {
+            st.lock().unwrap().reports.push(body);
+            StatusCode::NO_CONTENT
+        }
         let state = Arc::new(Mutex::new(CpState {
             policy: Some((etag.into(), body.into())),
             ..Default::default()
         }));
         let app = Router::new()
             .route("/v3/edge/:tenant/policy", get(policy))
+            .route("/v3/edge/:tenant/usage", axum::routing::post(usage))
             .with_state(Arc::clone(&state));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -247,6 +264,73 @@ async fn the_first_pull_after_a_restart_sends_the_cached_etag() {
     assert_eq!(first_inm, "\"v1\"");
     assert_eq!(served, 0, "nothing changed, so a 304 and no policy body");
     assert_eq!(status(restarted, "/").await, 401);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn the_heartbeat_says_cache_until_the_control_plane_confirms_the_cached_policy() {
+    let dir = scratch();
+    let cache = dir.join("policy.json").to_string_lossy().into_owned();
+    let up = upstream().await;
+    let cp = StubCp::start("\"v1\"", LOCKED).await;
+    let cfg = managed(up, &cp.url, &cache);
+    let (_, policy, _) = edge(cfg.clone()).await;
+    policy
+        .apply_pushed(Pushed {
+            etag: "\"v1\"".into(),
+            body: LOCKED.into(),
+        })
+        .unwrap();
+
+    // A restart while the control plane cannot serve policy: the edge runs on its cached copy.
+    cp.state.lock().unwrap().policy_down = true;
+    let (restarted, policy, restored) = edge(cfg.clone()).await;
+    let restored = restored.expect("the cached policy");
+    assert_eq!(status(restarted, "/").await, 401);
+    let client = CpClient::from_cfg(&cfg.control_plane).unwrap().unwrap();
+    client.set_cached_policy_etag(&restored.etag);
+    let report = || async {
+        client.report_usage(&UsageDelta::default()).await.unwrap();
+        let st = cp.state.lock().unwrap();
+        let last = st.reports.last().unwrap().clone();
+        (last["policy_source"].clone(), last["policy_etag"].clone())
+    };
+    assert_eq!(report().await, ("cache".into(), "\"v1\"".into()));
+
+    // Pulls fail: still the cached copy, still said so.
+    let (stop, rx) = watch::channel(false);
+    tokio::spawn(poll_loop(
+        Arc::clone(&client),
+        Arc::clone(&policy),
+        Duration::from_millis(50),
+        Some(restored.etag.clone()),
+        rx,
+    ));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while cp.state.lock().unwrap().pulls < 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(report().await.0, "cache");
+
+    // The control plane answers: a 304 for the cached ETag confirms it, and it is reported pushed.
+    cp.state.lock().unwrap().policy_down = false;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while report().await.0 != "pushed" {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("reported pushed after the control plane answered");
+    assert_eq!(report().await.1, "\"v1\"");
+    assert_eq!(
+        cp.state.lock().unwrap().served,
+        0,
+        "confirmed by a 304, not a new body"
+    );
+    drop(stop);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

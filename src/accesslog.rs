@@ -27,7 +27,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PrincipalLogMode {
-    /// As authenticated: `apikey:<id>` (a hash of the key, never the key), the Basic username, the
+    /// As authenticated: `apikey:<name>` (`apikey:<id>`, a hash of the key, for an unnamed key;
+    /// never the key), the Basic username, the
     /// JWT `sub`, the certificate's name. The default: an access log that cannot say who called is
     /// half an access log, and these are identifiers, not credentials.
     #[default]
@@ -46,7 +47,7 @@ impl PrincipalLogMode {
         match self {
             PrincipalLogMode::Full => Some(name.to_string()),
             PrincipalLogMode::Hash => {
-                let digest = ring::digest::digest(&ring::digest::SHA256, name.as_bytes());
+                let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, name.as_bytes());
                 let hex: String = digest.as_ref()[..8]
                     .iter()
                     .map(|b| format!("{b:02x}"))
@@ -56,6 +57,169 @@ impl PrincipalLogMode {
             PrincipalLogMode::Off => None,
         }
     }
+}
+
+/// How the egress listener writes its access line on stdout (`egress.log_format`, I5). Only the
+/// egress listener's records: the reverse proxy's requests have no Squid equivalent (no cache, no
+/// hierarchy, a route rather than a URL fetched for a client), so they stay JSON. The record
+/// shipped by `[log.ship]` is the JSON record in every case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EgressLogFormat {
+    /// The JSON line, as every other listener writes. The default.
+    #[default]
+    Json,
+    /// Squid's native `access.log` line ([`squid_line`]) instead of the JSON one, so a parser
+    /// written for Squid's log reads eggrd's unchanged.
+    Squid,
+    /// Both lines, the JSON one first: for a migration, while both parsers run.
+    Both,
+}
+
+/// One of the stdout lines an egress record can be written as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EgressLine {
+    /// The JSON line.
+    Json,
+    /// Squid's native line ([`squid_line`]).
+    Squid,
+}
+
+impl EgressLogFormat {
+    /// The lines one record is written as, in the order they are written: with `both`, the JSON
+    /// line first, then Squid's.
+    pub fn lines(self) -> &'static [EgressLine] {
+        match self {
+            EgressLogFormat::Json => &[EgressLine::Json],
+            EgressLogFormat::Squid => &[EgressLine::Squid],
+            EgressLogFormat::Both => &[EgressLine::Json, EgressLine::Squid],
+        }
+    }
+}
+
+/// What Squid's line says that the record does not: how the destination was reached, and the
+/// response's type.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SquidHop<'a> {
+    /// Connected through `egress.parent`: the hierarchy is `FIRSTUP_PARENT/<parent address>`.
+    pub via_parent: bool,
+    /// The forwarded response's `Content-Type`; `-` without one.
+    pub content_type: Option<&'a str>,
+}
+
+/// One egress record as Squid's native `access.log` line (`logformat squid`):
+///
+/// ```text
+/// %ts.%03tu %6tr %>a %Ss/%03>Hs %<st %rm %ru %[un %Sh/%<a %mt
+/// 1765280000.123    250 10.0.0.7 TCP_TUNNEL/200 5120 CONNECT example.com:443 - HIER_DIRECT/93.184.215.14 -
+/// ```
+///
+/// Time the record was written, in seconds and milliseconds since the epoch; elapsed
+/// milliseconds (the record's `duration_ms`, right-aligned in six columns); the client; the
+/// result code and status; the bytes sent to the client (a tunnel's bytes down, a forwarded
+/// response's body; `0` for an answer eggrd gave itself, where Squid would count its error page);
+/// the method; the URL (`host:port` for a `CONNECT`, the `http://` URL with nothing after a `?`,
+/// as Squid's `strip_query_terms` writes it, or the listener's own path, cut the same way); the
+/// user, `-` without one;
+/// the hierarchy and the address reached; the response's type.
+///
+/// Result codes, as Squid writes them: `TCP_TUNNEL` for a `CONNECT` that was decided (`/200`
+/// when it opened, the error status when the destination or the parent failed it); `TCP_MISS`
+/// for a forwarded `http://` request, with the origin's status; `TCP_DENIED/403` for a refusal
+/// and `TCP_DENIED/407` for missing credentials; `NONE_NONE` for what the listener answered
+/// without deciding a destination (a malformed request, `405`, the health check, the PAC file,
+/// `max_tunnels`, the managed-mode stops). Hierarchy: `HIER_DIRECT/<address>` when eggrd connected
+/// to the destination, `FIRSTUP_PARENT/<address>` through `egress.parent`, `HIER_NONE/-`
+/// otherwise.
+pub fn squid_line(
+    r: &crate::logship::AccessRecord,
+    hop: SquidHop<'_>,
+    at: std::time::SystemTime,
+) -> String {
+    let since = at.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let egress = r.egress.as_ref();
+    let reason = egress.and_then(|e| e.reason.as_deref());
+    let address = egress.and_then(|e| e.address.as_deref());
+    let connect = r.method == "CONNECT";
+    let forwarded = !connect && r.target.starts_with("http://");
+    let decided = matches!(
+        r.outcome.as_str(),
+        "ok" | "upstream_error" | "upstream_timeout"
+    );
+    let code = match r.outcome.as_str() {
+        "egress_denied" | "unauthorized" => "TCP_DENIED",
+        _ if decided && connect => "TCP_TUNNEL",
+        _ if decided && forwarded => "TCP_MISS",
+        _ => "NONE_NONE",
+    };
+    // An address in the record is the one connected to, except for a `private-address` refusal,
+    // where it is the one refused: no hierarchy then, nor for anything else refused or stopped.
+    let reached = matches!(r.outcome.as_str(), "ok" | "upstream_timeout")
+        && reason.is_none()
+        && (connect || forwarded);
+    let hierarchy = match address.filter(|_| reached) {
+        Some(addr) => {
+            let ip = addr
+                .parse::<std::net::SocketAddr>()
+                .map(|a| a.ip().to_string())
+                .unwrap_or_else(|_| addr.to_string());
+            let tag = if hop.via_parent {
+                "FIRSTUP_PARENT"
+            } else {
+                "HIER_DIRECT"
+            };
+            format!("{tag}/{ip}")
+        }
+        None => "HIER_NONE/-".to_string(),
+    };
+    let url = match egress.and_then(|e| e.destination.as_deref()) {
+        Some(dest) if connect => dest,
+        // Without its query, as Squid's `strip_query_terms` (on by default) writes it: everything
+        // after the first `?`, the `?` kept. The query can carry a credential. The record's
+        // target has none today (`egress::tunnel::Record::new` drops it); this does not rely on it.
+        _ => r
+            .target
+            .find('?')
+            .map_or(r.target.as_str(), |q| &r.target[..=q]),
+    };
+    let user = r.principal.as_deref().unwrap_or("-");
+    format!(
+        "{}.{:03} {:>6} {} {code}/{:03} {} {} {} {} {hierarchy} {}",
+        since.as_secs(),
+        since.subsec_millis(),
+        r.duration_ms,
+        squid_field(&r.client_ip, true),
+        r.status,
+        r.bytes_out.unwrap_or(0),
+        squid_field(&r.method, false),
+        // A URL's `%XX` escapes are its own: kept, as Squid writes `%ru`.
+        squid_field(url, true),
+        squid_field(user, false),
+        squid_field(hop.content_type.unwrap_or("-"), false),
+    )
+}
+
+/// A field of Squid's line, as one token: a byte that would split it or start another line (a
+/// space, a control character) and a byte that is not ASCII are `%XX`, as Squid's `[` modifier
+/// writes them, and so is `%` itself unless `keep_percent` (a URL's escapes). Empty is `-`.
+fn squid_field(s: &str, keep_percent: bool) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+    let plain = |b: u8| b.is_ascii_graphic() && (keep_percent || b != b'%');
+    if s.is_empty() {
+        return Cow::Borrowed("-");
+    }
+    if s.bytes().all(plain) {
+        return Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len() + 8);
+    for b in s.bytes() {
+        if plain(b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    Cow::Owned(out)
 }
 
 /// Longest `User-Agent` the access log keeps, in bytes. The header is the client's to write, so it
@@ -431,6 +595,172 @@ mod tests {
         // A safe default is the whole point: an operator who never reads this config still does not
         // ship credentials to their SIEM.
         assert_eq!(QueryLogMode::default(), QueryLogMode::Redact);
+    }
+}
+
+#[cfg(test)]
+mod squid_tests {
+    use super::*;
+    use crate::logship::{AccessRecord, EgressRecord};
+    use std::time::{Duration, UNIX_EPOCH};
+
+    /// An egress record, as `egress::tunnel::Record` writes it.
+    fn record(method: &str, target: &str, status: u16, outcome: &str) -> AccessRecord {
+        AccessRecord {
+            schema: 2,
+            ts: String::new(),
+            request_id: "r".into(),
+            method: method.into(),
+            target: target.into(),
+            client_ip: "10.0.0.7".into(),
+            status,
+            outcome: outcome.into(),
+            latency_ms: 3,
+            duration_ms: 250,
+            edge_id: String::new(),
+            route: "egress".into(),
+            principal: None,
+            user_agent: None,
+            upstream: None,
+            upstream_ms: None,
+            bytes_in: None,
+            bytes_out: None,
+            tls_version: None,
+            tls_group: None,
+            client_cert: None,
+            egress: Some(EgressRecord {
+                destination: None,
+                address: None,
+                reason: None,
+                end: None,
+            }),
+            proxy: None,
+        }
+    }
+
+    fn at() -> std::time::SystemTime {
+        UNIX_EPOCH + Duration::from_millis(1_765_280_000_123)
+    }
+
+    #[test]
+    fn a_tunnel_is_tcp_tunnel_200_direct_to_the_address_connected_to() {
+        let mut r = record("CONNECT", "example.com:443", 200, "ok");
+        r.bytes_in = Some(900);
+        r.bytes_out = Some(5120);
+        r.principal = Some("agent-research".into());
+        let e = r.egress.as_mut().unwrap();
+        e.destination = Some("example.com:443".into());
+        e.address = Some("93.184.215.14:443".into());
+        e.end = Some("closed".into());
+        assert_eq!(
+            squid_line(&r, SquidHop::default(), at()),
+            "1765280000.123    250 10.0.0.7 TCP_TUNNEL/200 5120 CONNECT example.com:443 \
+             agent-research HIER_DIRECT/93.184.215.14 -"
+        );
+        // Through a parent: the parent's address, as Squid names its first parent.
+        assert!(squid_line(
+            &r,
+            SquidHop {
+                via_parent: true,
+                content_type: None
+            },
+            at()
+        )
+        .contains(" FIRSTUP_PARENT/93.184.215.14 "));
+        // An IPv6 address, without its brackets and port.
+        r.egress.as_mut().unwrap().address = Some("[2001:db8::1]:443".into());
+        assert!(squid_line(&r, SquidHop::default(), at()).contains(" HIER_DIRECT/2001:db8::1 "));
+    }
+
+    #[test]
+    fn a_refusal_is_tcp_denied_403_with_no_hierarchy() {
+        let mut r = record("CONNECT", "internal.example:443", 403, "egress_denied");
+        let e = r.egress.as_mut().unwrap();
+        e.destination = Some("internal.example:443".into());
+        // A private-address refusal records the address refused; it was never connected to.
+        e.address = Some("10.1.2.3:443".into());
+        e.reason = Some("private-address".into());
+        assert_eq!(
+            squid_line(&r, SquidHop::default(), at()),
+            "1765280000.123    250 10.0.0.7 TCP_DENIED/403 0 CONNECT internal.example:443 - \
+             HIER_NONE/- -"
+        );
+        let mut r = record("GET", "http://example.com/", 407, "unauthorized");
+        r.egress.as_mut().unwrap().reason = Some("auth".into());
+        assert!(squid_line(&r, SquidHop::default(), at()).contains(" TCP_DENIED/407 0 GET "));
+    }
+
+    #[test]
+    fn a_forwarded_request_is_tcp_miss_with_the_origins_status_and_type() {
+        let mut r = record("GET", "http://example.com/a%20b", 404, "ok");
+        r.bytes_out = Some(42);
+        let e = r.egress.as_mut().unwrap();
+        e.destination = Some("example.com".into());
+        e.address = Some("93.184.215.14:80".into());
+        assert_eq!(
+            squid_line(
+                &r,
+                SquidHop {
+                    via_parent: false,
+                    content_type: Some("text/html; charset=utf-8"),
+                },
+                at()
+            ),
+            "1765280000.123    250 10.0.0.7 TCP_MISS/404 42 GET http://example.com/a%20b - \
+             HIER_DIRECT/93.184.215.14 text/html;%20charset=utf-8"
+        );
+        // Not reached (the origin could not be connected to): no hierarchy.
+        let mut r = record("GET", "http://example.com/", 502, "upstream_error");
+        r.egress.as_mut().unwrap().destination = Some("example.com".into());
+        assert!(squid_line(&r, SquidHop::default(), at())
+            .contains(" TCP_MISS/502 0 GET http://example.com/ - HIER_NONE/- -"));
+    }
+
+    #[test]
+    fn a_query_is_cut_as_strip_query_terms_cuts_it() {
+        let mut r = record("GET", "http://example.com/a?token=secret&b=1", 200, "ok");
+        r.egress.as_mut().unwrap().destination = Some("example.com".into());
+        let line = squid_line(&r, SquidHop::default(), at());
+        assert!(!line.contains("secret"), "{line}");
+        assert!(!line.contains("b=1"), "{line}");
+        // Squid keeps the `?` itself.
+        assert!(line.contains(" GET http://example.com/a? - "), "{line}");
+        // A path the listener answered itself, too.
+        let r = record("GET", "/proxy.pac?token=secret", 200, "ok");
+        let line = squid_line(&r, SquidHop::default(), at());
+        assert!(!line.contains("secret"), "{line}");
+    }
+
+    #[test]
+    fn both_writes_the_json_line_first() {
+        assert_eq!(EgressLogFormat::Json.lines(), [EgressLine::Json]);
+        assert_eq!(EgressLogFormat::Squid.lines(), [EgressLine::Squid]);
+        assert_eq!(
+            EgressLogFormat::Both.lines(),
+            [EgressLine::Json, EgressLine::Squid]
+        );
+    }
+
+    #[test]
+    fn what_the_listener_answers_itself_is_none_none() {
+        let r = record("GET", "/proxy.pac", 200, "ok");
+        assert!(squid_line(&r, SquidHop::default(), at())
+            .contains(" NONE_NONE/200 0 GET /proxy.pac - HIER_NONE/- -"));
+        let r = record("CONNECT", "example.com:443", 503, "rate_limited");
+        assert!(squid_line(&r, SquidHop::default(), at()).contains(" NONE_NONE/503 "));
+    }
+
+    #[test]
+    fn every_field_is_one_token_and_the_line_is_one_line() {
+        let mut r = record("CONNECT", "example.com:443", 200, "ok");
+        r.principal = Some("ann marie\n%".into());
+        let line = squid_line(&r, SquidHop::default(), at());
+        assert!(line.contains(" ann%20marie%0A%25 "), "{line}");
+        assert!(!line.contains('\n'));
+        assert_eq!(line.split(' ').filter(|f| !f.is_empty()).count(), 10);
+        // A long tunnel pushes the elapsed column wider rather than being cut.
+        r.duration_ms = 12_345_678;
+        assert!(squid_line(&r, SquidHop::default(), at()).starts_with("1765280000.123 12345678 "));
     }
 }
 

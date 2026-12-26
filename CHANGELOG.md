@@ -6,6 +6,790 @@ All notable changes to EdgeGuard are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.8.0-rc.1] — 2026-12-26
+
+The first release candidate for 0.8.0: everything since 0.7.2 (0.7.3's fixes were cut from the
+0.7.2 tag and are in this tree too). The headline is egress mode, `[egress]`: eggrd as a forward
+proxy with a destination allowlist, for workloads whose only way out it is. Beside it: HTTP/2
+over TLS, gRPC to upstreams, post-quantum key exchange on by default, the LLM response cache,
+CRLs from the control plane, `edgeguard check <url>`, and aws-lc-rs in place of ring. Read
+**Changed** before upgrading: some defaults and answers move.
+
+rc.1 is for the field run in the release plan (§2, and §3 I's egress checks): EKS again, the
+managed-mode checks, and egress's client matrix, a chained parent and a rolling restart with
+tunnels open.
+
+### Security
+
+- **`serde_json` 1.0.157** (RUSTSEC-2026-0649, -0650, -0659). Before it, a crafted, deeply nested
+  JSON body could overflow the stack of the thread parsing it and abort the whole process. The
+  CSP report sink (`POST /__edgeguard/csp-report`) reads JSON without authentication, and the LLM
+  proxy reads request bodies as JSON.
+
+### Added
+
+- **An exact-match LLM response cache (0.8 plan F2), `[llm.cache]`, off by default.** A whole
+  `200` answer is kept in memory and given again, without the upstream, to the same caller (the
+  authenticated principal, or the `[[llm.keys]]` virtual key) for the same method, path and JSON
+  body (key order and whitespace aside). A hit spends no tokens and no budget; what it saved is
+  counted in `edgeguard_llm_cache_saved_tokens_total` and `…_saved_microdollars_total`, with
+  `edgeguard_llm_cache_requests_total{result}` and the `edgeguard_llm_cache_entries`/`_bytes`
+  gauges. Answers carry `X-EdgeGuard-Cache: hit` (with `Age`) or `miss`. Streams, non-`200`
+  answers, anonymous requests and reversible DLP masking are never cached, nor an answer the
+  upstream marks `no-store`/`no-cache` or sends with `Vary` or a `Content-Encoding`, nor one the
+  outbound NER model did not finish screening. The vault's provider credential is part of the
+  caller, and expired entries leave memory at the next lookup, write or scrape; a client's
+  `Cache-Control: no-store`/`no-cache` opts a request out. Bounded by `ttl` (1 h), `max_entries`
+  (10,000), `max_bytes` (64 MiB, at most 1 GiB) and `max_entry_bytes` (1 MiB); per replica, and
+  emptied by a reload.
+- **The managed-mode usage report counts `5xx` answers** (`status_5xx`, a subset of `requests` over time):
+  the upstream's own and the edge's (`502`, `504`, a limiter error), since the last report, and
+  carried over with the rest of a refused report. A control plane judges a canary policy on it
+  (0.8 plan P12): with a cohort of edges on a new policy, it compares their `5xx` ratio with the
+  rest of the app's fleet. An older control plane ignores the field.
+- **CRLs from the control plane (0.8 plan P14, the edge half).** In managed mode, an edge that
+  verifies client certificates (`[tls.client_auth]`, or `[trusted_client_cert_header]` with
+  `ca_path`) pulls its tenant's CRLs on `poll_interval` (`GET /v3/edge/{tenant}/crls`, conditional
+  on its ETag) and uses them beside `crl_paths`, with no restart and nothing to configure. A CA
+  revokes a certificate once and every edge applies it. CRLs only: CAs stay in each edge's own
+  `ca_path`, since a pushed CA could vouch for anyone. A bad set is refused whole, and a control
+  plane without the endpoint (`404`) leaves the edge as it was. With `cache_path` the set is kept
+  as `<cache_path>.crls` (rewritten each poll until a failed write succeeds) and restored at
+  startup. Pushed CRLs are reported as
+  `crl="control-plane:<id>"`.
+
+- **DLP detectors for Southeast Asian ID numbers** (`[llm.dlp] national_ids`, opt-in), each
+  reported under its own category:
+  - `my_mykad`: Malaysia MyKad (`YYMMDD-PB-NNNN`), the birth date and place-of-birth code checked;
+  - `sg_nric`: Singapore NRIC/FIN, the S, T, F or G check letter checked;
+  - `id_nik`: Indonesia NIK, the province, regency, district, birth date and serial checked.
+
+  A bare 12-digit MyKad, every NIK (card numbers share its shape) and an M-series FIN (its check
+  letter is not checked) count only after a word such as `IC`, `NIK`, `KTP` or `FIN` in the 40
+  bytes before. A NIK that also passes Luhn is reported as `id_nik`, not `credit_card`. They run
+  on the stream too: a span held back for the next frame keeps its context window with it. An
+  unknown name fails the load even with DLP off.
+
+- **NER metrics** (`--features ner`): `edgeguard_llm_dlp_ner_scans_total{outcome}` (`ok`,
+  `timeout`, `error`), the `edgeguard_llm_dlp_ner_seconds` histogram,
+  `edgeguard_llm_dlp_ner_windows_total` and `edgeguard_llm_dlp_ner_truncated_total`.
+
+- **`edgeguard-ner` 0.2.0**: `NerConfig::max_windows`, and `NerEngine::try_scan`, which returns the
+  error and how many tokens and windows a scan took. The README no longer says a GLiNER export
+  works: span-based models take different inputs.
+
+- **gRPC to upstreams (C2, landed ahead of its 0.9 slot).** `[[upstreams]] protocol = "http2"` speaks HTTP/2 to
+  the prefix's targets: h2c with prior knowledge to `http://`, `h2` by ALPN to `https://` (a
+  target that does not agree to `h2` is a failed connection, never sent an HTTP/2 preface). The
+  client's `te: trailers` is passed on, and answers keep their trailers, so `grpc-status` reaches
+  the client. A gRPC answer (`application/grpc`) streams as it arrives, as SSE does, so a
+  server-streaming call's messages are not held until it ends, and pass byte for byte: DLP
+  reports what it finds in one, or in its request, but does not rewrite either (`redact`, `stream_redact` and reversible
+  masking leave gRPC alone; `block` still holds the answer to scan it whole). Each target's
+  connection is pinged only if the new `validation.upstream_http2_keepalive` asks (off by default:
+  gRPC servers close connections pinged more often than they allow). `health_check.type = "grpc"`
+  asks `grpc.health.v1.Health/Check` for `health_check.service` and takes a target that answers
+  anything but `SERVING` out of rotation. `tests/grpc.rs` runs a unary and a server-streaming call
+  end to end, over h2c and TLS, and a target going `NOT_SERVING` and back. The default stays
+  `"http1"`.
+- **Buffered answers keep their trailers.** An answer read whole before it is sent (the default
+  when `stream_responses` is off) lost any trailers its upstream sent; they now follow its body
+  to the client: an HTTP/1.1 one gets the answer chunked, with a `Trailer` header naming them. An
+  answer DLP withholds keeps none of them.
+
+- **PROXY v2 TLVs in the access log (E5, landed ahead of its 0.9 slot).** With
+  `server.proxy_protocol`, a trusted balancer's v2 header is read past its addresses: `PP2_TYPE_SSL`
+  (a TLS-terminating balancer's word on how the client connected, whether it presented a
+  certificate, whether that verified, and its common name) and AWS's VPC endpoint id (an NLB
+  behind PrivateLink). They are attached to each of the connection's requests as an extension
+  and logged as the access record's new `proxy` object (`proxy_*` on stdout); the common name
+  follows `log.principal`. Adding the key is not a schema bump. The tests parse an NLB-layout
+  header byte for byte and HAProxy's SSL TLV, and read the record back through the listener.
+- **Egress mode: client compatibility, tested (0.8, I2).**
+  - `tests/egress_compat.rs` holds the listener to Squid 6.13's answers, recorded once and kept
+    in the file: a `CONNECT`'s `200`, an HTTP/1.0 `CONNECT`, `403`, `407` with its challenge
+    and the retry on the same connection, `502`, and `Proxy-Connection` dropped. The
+    differences kept are listed there (a 1.0 client is answered in 1.0, Squid says 1.1; `502`
+    where Squid says `503`; no `X-Forwarded-For`).
+  - `deploy/reference/egress/matrix/`: curl, git, pip, npm, `go mod download`, Java 21's
+    `HttpClient`, Python `requests`, Node `undici`'s `ProxyAgent` and Chromium through
+    Playwright, each in its own container on an internal network, each reaching a listed local
+    origin over HTTPS (a CA made each run) and refused on an unlisted one in under 5 s.
+    `matrix.sh` prints the table; a manual CI job (`eggrd-egress-matrix`, `workflow_dispatch`
+    only) runs it.
+  - The matrix runs each client once per pass, each through an eggrd of its own: `auth`
+    (`egress.auth = "basic"`, I3: curl, git and pip with credentials in the proxy URL, Chromium
+    in Playwright's proxy settings; `407` without them and with a wrong password) and `chained`
+    (I4: every client through eggrd with Squid 6.13 as `egress.parent`, Squid's access log
+    checked for listed destinations only, and Squid's refusal of a `CONNECT` seen as
+    `parent-refused`). An
+    IPv6 pass (`IPV6=1`, `compose.ipv6.yaml`; the CI job's `ipv6` input) is written but has not
+    run yet. `PASSES` picks passes.
+  - CONFIG.md lists each client's proxy setting and CA setting, and how curl, git, pip and
+    Chromium take credentials; DEPLOYMENT.md says that `NO_PROXY` is each client's own, so
+    eggrd should be the network's only way out, and that in the release image (musl) a listed
+    name the resolver answers `SERVFAIL` for is `502` only after twice resolv.conf's `timeout`.
+- **Egress mode: moving from Squid (0.8, I5).**
+  - `edgeguard egress import <squid.conf> [--partial] [-o FILE]` writes the `[egress]` section
+    a Squid config maps to. It reads `acl` (`src`, `dst`, `dstdomain`, `port`, `proxy_auth`,
+    `method CONNECT`, values from a quoted file), `http_access` in order, `http_port`, `include`
+    (relative to the including file; a cycle or more than 16 levels is an error), `auth_param
+    basic` and `access_log`. Every line it cannot map (`url_regex`, `dstdom_regex`, `ssl_bump`,
+    `time`, `external_acl_type`, `deny_info`, delay pools, a `cache_peer`, anything unknown) is
+    listed with its file and line, and fails the import (exit 1, nothing written) unless
+    `--partial` is given. Squid's `.example.com` is eggrd's `.example.com`, unchanged.
+  - The ordered `http_access` list is reduced to an allow-list: each allow rule, minus the deny
+    rules before it, where a deny rule that cuts into exactly one of client, user, method,
+    destination and port narrows that one. Rules that do not reduce are refused with the
+    reason, never written: a deny that overlaps an allow in two dimensions, a list minus a name
+    under one of its entries, a last deny that does not match every request (Squid would allow
+    the rest), different clients for different destinations, or credentials asked by some rules
+    only. A deny of internal addresses only (`to_localhost`) is left to `public_only`. What
+    narrows is noted (plain `http://` beyond what `CONNECT` reached, port sets over 64 ports);
+    the output never allows what the Squid config refused, `--partial` included. Lines are read
+    as Squid reads them (a `#` line never continues, nor ends a continued directive); a rule uses
+    each ACL's final definition, `acl` lines below it included; inside `if`/`else`/`endif`,
+    `--partial` drops an allow and keeps a deny. `include` takes several files and glob patterns,
+    read in Squid's order (sorted); one that cannot be expanded or read is an error, with
+    `--partial` too. `dst all` is every destination; `proxy_auth -i` is not carried (eggrd
+    matches user names exactly); Squid 7's predefined `CONNECT` is known. Credentials in an
+    option (`cache_peer ... login=user:password`) are shown as `<redacted>`. Where Squid allowed
+    `CONNECT` but not plain `http://`, the entry is written `connect_only = true`.
+  - `[[egress.allow]] connect_only = true`: the entry admits `CONNECT` only; a forwarded
+    `http://` request that only such entries list is refused `403` with the new reason `method`
+    (also a value of `edgeguard_egress_requests_total`'s `reason`).
+  - `egress.log_format = "squid"` (or `"both"`): the egress listener's stdout line in Squid's
+    native format, `time elapsed client code/status bytes method URL user hierarchy/peer type`,
+    with `TCP_TUNNEL/200`, `TCP_MISS/<status>`, `TCP_DENIED/403` or `/407`, `NONE_NONE` for the
+    listener's own answers, and `HIER_DIRECT`, `FIRSTUP_PARENT` or `HIER_NONE/-`. The reverse
+    proxy's lines and the record `[log.ship]` sends stay JSON. Checked by hand against the
+    Logstash `SQUID3` grok pattern (Vector 0.43.1); not run in CI. The URL keeps nothing after a
+    `?`, as Squid's `strip_query_terms`; with `"both"` the JSON line comes first.
+  - `egress.pac = true` serves a proxy auto-config file at `/proxy.pac` and `/wpad.dat` on the
+    egress listener, to the clients `sources` admits: listed hosts to `PROXY <egress.pac_proxy>`
+    (required: the host:port clients reach eggrd at), the rest to `egress.pac_otherwise`
+    (`DIRECT` by default). `*` leaves one-label names (`localhost`, `intranet`) to the fallback
+    unless an entry names them. Every string is an escaped JavaScript literal. Off by default, as
+    it publishes the list. In managed mode it gets the `503` `no-policy` stop until the first
+    policy arrives; over quota it is still served.
+  - `docs/EGRESS-MIGRATION.md`: Squid, tinyproxy, nginx with a forward-proxy module and Envoy's
+    dynamic forward proxy, each to `[egress]`, with what does not carry over.
+- **Egress mode: operations parity (0.8, I6).** Metrics for the egress listener, counted once
+  per request or tunnel as its access record is written (a tunnel when it closes):
+  - `edgeguard_egress_requests_total{outcome,reason}`, `reason` being `X-Eggrd-Egress`'s fixed
+    vocabulary (`none` without one), so the series stay bounded; `ok`/`none` is always written,
+    the other pairs once they occur.
+  - `edgeguard_egress_tunnels_open` (gauge): tunnels and forwarded `http://` exchanges open now,
+    what `egress.max_tunnels` bounds.
+  - `edgeguard_egress_bytes_total{direction="up"|"down"}`, as the record's `bytes_in` and
+    `bytes_out`.
+  - Per destination, `edgeguard_egress_destination_requests_total{destination}` and
+    `edgeguard_egress_destination_bytes_total{destination,direction}`. A destination takes a
+    series once eggrd reached it: a name the list allows, including any name under a wildcard
+    entry, that a tunnel opened to or that answered a forwarded request. A refused name, or one
+    that did not resolve or could not be connected to, takes none. The cap bounds them:
+    `metrics.consumer_series_max` destinations, then `_over_cap`; `0` turns them off. The label
+    is the destination as the list matched it (`Example.COM.:443` is `example.com:443`). It says
+    where the workloads go, so `doctor` warns when `[egress]` is on with these series and
+    `/__edgeguard/metrics` is on the public port with no `server.ops_token`.
+  - An egress row on the reference monitoring dashboard (`edgeguard-07-listeners`): requests by
+    outcome, refusals by reason, tunnels open, bytes each way.
+  - `deploy/reference/egress/`: a compose stack (a workload whose only route is eggrd, a listed
+    origin and an unlisted one, all local) and a `smoke.sh` that checks `CONNECT` and
+    absolute-form `http://` through, each refusal's reason (an unlisted name or port, a listed
+    name resolving to a private address or to `169.254.169.254`), no way around the proxy, and
+    the new series.
+  - The Helm chart's `examples/networkpolicy-egress-only-way-out.yaml`: a NetworkPolicy for the
+    workloads' namespace that allows DNS and eggrd's egress port only, so the proxy is their
+    only way out. An example to edit and apply; the chart never installs it. The chart's CI
+    validates it with kubeconform.
+- **The `hybrid-pools` reference leaves through eggrd (0.8, I7).** Its egress proxy, a Squid
+  stand-in until now, is a second eggrd in egress mode, in Squid's place on the network: the
+  edge's ACME orders (and a control plane, were one added) go out through it, the edge's
+  `[outbound] proxy` unchanged. Its `[egress]` section is what `edgeguard egress import` wrote
+  from the old `squid.conf`, with nothing unmapped, reviewed and changed by hand in two places:
+  a `cidr` entry for the test CA's one private address (eggrd refuses a name that resolves to
+  one, where Squid connected; the imported `/0` entries open no private address), and `sources`
+  narrowed from all of RFC 1918 to the edge's network. A sidecar carries the proxy's
+  healthcheck, and the edge waits for it. `smoke.sh` checks what it checked before, and also
+  that a server on the edge's network is refused (`private-address`, where Squid allowed it), a
+  client off it is refused (`source`), the proxy's public listener is a dead end (`405`), and
+  the ACME files are `0600`. It needs `EGGRD_IMAGE` (an image built from the tree) until 0.8 is
+  released; the edge runs that image too. The old `squid.conf` stays as the importer's test
+  fixture, no longer run.
+
+- **Egress mode (experimental, in progress for 0.8): a forward proxy for the traffic workloads
+  send out.** `[egress]`, off by default, runs a listener of its own (`listen`, default
+  `127.0.0.1:3128`) for `HTTPS_PROXY`. A `CONNECT host:port` is tunnelled only to a destination
+  `allow` lists, on a listed port: names as `server.allowed_hosts` matches them
+  (`example.com`, `*.example.com`), a new `.example.com` for a domain and every name under it,
+  `*`, and `cidr` ranges, each with its own `ports` or the default `[443, 80]`.
+  - A name is resolved once. With `public_only` (on by default) every address must be public or
+    listed by a `cidr` entry (a `/0` opens no private address), and the connection goes to an
+    address that was checked: a name cannot be re-pointed at `169.254.169.254` or an internal
+    host between the check and the connect. That holds only without `egress.parent` (below):
+    a parent resolves the name again itself.
+  - A refusal is `403` with `X-Eggrd-Egress: source | not-listed | port | private-address |
+    parent-refused` and a
+    one-line body, counted under a new `egress_denied` outcome. An unreachable destination is
+    `502`, a full proxy (`max_tunnels`) `503`.
+  - Tunnels close after `idle_timeout` (5 min) without a byte or at `max_tunnel_life` (12 h);
+    `connect_timeout` (10 s) bounds resolving and connecting.
+  - Without `sources`, only loopback clients may use it, and `doctor` errors on a non-loopback
+    `listen` with no `sources` or with `0.0.0.0/0` in them (an open proxy); it warns on `*` or a
+    `/0` in `allow` and on `public_only = false`, and says what a listed private range opens.
+  - One access record per request or tunnel, with a new `egress` object (destination, address
+    connected to, reason, how the tunnel ended) and the tunnel's bytes each way.
+  - Plain `http://` goes through the same listener as an absolute-form request
+    (`HTTP_PROXY=http://<listen>`): the same checks decide on the URL's host and port (`80` by
+    default), never on `Host`, and the request is re-sent by hyper as origin-form HTTP/1.1 on a
+    new connection to a checked address, with `Host` set to the URL's authority, hop-by-hop
+    headers (`Connection` and what it names, `Proxy-Connection`, `Proxy-Authenticate`,
+    `Proxy-Authorization`, `Keep-Alive`, `TE`, `Trailer`, `Transfer-Encoding`, `Upgrade`) removed
+    both ways and `Via: 1.1 eggrd` added both ways. The response streams back under
+    `idle_timeout`, counted from the last byte either way (an upload that keeps coming is not
+    cut), and `max_tunnel_life`, kept even for a client that stops reading; no response head in
+    time is `504`. Userinfo in the URL, a port that is not 1 to 65535 (`:65536`, `:abc`: never
+    read as port 80), HTTP/2, and ambiguous framing (two `Content-Length`s that differ or a list,
+    `Transfer-Encoding` other than `chunked`, two `Host`s, obs-fold) are `400` before anything is
+    resolved; a request with both `Content-Length` and `Transfer-Encoding` is read as chunked
+    and its connection closed after the answer. Property tests send generated request lines to the listener and check that
+    nothing reaches a destination that is not listed.
+  - A tunnel is bytes: the WAF, DLP and response hardening do not apply inside it, nor to a
+    forwarded `http://` exchange. The PAC file and Squid's log format are still to come. On
+    shutdown the listener stops accepting with the public port, and every request on it, open
+    tunnels and forwarded exchanges included, is waited for until `drain_timeout` after
+    accepting stopped (the public port's bound). What is still in flight then is cut and counted
+    in a log line: a tunnel closes, a forwarded response ends, and a request still resolving,
+    connecting or waiting on a parent's answer drops its upstream and is answered `503` with
+    `X-Eggrd-Egress: shutdown`; every such record says `end: "shutdown"`, and the listener waits
+    up to 2 s more for them to be written. A request that starts after the drain ends at once,
+    the same way. `[log.ship]` now stops only after the listeners have drained, and the
+    process waits up to 10 s for its last flush, so the drain's records are shipped rather than
+    dropped (and counted as queue-full).
+  - A parent proxy: `egress.parent = "http://[user:pass@]host:port"` (or `https://`) chains the
+    listener to a corporate proxy. eggrd decides first, every check unchanged, then dials the
+    parent instead of the destination, by name: `CONNECT` with the authority as the client gave
+    it, absolute-form `http://` forwarded as absolute-form (re-serialised by hyper, one request
+    per connection). The URL's credentials become the parent's `Proxy-Authorization`; the
+    client's is never sent on. With `public_only` the name is still resolved and checked first,
+    but the parent is sent the name and resolves it again, so against a rebinding answer the
+    check is advisory: the parent's own resolver and policy are what keep it off internal
+    addresses. Without `public_only` the name is left to the parent. An `http://` parent with
+    credentials on a non-loopback host is warned about at load and by `doctor` (they cross in
+    the clear, readable by anyone on the path: use an `https://` parent or a protected link). An
+    `https://` parent is verified with `[outbound]`'s trust (`extra_ca_path`) and shown
+    `[outbound]`'s client certificate; `doctor` and the startup log list it among `[outbound]`'s
+    users, and `doctor` lints that certificate for expiry. Every parent, `http://` or `https://`,
+    is dialled directly, never through `[outbound]`'s `proxy`. The parent's refusal (any final
+    non-`2xx` to `CONNECT`, a `407` to a forwarded request) is `403` `parent-refused`;
+    informational `1xx` heads before its answer to `CONNECT` are skipped, and a `101` is a
+    failure. A parent that cannot be reached, answers `CONNECT` with `101`, or takes a forwarded
+    request and fails or closes before answering (not retried) is `502`
+    `X-Eggrd-Egress: parent-unreachable`. The URL is checked at load and redacted wherever it is
+    logged; the check that the parent is not this listener compares addresses as written and
+    resolves no name, so it is partial.
+  - A config reload applies to new requests only: an open tunnel keeps the list it was decided
+    on, even when the reload removes its destination (now tested).
+  - In managed mode the listener stops when the reverse proxy stops: before any control-plane
+    policy under `boot_without_policy = "refuse"`, `503` with `Retry-After: 5` and
+    `X-Eggrd-Egress: no-policy` (`no_policy`); under an enforced over-quota verdict, `429` with
+    the verdict's `Retry-After` and `X-Eggrd-Egress: over-quota` (`over_quota`), checked after
+    `sources`. Nothing is resolved or dialled while stopped; a tunnel already open is not cut.
+    `[egress]` stays edge-local, and standalone mode is unchanged. So the edge cannot lock
+    itself out, the control-plane client's proxy (its own or `[outbound]`'s) may not be the
+    egress listener in managed mode: refused at load.
+  - Who is asking: `egress.auth = "basic"` asks every request `sources` admits for
+    `Proxy-Authorization: Basic`, checked against `[auth]`'s users (argon2 through the same
+    cache as the reverse proxy's Basic auth, in hashing slots of the egress listener's own, so
+    a flood on one port never makes the other answer `auth_busy`; a flood of wrong passwords
+    gets `503` with `Retry-After: 1`, `auth_busy`) or, as the password of the user `key`, one
+    of `auth.api_keys`, compared in constant time. Missing, malformed, sent twice or wrong is
+    `407` with `Proxy-Authenticate: Basic realm="eggrd"` and `X-Eggrd-Egress: auth`
+    (`unauthorized`). Workloads put the credentials in the proxy URL
+    (`http://user:pass@eggrd:3128`); the header is never forwarded.
+  - `[[egress.principal]]` (`name`, `allow`) gives a caller, a user or a key's `apikey:<id>`
+    (the raw principal, matched exactly), a list of its own that replaces `allow` for it. The
+    access record's `principal` names the caller, as `log.principal` says; never a password or
+    a key.
+  - `auth` never widens who may connect: without `sources` the listener admits loopback only,
+    as without `auth`; other addresses are listed in `sources` (`["0.0.0.0/0", "::/0"]` for
+    any). With `auth`, loading refuses an empty `auth.api_keys` entry, a user named
+    `apikey:...` and a user or principal name with spaces around it. `doctor`: the open-proxy
+    error is every address in `sources` with `auth = "none"`, and with `auth` it is a warning
+    (the credentials are the only gate); it also warns when `[auth]` has no one to sign in,
+    when a principal names no one or a rotated key, when keys have no entry while others do,
+    when `log.principal` is not `full` with principals set, and when a user is named `key`;
+    principal lists get the default list's destination warnings; the users' values are
+    checked for the egress listener too.
+  - `auth.mode = "apikey"`: an empty or blank `auth.api_keys` entry is refused at load. Before,
+    a request with an empty `X-API-Key:` (or `Authorization: Bearer `) matched it.
+- **Egress mode in the Helm chart (experimental).** In `deploy/helm/eggrd`, `egress.enabled`
+  (default `false`) writes the `[egress]` table from values (`sources`, `auth`, `allow`,
+  `ports`, `publicOnly`, `parent`, `maxTunnels` and the timeouts).
+  - It adds the egress container port and a ClusterIP Service of its own, `<fullname>-egress`
+    (never a port on the public Service, which is often a `LoadBalancer`), and a `preStop`
+    sleep (`egress.preStopSeconds`, 5 s, the kubelet's sleep action: Kubernetes 1.30 or later).
+  - `terminationGracePeriodSeconds` becomes the preStop sleep + `drain_delay` +
+    `drain_timeout` + 2 s (the tunnels' cut grace) + 10 s (the shipper's last flush) + 5 s
+    (managed mode's last usage report, added whatever `config` holds) + the margin: 57 s by
+    default.
+  - `egress.sources` is required (the chart has no pod network to default to). With
+    `auth: none`, a source with a prefix length of 0 however spelled, or shorter than `/8`
+    (IPv4) or `/16` (IPv6), is refused; the chart checks each entry alone, so this catches
+    slips rather than proving the list is not open.
+  - Also refused: a parent URL with credentials in its authority (it would land in the
+    ConfigMap), a `config` that opens `[egress]`, malformed `allow` entries, mistyped values
+    (`sources` not a list, `publicOnly` not a boolean, a bare number for a duration, a Service
+    port outside 1-65535), and `networkPolicy.enabled` without `egress.networkPolicyFrom`, the
+    peers the chart's NetworkPolicy then admits to the egress port.
+  - `ci/egress.yaml` (two replicas) is rendered, checked and run through `doctor` in the
+    chart's CI; `tests/k3s-egress.sh` (local, not CI) shows a download in flight finishing
+    intact through `kubectl rollout restart` on k3s, and new connections landing on the new
+    pods.
+- **Post-quantum key exchange, on by default.** Every TLS connection the edge accepts or makes
+  offers the hybrid **X25519MLKEM768** (X25519 + ML-KEM-768) ahead of X25519, P-256 and P-384, so
+  traffic recorded today cannot be decrypted later by a quantum computer ("harvest now, decrypt
+  later"). Current browsers, curl and OpenSSL 3.5+ get it (measured: OpenSSL 3.5 and curl 8.14
+  negotiate `X25519MLKEM768` with the listener); every other client and server negotiates X25519
+  as before, with no extra round trip.
+  - `[tls] post_quantum = "prefer" | "off"` for the listener; `[upstream_tls] post_quantum` for
+    upstreams and every other server the edge calls (control plane, `[log.ship]`, OTLP, JWKS,
+    ACME, the alert webhook, Redis over `rediss://`), overridable per `[[upstream_tls.targets]]`
+    entry. Both default to `"prefer"`; `"off"` is 0.7's classical list. An unknown value fails
+    at load, naming the key. Read at startup. `edgeguard doctor` notes each `"off"`.
+  - `edgeguard_tls_handshake_groups_total{listener,group}` counts successful handshakes by the
+    group negotiated, and the access log and `[log.ship]` records carry `tls_group` beside
+    `tls_version` (a new key; record `schema` stays 2).
+  - The cost, measured on x86_64 static musl release builds: the binary is **+12.8%**
+    (19.9 → 22.5 MB), the image **23.2 → 25.9 MB**, and a clean release build **about 13 s
+    longer** (aws-lc-sys's build script, 24 s); no new build tools. When the edge is the client,
+    its ClientHello grows from 242 to 1,466 bytes. 988 tests passed unchanged on the switch.
+    See OPERATIONS.md, "Post-quantum key exchange", for when to turn it off.
+
+- **`edgeguard check <url>`: grade what a running site serves, from outside.** The certificate
+  (trusted by the public web PKI, names the host, days to expiry), the TLS version, the redirect
+  from plain HTTP and none back to it, HSTS, the CSP and whether it blocks inline script,
+  framing, MIME sniffing, the Referrer-Policy, the Permissions-Policy, version banners, cookies'
+  `Secure` and `HttpOnly`, and whether CORS hands credentials to any origin. Seventeen checks,
+  each with a stable ID (`EG-EXT-001`…) naming the hardening item that fixes it, a score and a
+  letter grade; a certificate a browser would refuse on any hop of the redirect chain is an `F`.
+  Passive: one visit's requests and nothing more, response bodies never read, cookie values never
+  in the report. A URL's query (which can carry a token) is sent only over HTTPS whose
+  certificate verified, never over plain HTTP, and never shown in the report. `--json` prints
+  the report (`version` 1); `--fail-on high|medium|low|info|never` sets the exit code (`1` at or
+  above it, default `high`; `2` for a URL that cannot be checked); `--public-only` refuses a host
+  that resolves to a non-public address before connecting, and every redirect hop is resolved and
+  checked again. The engine is the library module `edgeguard::frontdoor`, with a resolver hook
+  for callers that need their own egress rules.
+- **One-time-code endpoints in the hardening checklist (EG-HARD-125).** Separate route limits for
+  sending a code (`5/hour`, for what SMS pumping costs) and checking one (`10/min`, for guessing),
+  and what only the app or the SMS provider can do (per number, per country). The checklist's
+  block is the one `tests/otp_routes.rs` enforces. 78 items now.
+- **A reference deployment behind Cloudflare** (`deploy/reference/cloudflare/`): the edge believes
+  `X-Forwarded-For` only from Cloudflare's ranges *and* only over a connection presenting your own
+  Authenticated Origin Pulls certificate (`[tls.client_auth] mode = "required"`), so a request to
+  the origin's address that did not come through your zone fails the handshake.
+  `update-ranges.sh` keeps the ranges current from Cloudflare's published lists, refuses a fetch
+  that is not a list of valid CIDRs or a config without exactly one marker pair, and keeps the
+  file's owner, group and mode across its atomic replace; `--check` exits `1` on drift. It runs on
+  GNU and BusyBox userlands alike (Alpine included), and its tests run in CI on both. Run behind a
+  real Cloudflare zone (Full (strict), Origin CA, origin pulls with our own certificate) with an
+  origin open to the internet; `smoke.sh` runs the same checks with nginx standing in for
+  Cloudflare.
+- **Which TLS versions clients use, and how often the edge handshakes with an upstream.**
+  `edgeguard_tls_handshake_versions_total{listener,version}` counts successful handshakes by the
+  version negotiated (`TLSv1.2`, `TLSv1.3`): the clients to move before TLS 1.2 is turned off.
+  `edgeguard_upstream_tls_handshakes_total{upstream,kind}` counts the TLS handshakes the edge
+  completes to each `https://` upstream, `full` or `resumed`: one per connection the pool opens,
+  so against the upstream's requests it says how well connections are reused (a health check on
+  another port or host is not counted). Both have panels on the API usage dashboard.
+- **Monitoring bundle 1.9.0: an LLM dashboard and alerts.** `edgeguard-llm.json` shows LLM
+  requests by result, tokens, spend by model and team, time to first token and per output token,
+  budgets, the key vault, DLP, and provider errors; none of the `edgeguard_llm_*` series had a
+  panel before. A new `edgeguard-llm` alert group, each alert with promtool tests:
+  `EdgeGuardLlmBudgetNearlySpent` (90%), `EdgeGuardLlmBudgetBlocking`,
+  `EdgeGuardLlmBudgetReconcileFailing`, `EdgeGuardLlmTimeToFirstTokenSlow` (p95 over 5s) and
+  `EdgeGuardLlmUnpricedModel`. Provider errors are the existing upstream alerts.
+- **`auth.jwt.require`: claims a token must carry.** A verified JWT without them (`{ scope =
+  "api:write" }`, `{ "realm_access.roles" = "admin" }`; every value listed, a `scope`/`scp` string
+  read as its space-separated list, a dotted name as a nested claim) is refused `403` with
+  `WWW-Authenticate: Bearer error="insufficient_scope"` and the scope wanted, counted as its own
+  outcome, `insufficient_scope`, and as `blocked` in managed mode. An invalid token is still a
+  `401`.
+- **DNS-01 through Route 53.** `tls.acme.dns.provider = "route53"` publishes the
+  `_acme-challenge` TXT record in a Route 53 hosted zone (`zone_id`), signed with AWS Signature
+  Version 4, and answers the CA once Route 53 reports the change `INSYNC`. A wildcard and its
+  base name, proven at the same name, are kept as two values of one record set, then removed.
+  Credentials are found where the AWS SDKs look: `AWS_ACCESS_KEY_ID` and
+  `AWS_SECRET_ACCESS_KEY` (with `AWS_SESSION_TOKEN`), an EKS service account's role (IRSA,
+  exchanged at STS), or the container endpoint (EKS Pod Identity, ECS); temporary ones are kept
+  until five minutes before they expire, and the log names the source. The IAM principal needs
+  `route53:ChangeResourceRecordSets` and `route53:ListResourceRecordSets` on the zone and
+  `route53:GetChange`. Not read: an EC2
+  instance profile or `AWS_PROFILE`. Several edges ordering the same names (a wildcard and its
+  base name each) keep each other's values: each reads the record set before writing it, and
+  reads its value back once the change is in sync, merging it in again if another write dropped
+  it. `tls.acme.dns.api_base` now defaults to empty, the provider's own API (it was Cloudflare's
+  URL, which empty still means for it).
+- **`server.trusted_forwarder_names`: believe `X-Forwarded-For` from a balancer by its
+  certificate.** For a balancer on a network whose addresses others share, where
+  `trusted_forwarders` cannot tell it apart: the headers are believed on a connection whose TLS
+  client certificate, verified by `[tls.client_auth]`, has one of these names (exact, or a prefix
+  ending in `*`, as `trusted_proxy_names`). With `trusted_forwarders` too, both must match.
+  Startup refuses it without `[tls.client_auth]` on, a bare `*`, or without
+  `trust_forwarded_for`; `doctor` counts it as listing the proxies. The Helm chart takes it as
+  `forwarding.trustedForwarderNames`.
+- **Connectors (experimental): publish an app that takes no inbound connections.**
+  `edgeguard connect` runs next to the app and dials out to the edge's new `[connect]` port over
+  TLS with a client certificate. The edge sends `connector://<name>` upstreams back down that
+  connection as HTTP/2, with the roles swapped. See `docs/CONNECT.md`.
+  - The edge accepts only certificates from `connect.ca_path`, and names each by
+    `[[connect.connectors]] allowed` (URI, DNS and email names, then the common name). The
+    connector checks the edge's certificate. Both speak ALPN `eggrd-connect/1` and nothing else.
+  - Both sides ping every 20 s. The connector dials again after any drop, backing off from 1 s to
+    30 s, and a new connection replaces the last. Every dial is a full TLS handshake: the connect
+    port resumes no session, since a resumed one is not checked again, and would let a connector
+    whose certificate has expired back in.
+  - With no connector connected, a request fails as a refused connection does: `502`, or a pool's
+    next target. A pool's connector target is back in rotation when its connector connects again,
+    without waiting out `eject_for`. `/ready` follows the connector.
+  - Not in 0.8: WebSocket upgrades through a connector, an `https://` app behind one,
+    `health_check` on a pool with a connector target, and enrolment (issuing connectors their
+    certificates), which is the control plane's. Experimental: run the edge and its connectors at
+    the same release.
+- **A Helm chart for the edge** (`deploy/helm/eggrd`; the only chart before was the control
+  plane's). It writes `edgeguard.toml`'s `[server]` and `[tls]` from its values, so the
+  Deployment's ports, probes and grace period and the config cannot disagree; the rest of the
+  config is TOML in `config`.
+  - The admin listener on its own port, probed there, with a ClusterIP Service of its own and
+    never on the public one.
+  - `terminationGracePeriodSeconds` from the drain (`drain_delay` + `drain_timeout` + a margin),
+    rolls that add a pod before removing one, and a PodDisruptionBudget.
+  - `server.trusted_forwarders` required with `X-Forwarded-For`, and trusted subnets with PROXY
+    protocol: the chart refuses either without them.
+  - A `restricted` pod on high ports, the Service mapping 443 and 80 to them, and
+    `tls.redirect_to_port` set to the Service's port.
+  - Values for an AWS NLB with PROXY protocol and an ALB in append mode (`examples/`).
+  - CI renders it four ways and checks each refusal, validates every document with kubeconform,
+    and runs `edgeguard doctor` on every rendered config (`scripts/helm-chart-check.sh`).
+- **`tls.redirect_to_port`: the port the HTTP→HTTPS redirect sends visitors to.** The redirect
+  listener wrote `server.port` into `Location`, so an edge on 8443 behind a Service or balancer on
+  443 sent plaintext visitors to `https://host:8443/`, a port nothing outside reaches (the
+  Kubernetes reference listened on 443 inside the pod to avoid it). `0` (default) is
+  `server.port`, as before; `443` sends them to `https://host/`. `doctor` notes a redirect to a
+  port other than 443 while it is unset.
+- **HTTP/2 over TLS.** The TLS listener offers `h2` before `http/1.1` in ALPN, and serves
+  whichever the client picks (the accept loop already told them apart for h2c). An h2 client's
+  cookies are joined and its `:authority` is the request's host, as on h2c; upstreams are still
+  spoken to over HTTP/1.1. A WebSocket stays on HTTP/1.1, which a browser asks for when it opens
+  one, since there is no extended CONNECT. `tls.http2 = false` offers `http/1.1` only, as before.
+
+- **`auth.forward_principal`: tell the app who called.** Set to a header name
+  (`"X-EdgeGuard-Principal"`), it carries the principal the access log records on each
+  authenticated request: `apikey:<id>` (never the key), the Basic user, the JWT `sub`, or the
+  client certificate's name, on proxied requests and WebSocket handshakes alike. Off by default.
+  - A client's own copy never reaches the app, and `X-EdgeGuard-Principal` is dropped from every
+    request whether or not forwarding is on, so an app that believes it cannot be fooled by a
+    client after forwarding is switched off.
+  - Bytes a header cannot carry (a UTF-8 `sub`, a space) and `%` are percent-encoded.
+  - A header the edge sets, strips or authenticates by is refused at startup.
+
+- **Every rate limit's `429` says when to come back.** `Retry-After` is the whole seconds, rounded
+  up, until the limit would admit the request: for the per-IP, per-route and per-key limits, on the
+  local limiter and the shared store alike (the Redis script now returns the wait instead of a
+  bare refusal). An LLM budget's `429`, and a cost budget's `402`, carry the seconds until the
+  budget's window turns over. The `RateLimit-*` headers of the IETF draft are not sent: the draft
+  has changed shape between versions, and `Retry-After` is what clients act on.
+
+- **`server.ops_token`: a bearer token for the ops data endpoints.** With one set (from
+  `EDGEGUARD_OPS_TOKEN` or `_FILE`), `/__edgeguard/metrics`, `/tls` and `/upstreams` answer `401`
+  without `Authorization: Bearer <token>`, on whichever listener serves them (the public port, or
+  the admin listener with `admin_port` set).
+  Health, readiness and the CSP report sink stay open. Off by default; hot-reloads.
+  - With `admin_port = 0`, no token and authentication on, the edge logs at startup that these
+    endpoints answer anyone (its metrics name the consumers it authenticates), and `doctor` warns.
+    `doctor` also warns on a token under 16 characters.
+  - DEPLOYMENT.md's new "Keep the ops endpoints private" section gives the three ways to close them.
+
+- **Prebuilt static Linux binaries on each release.** `x86_64-unknown-linux-musl` and
+  `aarch64-unknown-linux-musl`, as `eggrd-<version>-<triple>.tar.gz` (the binary, `LICENSE` and
+  the reference `edgeguard.toml`), each with a `.sha256` and a Sigstore bundle: six files.
+  - The binary is the file the image ships: each build leg exports it from the same build (the
+    Dockerfile's new `binary` stage), then refuses it unless it is static and reports the
+    release's version.
+  - Signed keyless by the release workflow, so there is no key to hold, and verified with
+    `cosign verify-blob` in the release job before anything is attached. The README shows the
+    check.
+- **Monitoring bundle 1.8.0: per-route SLOs, and the 0.7 listener series on the dashboard.**
+  - Recording rules (group `edgeguard-slo`) for each route's 5xx share and share of responses
+    over 0.5s, over 5m, 30m, 1h and 6h. They are the SLIs a control plane's SLO engine can read.
+    A route with no errors records `0`, not nothing.
+  - Two objectives as rules of their own: `edgeguard:slo_objective:availability` (`0.999`) and
+    `edgeguard:slo_objective:latency` (`0.99`). Change one number and every alert follows.
+  - Multi-window, multi-burn-rate alerts on each: a fast burn (14.4 times the budget over 1h and
+    5m, critical) and a slow one (6 times over 6h and 30m, warning). None fires below 0.1 req/s
+    (about 360 requests an hour), so one 5xx on a quiet route does not page.
+  - `EdgeGuardTlsHandshakeFailureRatio` moved into the bundle from the reference monitoring setup,
+    with its tests.
+  - The API usage dashboard gains two rows:
+    - requests in flight, the TLS handshake failure ratio, connections closed before a
+      ClientHello, and requests in flight to each pool target;
+    - each route's 30-day error budget left and its burn rate against the alerts' thresholds.
+  - promtool unit tests cover the fast and the slow burn of both, the traffic floor, and the
+    `0` a route with no errors records.
+
+- **`server.allowed_hosts`: the names this edge serves.** Any other name gets `421 Misdirected
+  Request` (outcome `misdirected`) before the WAF, authentication or a rate limiter spends anything
+  on it: a scanner addressing the edge by its IP, a forged `Host`, an HTTP/2 `:authority` for
+  another site.
+  - The name checked is the one the upstream gets as `X-Forwarded-Host`, from 0.7.1's one host per
+    request, so HTTP/2 and absolute-form targets are covered.
+  - Matching ignores the port, one trailing dot and case.
+  - `*.example.com` covers exactly one more label.
+  - An address is served only when listed.
+  - `/__edgeguard/*` is not checked.
+  - The redirect listener uses the list when `tls.redirect_hosts` is empty.
+  - An entry with a scheme, a path or a port fails startup.
+  - `doctor` warns on a certificate or redirect name the list leaves out, and points at a WAF rule
+    on the Host line that the list replaces.
+- **Managed mode: the heartbeat says where the edge's policy came from.** The usage report
+  carries `policy_source`:
+  - `pushed`: pulled from the control plane, or the cached copy once the control plane has
+    answered for it (a `304` for its ETag confirms it).
+  - `cache`: restored from `control_plane.cache_path` at startup, and the control plane has not
+    answered since.
+  - `local`: no control-plane policy.
+
+  The ETag alone could not tell a confirmed policy from the copy an edge restarted on while the
+  control plane was unreachable. A control plane that predates the field ignores it.
+- **Managed mode: the usage report says who the requests were for.** `consumers` lists each
+  consumer's requests since the last report, busiest first, named as
+  `edgeguard_consumer_requests_total` names them: the principal, `_anon` for requests with none
+  (those refused before authentication included), `_over_cap` past `metrics.consumer_series_max`.
+  - They add up to the report's `requests`. Both are now counted at the same point in the
+    pipeline, after the response, where the consumer is known.
+  - A report the control plane refuses puts each consumer's share back for the next one, as it
+    already did the totals.
+  - Bounded by the cap: 10,000 keys in one interval give at most the cap plus two entries.
+  - `consumer_series_max = 0` leaves it out. A control plane that predates the field ignores it.
+
+### Changed
+
+- **A connector's connection ends when its certificate does** (`[connect]`, experimental). The edge
+  checked a connector's certificate only at the handshake, so an open connection went on serving
+  after it expired. The edge now checks it again every 10 s: once it is no longer good, the
+  connection gets no new requests, those in flight have 30 s to finish, and it is closed. **Before
+  upgrading**, check that no connector is running on an expired certificate, since it would stop
+  serving: `openssl x509 -noout -enddate -in <certificate>`. From this release the edge also logs
+  `expires_in_days` when a connector connects, for the first certificate in its chain to expire.
+
+- **A PROXY v2 header whose TLVs run past its end is refused** as `invalid`, rather than served
+  with them skipped: a trusted balancer does not send one, and a header that is not what it says
+  is not believed for the client's address either. A balancer that sent such headers before
+  0.8 was believed; its connections are now closed.
+- **An API key can have a name, and an unnamed key's id no longer depends on the Rust
+  version.** A key's principal (`apikey:<...>`) is what the access log, the metrics' consumer
+  series, managed mode's usage reports (`consumers`), the per-key rate limit and an
+  `[[egress.principal]]` list know the caller by.
+  - `auth.api_keys` entries may be `{ name = "ci-runner", key = "sk_..." }`: the principal is
+    `apikey:ci-runner`, the same when the key is rotated. Bare strings are still accepted.
+    From the environment, `EDGEGUARD_NAMED_API_KEYS` takes `name=key` entries,
+    comma-separated, split at the first `=` (`EDGEGUARD_API_KEYS` stays bare keys only: a key
+    may itself hold `=`, as base64 padding does).
+  - A name is 1 to 64 of `A-Z a-z 0-9 . _ -`, and not 16 lowercase hex digits (the shape of a
+    bare key's id, reserved for those). Loading refuses an invalid name, a name used twice, an
+    entry repeated, and one key under two names. These errors, and those for a malformed
+    `EDGEGUARD_NAMED_API_KEYS` entry, give the entry's place and the rule, never its text (a
+    bare key pasted there would otherwise be printed as a "name").
+  - **A one-time change of consumer ids for existing deployments.** An unnamed key's id was a
+    `DefaultHasher` value, which a Rust toolchain upgrade could change without notice. It is
+    now the first 8 bytes of the key's SHA-256, in hex: stable across versions, but a new
+    value once, on this upgrade. Usage reports, consumer series and access logs show unnamed
+    keys under new ids from then on. Name your keys, and name the lists by those names, so
+    consumer ids and principal lists stay stable.
+    - **eggrd now refuses to start (and a hot reload is refused, keeping the running config;
+      the two agree, on a managed edge too) while an `[[egress.principal]]` entry names an `apikey:<x>` that no configured key has as
+      its name or id**, as an entry written with an old id does: it would apply to no one, and
+      its key would get `egress.allow`, perhaps more than its list. Update such entries: the
+      error lists every configured key's principal by index (`auth.api_keys[0] =
+      apikey:ci-runner, auth.api_keys[1] = apikey:b2817799acd7f333`), never the key, so the new
+      ids can be read from it; name the key or change the entry. A bare key's new id is also
+      `printf %s "$KEY" | sha256sum | cut -c1-16`.
+    - During a rolling upgrade, old and new replicas that share one Redis limiter count a bare
+      key under two ids, so its `ratelimit.per_key` budget is in effect doubled while both
+      versions serve. Naming the key does not help mid-rollout (the old replicas still use the
+      old id); finishing the rollout ends it.
+  - `doctor` warns of each unnamed key where keys are used (`auth.mode = "apikey"` or
+    `egress.auth = "basic"`). An `apikey:<x>` list that names no key is no longer a `doctor`
+    warning: loading refuses it, and `doctor` reports it as the config's build error.
+  - **Managed mode: a pushed credential never takes a local principal list.** A policy's
+    `[auth]` replaces the edge's keys and users, and `[egress]` is never pushed, so every
+    `[[egress.principal]]` list is the edge's own and now binds only to the edge's own
+    credentials. Without this, a pushed key named like a local one (`ci-runner`) would take the
+    local `apikey:ci-runner` list without the local key's secret (with ids derived from the key,
+    binding needed the secret), and a pushed Basic user `alice` would take the local `alice`
+    list (as it could before this release). While a pushed `[auth]` is in force, every pushed
+    credential gets `egress.allow`; the load-time refusal above applies to the local `[auth]`
+    only, so a policy that revokes a key is never refused for it. The local file is still
+    judged on its own: a restart builds it alone before the cached policy goes on top, and a
+    hot reload under a pushed `[auth]` now checks its key lists alone too, so reload and restart
+    agree. A file with an orphaned `apikey:` list is refused by both, never taken on a reload
+    only for the next start to refuse it (which would leave the edge down for as long as the
+    control plane is).
+  - **Upgrade and rollback in managed mode.** An older eggrd cannot read a policy whose
+    `auth.api_keys` holds a `{ name, key }` table: a running old edge refuses that policy and
+    keeps serving its current one, and after a restart it ignores the cached copy, so with
+    `boot_without_policy = "refuse"` it stops proxying and with `"local"` it serves under its
+    local file. Do not push named keys until every edge runs this version, and take them out of
+    the policy before rolling an edge back.
+- **Egress mode: a tunnel's `200` reads `HTTP/1.1 200 Connection established`**, as Squid's
+  does, no longer `HTTP/1.1 200 OK`. A script that matched the old reason phrase must match the
+  new one, or the status code alone.
+
+- **aws-lc-rs is the crypto library, in place of ring.** rustls, tokio-rustls, instant-acme and
+  rcgen use its provider, reqwest takes the process default (`-no-provider`), and the direct
+  digest/HMAC/random uses moved to its ring-compatible API. `jsonwebtoken` 9 → 10 with its
+  `aws_lc_rs` backend, so ring is no longer compiled at all and there is still exactly one rustls
+  provider. Library users: `edgeguard::tls::init_crypto()` (or `init_crypto_for`) must run before
+  building a `reqwest::Client` of your own (or build it from `edgeguard::tls::reqwest_builder()`,
+  which does), as reqwest has no provider without it; the binary does this itself.
+
+- **Tracing joins the caller's trace properly.** A trace from an instrumented caller through the
+  edge to an instrumented app is now one trace, with a span for each upstream attempt.
+  - **The caller's sampled flag decides** whether the edge records a request
+    (`tracing.follow_parent`, new, on by default: OpenTelemetry's default, parent-based
+    sampling). `tracing.sample_rate` now decides only for requests that arrive without a valid
+    `traceparent`. Before, the rate decided for every request: a trace the caller sampled lost the
+    edge's span to it, and one the caller did not sample could be recorded and passed on as
+    sampled. Where callers sample more than the edge did, more spans are sent; `follow_parent =
+    false` keeps the old behaviour.
+  - **`tracestate` is passed on** when the edge continues the caller's trace, as the W3C spec
+    asks of every participant; it was dropped whenever `traceparent` was rewritten. One that
+    arrives without a valid `traceparent`, so with a trace the edge starts, is dropped.
+  - **One CLIENT span per upstream attempt**, under the request's SERVER span, with the HTTP
+    client semantic conventions (`server.address`, `server.port`, `url.full` with the query
+    redacted as the access log's is, `http.response.status_code`, `error.type` for a `4xx`, a
+    `5xx` or no answer, and `http.request.resend_count` on a retry). The app is told the attempt
+    that reached it in `traceparent`, so its span hangs under that attempt. A request the first
+    target refused and the second answered has two. A span ends when the response's headers
+    arrive.
+  - A WebSocket handshake is traced like any request; it carried no trace context before.
+  - A `traceparent` with flags or a version that are not hex, uppercase hex in any field, version
+    `ff`, or a version `00` with a fifth field is not one: the edge starts a fresh trace, as for any
+    malformed one.
+
+### Fixed
+
+- **Of several CRLs from one CA for one scope, the newest is used.** WebPKI checks a certificate
+  against the first CRL authoritative for it (same issuer, and an issuing distribution point that
+  covers it) and ignores the rest, so with two `crl_paths` files from one CA (or, now, a file and a
+  pushed CRL) a revocation in the later one was not applied, and a stale earlier one kept
+  `EdgeGuardCrlStale` firing. A CA's CRLs for one scope are now reduced to the one issued last
+  (`thisUpdate`), and only that one is reported. Partitions with different scopes are all kept.
+
+- **An edge the control plane refuses no longer orders certificates on its own budget.** When the
+  fleet ACME lease request came back `401` or `403`, eggrd treated it like an outage and ordered
+  under its local budget. The control plane returns those for a revoked or wrong edge credential,
+  or when the edge's app requires a client certificate it did not present. The local budget cannot
+  see the CA allowance the fleet shares, so a shut-out edge could spend it uncounted. Now a `401` or
+  `403` that the control plane marks as its own (the `x-edgeguard-denial: edge` response header,
+  sent by control plane 0.3.0 and later) and that carries its JSON error shape defers the order:
+  the current certificate keeps serving, and the log names the new `refused` source. The same codes
+  from anything in front of the plane, such as a WAF, a gateway's HTML page or an auth proxy's own
+  `{"error": …}` answer, carry no marker and still count as an outage. On a renewal,
+  `/__edgeguard/tls` shows the reason. At startup with no certificate on disk, eggrd refuses to
+  start and names the credential to check. The next renewal check asks again, so fixing the
+  credential restores issuance. Outages still fall back to the local budget as before: no answer,
+  a timeout, a `5xx`, the plane's `429` throttle, or an unmarked `401`/`403`. Against a control
+  plane older than 0.3.0, which does not mark its refusals, nothing changes. **Behaviour change:**
+  with control plane 0.3.0 or later, an edge with a bad `[control_plane] edge_token` and no
+  certificate on disk now refuses to start instead of ordering one.
+
+- **The DLP NER model reads the whole message, not the first 256 tokens of the body** (`--features
+  ner`). It was given the raw request or response body cut at `max_seq_len` tokens: in a chat
+  request those are JSON keys, the model name and the system prompt, so the user's latest message,
+  which comes last, was never read for names, addresses or organizations. Now:
+  - A JSON body is read as its string values (message text), without keys, identifier values
+    (`model`, `role`, `id`, …) or inline `data:` images; spans map back to the body through
+    escapes such as `\u00e9` and `\n`, so redaction keeps the JSON valid. Other bodies are read
+    whole.
+  - Text longer than `max_seq_len` tokens is read in overlapping windows (a quarter overlap), up to
+    `[llm.dlp.ner] max_windows` (default 8); past it the last windows are read and the scan is
+    counted as truncated. Truncation or padding set in the model's `tokenizer.json` is turned off;
+    a model exported with a fixed sequence length gets each window padded to it instead.
+  - A body that is not exactly one JSON object or array (`[Draft] Alice …`, text after the JSON)
+    is read whole. An entity the model reads across two values is redacted in both, and `mask`
+    keeps the last four decoded characters (`Smit\u0068` keeps `mith`).
+
+- **The NER model no longer runs on a request thread.** A buffered scan runs it on the blocking
+  pool, at most `max_concurrent` at once (default one per CPU, shared across a reload that keeps
+  the limit) and waits for it at most `timeout_ms` (default 1000), time waiting for a slot
+  included. The deadline stops the wait, not a run already started: that run keeps its slot until
+  it ends, so later scans can time out behind it. A model that does not finish adds no findings,
+  or, with `on_unavailable = "block"`, blocks the payload as block mode does (`403` inbound,
+  response withheld). The telemetry content capture uses the same path, and under `block` leaves
+  the content out of the span; the budget is settled before the response is captured.
+
+- **A streamed request body is scanned without the NER model**, as streamed responses always were;
+  it ran the model on each chunk on the request thread.
+
+- **In managed mode, `doctor` and the startup log count a JWKS URL the control plane pushes.** The
+  policy replaces `[auth]`, `jwks_url` included, but the JWKS client reaches that URL with this
+  file's keys (`[auth.jwt]`'s, and so `[outbound]`'s). Both read only this file, so unless it set
+  an `https://` `jwks_url` they did not count that client among `[outbound]`'s users. `doctor`
+  also missed the certificate it presents when no other client did: `[auth.jwt]`'s own, or
+  `[outbound]`'s when the control plane's client has one of its own. They now list it as
+  `auth.jwt if the control plane pushes a jwks_url (…)`, with the keys it takes for an
+  `https://` URL, and `doctor` lints its certificate.
+
+- **A URL written `HTTPS://` is https everywhere.** A scheme is case-insensitive and the clients
+  lowercase it, so such a URL was already dialled over TLS, but some checks compared the text with
+  `https://` and took it for plain http:
+  - A section on `HTTPS://` (`log.ship`, `tracing`, `metrics.otlp`, `auth.jwt`, `alerts`, …) had
+    its own `ca_path` or client certificate refused at load ("is not https://"), and did not take
+    `[outbound]`'s CA and certificate, so a private-CA endpoint failed verification; `doctor` and
+    the startup log did not list it among `[outbound]`'s users.
+  - `tls.acme.directory_url = "HTTPS://…"` was refused at load.
+  - `server.upstream = "HTTPS://…"` (or `HTTP://…`) made `/__edgeguard/ready` answer `503` on
+    every probe: the upstream's address could not be read from it.
+  - An `HTTPS://` pool target whose health check goes to another port or host was checked with
+    the TLS settings of where the check dials, not its own, so a target on a private CA could be
+    marked down; `doctor` also failed to warn about an `[[upstream_tls.targets]]` entry for that
+    check address, which is never used.
+
+- **A restart during a control-plane partition no longer loses the usage served since it began.**
+  A refused usage report was put back in memory only, so the course's Day 3 drill (a WAN cut, a
+  restart, then healing) billed none of the requests served before the restart.
+  - With `control_plane.cache_path` set, the unsent usage is kept in `<cache_path>.usage`
+    (`0600`): after each refused report, and at shutdown before the last attempt.
+  - The next run reads it back and reports it with its first delta. The file is removed once a
+    report is accepted.
+  - It is one record, superseded by each write, so a long partition does not grow it.
+  - A spool written for another control plane or tenant is ignored.
+  - The process now waits up to 5 s at exit for that last report.
+- **Requests answered while a graceful stop drains are in the last usage report.** The reporter
+  stopped on the signal, so its last report went out before the drain: everything answered
+  during it (up to `server.drain_timeout`) was counted after and never reported. It now stops
+  once the public listener has drained, with the wrapped app. A report already on its way gets
+  2 s to be answered, so a plane that took it does not see its usage again in the last report;
+  one still unanswered after that is abandoned and its usage kept on disk with the rest (with
+  `cache_path`), so a cut network cannot hold it past the 5 s the process waits.
+- **Every request outcome has its own series.** `edgeguard_requests_total` counted `ip_denied`,
+  `cors_preflight` and `ws_upgrade` as `outcome="other"`, so a spike of `[access]` denials did not
+  show on the dashboards; each now has its own label, as on the access log, and the `other` series
+  is gone (nothing is counted under it). The outcomes are a type (`metrics::Outcome`), so one
+  without a series cannot be written. In managed mode an `ip_denied` request now counts in the
+  usage report's `blocked`, with the other requests the edge denied by policy.
+- **A CIDR's prefix length is digits only.** `10.0.0.0/+8` and `0.0.0.0/+0` were read as `/8`
+  and `/0` (Rust's integer parse takes a leading `+`), so `0.0.0.0/+0` in `egress.sources` was
+  every address while neither a reader nor the Helm chart's open-proxy guard saw a `/0`. Any
+  prefix that is not ASCII digits (`/+8`, `/-8`, `/ 8`, `/`) is now refused at load, on every
+  config key that takes a CIDR: `[access]` `allow` and `deny`, `egress.sources` and `allow`,
+  `server.trusted_forwarders`, `server.proxy_protocol_trusted` and
+  `trusted_client_cert_header.trusted_proxies`. Leading zeros (`/08`) are still read.
+
+
 ## [0.7.3] — 2026-12-07
 
 A security and fix release on 0.7.2. The ACME account key was written readable by other users on
@@ -2636,7 +3420,8 @@ unchanged). Ships the v0–v2.5 feature set below.
 - Added an optional `validation.max_response_body` cap so a huge upstream response can't
   OOM the proxy.
 
-[Unreleased]: https://github.com/lucheeseng827/eggrd/compare/v0.7.3...HEAD
+[Unreleased]: https://github.com/lucheeseng827/eggrd/compare/v0.8.0-rc.1...HEAD
+[0.8.0-rc.1]: https://github.com/lucheeseng827/eggrd/compare/v0.7.3...v0.8.0-rc.1
 [0.7.3]: https://github.com/lucheeseng827/eggrd/compare/v0.7.2...v0.7.3
 [0.7.2]: https://github.com/lucheeseng827/eggrd/compare/v0.7.1...v0.7.2
 [0.7.1]: https://github.com/lucheeseng827/eggrd/compare/v0.7.0...v0.7.1

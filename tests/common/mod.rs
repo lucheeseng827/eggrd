@@ -5,6 +5,7 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -90,6 +91,20 @@ impl Ca {
         params.not_before = now - time::Duration::days(30);
         params.not_after = now + time::Duration::days(days);
         self.sign(params, name, ExtendedKeyUsagePurpose::ClientAuth, None)
+    }
+
+    /// [`Ca::client_with`], good for `secs`, and the time from which it no longer is. That is up to
+    /// a second more than `secs`: a certificate's times are whole seconds, and it is good through
+    /// the last one.
+    pub fn client_for_secs(&self, sans: Vec<SanType>, cn: &str, secs: u32) -> (Leaf, Instant) {
+        let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.subject_alt_names = sans;
+        let now = time::OffsetDateTime::now_utc();
+        params.not_before = now - time::Duration::days(1);
+        params.not_after = now + time::Duration::seconds(secs.into());
+        let gone = Instant::now() + Duration::from_secs(u64::from(secs) + 1);
+        let leaf = self.sign(params, cn, ExtendedKeyUsagePurpose::ClientAuth, None);
+        (leaf, gone)
     }
 
     /// A CRL from this CA revoking the certificates with these serials.

@@ -1,0 +1,11 @@
+# Chromium through Playwright for the matrix: Microsoft's image carries the browsers for
+# Playwright 1.56.1 but not the playwright package, nor certutil (libnss3-tools) to put a CA in
+# Chromium's NSS database. Built by matrix.sh, with the network (Ubuntu's mirror and the npm
+# registry); the matrix runs without one.
+FROM mcr.microsoft.com/playwright:v1.56.1-noble
+RUN apt-get update && apt-get install -y --no-install-recommends libnss3-tools \
+ && rm -rf /var/lib/apt/lists/*
+WORKDIR /opt/pw
+ENV PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1
+RUN npm install --no-audit --no-fund --no-update-notifier playwright@1.56.1
+ENV NODE_PATH=/opt/pw/node_modules

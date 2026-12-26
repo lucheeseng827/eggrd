@@ -69,12 +69,13 @@ its last byte does). Requests to the admin listener and the CSP sink leave no re
 | `duration_ms` | Time until the record was written (a stream's last byte) | Long downloads and streams: exfiltration volume over time. |
 | `edge_id` | The edge that served it (shipped records only) | Which replica, which host to take evidence from. |
 | `route` | The matched route's label (`default`, a `[[upstreams]]` prefix, a `[[ratelimit.routes]]` name) | Which backend and which limit applied. |
-| `principal` | The authenticated identity as `log.principal` records it: `apikey:<16 hex>` (a hash of the key), the Basic user, the JWT `sub`, the certificate's name; or `sha256:<16 hex>` with `principal = "hash"` | Whose credential was used, from which addresses, for what. |
+| `principal` | The authenticated identity as `log.principal` records it: `apikey:<name>` for a named key, `apikey:<16 hex>` (a hash of the key) for a bare one, the Basic user, the JWT `sub`, the certificate's name; or `sha256:<16 hex>` with `principal = "hash"` | Whose credential was used, from which addresses, for what. |
 | `user_agent` | Up to 256 bytes | Tooling fingerprints (`zgrab`, `python-requests`, `okhttp` in a stuffing run). Client-chosen. |
 | `upstream` | `scheme://host:port` it was forwarded to (no userinfo); `null` when the edge answered | Which target served it: the compromised-upstream playbook starts here. |
 | `upstream_ms` | Time from sending upstream to its response headers | Upstream-side slowness versus edge-side. |
 | `bytes_in`, `bytes_out` | Request and response bytes, headers included | Data volume per principal or address. |
 | `tls_version` | `TLSv1.3` / `TLSv1.2` when eggrd terminated TLS | Downgrade attempts; which hop terminated TLS. |
+| `tls_group` | `X25519MLKEM768` (post-quantum) / `X25519` / `secp256r1` / `secp384r1` when eggrd terminated TLS (0.8) | Which clients still get a classical key exchange (`tls.post_quantum`). |
 | `client_cert` | The verified client certificate's first name (`[tls.client_auth]` or a trusted forwarded header) | Which machine identity. |
 
 **Outcomes** (`outcome` in the record; the label on `edgeguard_requests_total`):
@@ -84,8 +85,9 @@ its last byte does). Requests to the admin listener and the CSP sink leave no re
 | `ok` | the app's | Forwarded and answered, including the app's own 4xx and 5xx |
 | `rate_limited` | 429 | Per-IP, per-route or per-key limit (`edgeguard_ratelimit_hits_total{scope}`) |
 | `forbidden` | 403 | A WAF rule in block mode (also an inbound DLP block or an LLM model refusal) |
-| `ip_denied` | 403 | `[access]` deny, or not in `[access] allow`. **Counted as `other` in `edgeguard_requests_total` in 0.7** |
-| `unauthorized` | 401 | The `[auth]` gate failed, including a duplicated credential header |
+| `ip_denied` | 403 | `[access]` deny, or not in `[access] allow`. **Counted as `other` in `edgeguard_requests_total` in 0.7**; its own series from 0.8.0 |
+| `unauthorized` | 401, 407 | The `[auth]` gate failed, including a duplicated credential header; on the `[egress]` listener (0.8, `egress.auth = "basic"`), `407`: `Proxy-Authorization` missing, unusable, sent twice or wrong (`egress.reason` `auth`, no principal recorded) |
+| `insufficient_scope` | 403 | 0.8.0 and later: a verified JWT without a claim `auth.jwt.require` asks for |
 | `method_not_allowed` | 405 | Not in `validation.allow_methods` |
 | `payload_too_large` / `header_too_large` | 413 / 431 | Over `max_body` / `max_header_bytes` |
 | `not_found` | 404 | An unknown `/__edgeguard/*` path (the ops endpoints on the public port with `admin_port` set) |
@@ -93,8 +95,9 @@ its last byte does). Requests to the admin listener and the CSP sink leave no re
 | `upstream_error`, `bad_gateway`, `upstream_body_error`, `upstream_body_too_large` | 502 | The edge could not get an answer |
 | `upstream_timeout` | 504 | `upstream_timeout` elapsed |
 | `limiter_error` | 503 | The Redis limiter failed closed |
-| `no_policy`, `over_quota` | 503, 429 | Managed mode only |
-| `cors_preflight`, `ws_upgrade` | 204, 101 | Answered preflight; WebSocket tunnel (counted as `other` in the metric) |
+| `no_policy`, `over_quota` | 503, 429 | Managed mode only, on the public port and (0.8) the `[egress]` listener alike: no control-plane policy yet under `boot_without_policy = "refuse"`, or an enforced over-quota verdict. On the egress listener the record's `egress.reason` is `no-policy` or `over-quota`. Also `no_policy` on the egress listener once a reload has turned egress mode off (no reason) |
+| `cors_preflight`, `ws_upgrade` | 204, 101 | Answered preflight; WebSocket tunnel (counted as `other` in the metric in 0.7) |
+| `egress_denied` | 403 | 0.8, `[egress]` listener only: a destination egress mode refuses; the record's `egress.reason` says why (`source`, `not-listed`, `port`, `private-address`) and `egress.destination` where to |
 
 ### Events
 
@@ -140,7 +143,7 @@ restart** (they survive a hot reload), so take a copy early.
 
 | Metric | Labels | Use |
 |---|---|---|
-| `edgeguard_requests_total` | `outcome` (as above; `ip_denied`, `cors_preflight`, `ws_upgrade` count as `other`) | Refusals by kind over time. |
+| `edgeguard_requests_total` | `outcome` (as above; in 0.7, `ip_denied`, `cors_preflight`, `ws_upgrade` count as `other`) | Refusals by kind over time. |
 | `edgeguard_route_requests_total` | `route`, `method`, `status_class` | The app's own 5xx per route (the outcome stays `ok`). |
 | `edgeguard_waf_hits_total` | `rule` = the class (`sqli`, `xss`, `path_traversal`, `custom`); report and block both count | WAF pressure. Per-rule detail is only in the log. |
 | `edgeguard_ratelimit_hits_total` | `scope` (`ip`, `route`, `key`) | Which limit is doing the work. |
@@ -173,7 +176,7 @@ restart** (they survive a hot reload), so take a copy early.
   design.
 - **Headers and bodies** are never logged, `Authorization` and `Cookie` included. Only the
   `User-Agent` (256 bytes) is.
-- **API keys** appear only as `apikey:<16 hex>` (a hash), never the key. Basic passwords never.
+- **API keys** appear only as `apikey:<name>` or `apikey:<16 hex>` (a hash), never the key. Basic passwords never.
 - **Principals** can be hashed (`log.principal = "hash"`) or dropped (`"off"`); per-consumer metric
   series are capped by `metrics.consumer_series_max` (`0` turns them off).
 - **CSP report bodies** are not logged above DEBUG.
@@ -337,8 +340,10 @@ enabled = true
 endpoint = "http://otel-collector:4318/v1/metrics"
 interval_secs = 30
 ```
-With `[tracing]` on, eggrd writes a `traceparent` for the upstream request (a sampled one); with
-it off, a client's `traceparent` passes through to the app unchanged. eggrd always sends
+With `[tracing]` on, eggrd writes a `traceparent` for each upstream attempt of a request it
+records, naming that attempt's span; a request it does not record (the caller said not sampled,
+or the rate left it out) and every request with tracing off pass the client's `traceparent` and
+`tracestate` to the app unchanged. eggrd always sends
 `X-Request-Id`. So `x-request-id` is the join key between eggrd and the app in every setup, and
 `traceparent` only when tracing is on.
 

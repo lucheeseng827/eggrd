@@ -103,13 +103,12 @@ async fn acme_stub(dir: &Dir, ca: &Ca) -> Stub {
     let store =
         edgeguard::certstore::CertStore::load(&cert, &key, edgeguard::certstore::CertSource::File)
             .unwrap();
-    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_no_client_auth()
-    .with_cert_resolver(store);
+    let mut config =
+        rustls::ServerConfig::builder_with_provider(Arc::new(edgeguard::tls::provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_cert_resolver(store);
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     let (stop, rx) = watch::channel(false);
     tokio::spawn(edgeguard::serve::serve(

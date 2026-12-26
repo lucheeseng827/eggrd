@@ -32,6 +32,15 @@ forwarded_hops = 1
 # (doctor warns; from 0.9 it fails startup). With a list, forwarded_hops = "auto" takes the
 # rightmost entry outside it, for a chain whose length varies.
 trusted_forwarders = []
+# Or as well: the proxies' names, read from the TLS client certificate they present and verified by
+# [tls.client_auth] (which must be on), for a balancer on a network whose addresses others share:
+# e.g. ["spiffe://prod.example/ns/ingress/*"]. With trusted_forwarders too, both must match.
+trusted_forwarder_names = []
+# The names this edge serves. Any other (a scanner using the IP, a forged Host, an HTTP/2
+# :authority for another site) is answered 421 before the WAF, auth and rate limits; the port,
+# one trailing dot and case are ignored, "*.example.com" covers one more label, and an IP is
+# served only when listed. /__edgeguard/* is not checked. Empty = every name.
+allowed_hosts = []
 # Public/private split (optional). When admin_port is non-zero, EdgeGuard serves the internal
 # ops endpoints (/__edgeguard/health, /ready, /metrics) on a SECOND, plain-HTTP listener at
 # admin_addr:admin_port instead of the public port — so metrics/health aren't exposed publicly.
@@ -39,6 +48,10 @@ trusted_forwarders = []
 # health check at admin_port when enabled, and keep it on a trusted network (it has no auth).
 admin_port = 0            # 0 = keep internal endpoints on the public port (default)
 admin_addr = "127.0.0.1"  # loopback (same-host scraper); "0.0.0.0" for a private interface
+# Or keep them on the public port behind a bearer token: /__edgeguard/metrics, /tls and /upstreams
+# then answer 401 without "Authorization: Bearer <token>" (health, ready and the CSP sink stay
+# open). Set it from EDGEGUARD_OPS_TOKEN (or _FILE), not here. "" = no token.
+ops_token = ""
 # Connection hygiene, on every listener. A connection must send a complete request head within
 # header_read_timeout — a new one that sends nothing, a slow one, or a keep-alive connection idle
 # between requests — or it is closed. "0" disables it (don't, on a public port).
@@ -95,6 +108,7 @@ proxy_protocol_trusted = []   # the balancer's subnets, e.g. ["10.0.0.0/20"]
 # eject_for = "30s"        # × ejections in a row, up to eject_for_max
 # eject_for_max = "5m"     # and back to eject_for after this long without another ejection
 # eject_after_5xx = 5      # 5xx answers in a row that take a target out (never the last); 0 = off
+# protocol = "http1"       # or "http2" to the targets (h2c / ALPN h2), which gRPC needs
 # [upstreams.health_check]
 # path = "/healthz"        # 2xx/3xx passes; empty = no active checks
 # interval = "5s"
@@ -109,6 +123,8 @@ proxy_protocol_trusted = []   # the balancer's subnets, e.g. ["10.0.0.0/20"]
 # port = 8081              # check each target's management port instead; 0 = its own
 # scheme = "http"          # and over this scheme, e.g. a TLS app's plain-HTTP management port
 # type = "http"            # or "tcp": only connect to each target (no path, no expect_*, method, headers)
+#                          # or "grpc": grpc.health.v1.Health/Check, SERVING passes (protocol = "http2")
+# service = ""             # with type = "grpc": the service asked about; empty = the whole server
 
 # --- TLS to https:// upstreams (optional; works with no settings) ---
 # An https:// upstream (server.upstream or a [[upstreams]] target) is verified against the public
@@ -149,10 +165,19 @@ users = { admin = "$argon2id$REPLACE_ME$run-edgeguard---hash-to-generate-a-real-
 
 # --- API-key gate (mode = "apikey") ---
 # Keys are compared in constant time and may be presented as `Authorization: Bearer <key>`
-# or in the `api_key_header`. Prefer the EDGEGUARD_API_KEYS env var (comma-separated) over
-# committing keys to this file.
-# api_keys = ["sk_live_xxx", "sk_live_yyy"]
+# or in the `api_key_header`. Name each key: its caller is then `apikey:<name>` in the access log,
+# the consumer series, usage reports and [[egress.principal]], and stays so when the key rotates.
+# A bare key is `apikey:<id>`, the id derived from the key (new when it rotates). A name is 1-64
+# of A-Z a-z 0-9 . _ -. Prefer the environment over committing keys to this file:
+# EDGEGUARD_NAMED_API_KEYS="ci-runner=sk_live_xxx,deploy=sk_live_yyy" (split at the first '='),
+# or EDGEGUARD_API_KEYS for bare keys (comma-separated).
+# api_keys = [{ name = "ci-runner", key = "sk_live_xxx" }, { name = "deploy", key = "sk_live_yyy" }]
 # api_key_header = "X-API-Key"
+
+# Tell the app who called: this header carries the principal the access log records (apikey:<name>
+# or apikey:<id>, never the key; the Basic user; the JWT sub; the client certificate's name). A client's own copy
+# never reaches the app, nor does one of X-EdgeGuard-Principal, set or not. "" = not sent.
+# forward_principal = "X-EdgeGuard-Principal"
 
 # --- JWT gate (mode = "jwt") ---
 [auth.jwt]
@@ -168,6 +193,9 @@ jwks_cache_secs = 300
 issuer = ""
 audience = ""
 leeway_secs = 60
+# Claims a verified token must also carry, or 403 insufficient_scope: every value listed must be in
+# its claim; a `scope`/`scp` string is space-separated; a dotted name reads a nested claim.
+# require = { scope = "api:write", "realm_access.roles" = "admin" }
 
 # --- Client-certificate gate (mode = "mtls"; needs [tls.client_auth]) ---
 # Which of the certificates the client CA issues may call the app: exact names, or prefixes ending
@@ -229,6 +257,9 @@ upstream_connect_timeout = "5s"
 # It is also how soon a rotated [upstream_tls] client certificate reaches a connected upstream.
 # "0" keeps idle connections with no limit. Read at startup.
 upstream_pool_idle_timeout = "4s"
+# Ping HTTP/2 upstream connections (protocol = "http2") while a call is open, e.g. "5m".
+# "0" = never. Keep it at or above the gRPC server's own minimum (grpc-go: 5 minutes).
+upstream_http2_keepalive = "0"
 # Cap on total request header bytes (sum of name + value), e.g. "32KiB". "0" disables it.
 # Requests over the limit get 431. A policy limit on top of hyper's transport-level cap.
 max_header_bytes = "0"
@@ -369,7 +400,8 @@ query = "redact"
 # case-insensitively as substrings.
 redact_params = []
 
-# Who made the request: the authenticated principal (apikey:<id> — a hash, never the key — the
+# Who made the request: the authenticated principal (apikey:<name>, or apikey:<id> for a bare
+# key — a hash, never the key — the
 # Basic user, the JWT sub, the client certificate's name). "full" (default), "hash" (sha256:<16
 # hex>: one caller's lines still correlate, but the name is not written), or "off".
 principal = "full"
@@ -409,6 +441,8 @@ max_age = "600s"
 enabled = false
 cert_path = ""   # PEM certificate chain (leaf first)
 key_path = ""    # PEM private key (PKCS#8/PKCS#1/SEC1)
+# Offer HTTP/2 (ALPN h2, then http/1.1). WebSockets stay on HTTP/1.1. false = HTTP/1.1 only.
+http2 = true
 
 # --- Self-signed certificate (no certificate needed to turn TLS on) ---
 # Generates a certificate at cert_path/key_path when none is there yet, so `enabled = true` does
@@ -445,6 +479,9 @@ watch = true
 # (or a connection error). Set redirect_port = 80 alongside [server] port = 443.
 # Ports below 1024 need privilege or CAP_NET_BIND_SERVICE. Overridden by REDIRECT_PORT.
 redirect_port = 0        # 0 = off; 80 = catch plaintext and upgrade it
+# The HTTPS port visitors are sent to (left out of Location when 443). 0 = server.port. Behind a
+# Service or balancer on 443 in front of an edge on 8443, set 443: https://host/, not :8443.
+# redirect_to_port = 0
 # 308 preserves the method and body, so a POST arriving on the plaintext port is replayed over
 # TLS rather than silently downgraded to a GET. 301 is the older browser-facing convention.
 redirect_status = 308
@@ -467,11 +504,28 @@ redirect_hosts = []      # e.g. ["app.example.com"]
 # ca_path, no connection. "optional": verified if presented (pair with auth.mode = "mtls" to answer
 # clients without one with 401). The CA bundle and CRLs reload when they change on disk. While on,
 # TLS session resumption is off, so a revoked certificate cannot keep connecting on an old session.
+# Of several CRLs from one CA for the same scope, only the one issued last (thisUpdate) is used and
+# reported, whichever file (or control-plane push) it came from.
 # [tls.client_auth]
 # mode = "required"
 # ca_path = "/etc/eggrd/client-ca.pem"
 # crl_paths = ["/etc/eggrd/client-ca.crl"]
 # forward_client_cert = "xfcc"   # send the app X-Forwarded-Client-Cert for the verified certificate
+
+# --- Connectors (experimental, 0.8) ---
+# An app that takes no inbound connections: `edgeguard connect` runs next to it, dials this port
+# over TLS with a client certificate from ca_path, and the edge sends the app's requests back down
+# that connection. An upstream "connector://orders" is the connector named orders below. See
+# docs/CONNECT.md. Read at startup.
+# [connect]
+# enabled = true
+# listen = "0.0.0.0:7443"
+# cert_path = "/etc/eggrd/connect.pem"     # this edge's certificate on that port
+# key_path = "/etc/eggrd/connect.key"
+# ca_path = "/etc/eggrd/connectors-ca.pem" # the CA that issues connectors' certificates
+# [[connect.connectors]]
+# name = "orders"
+# allowed = ["spiffe://example.org/connector/orders"]
 
 # A client certificate a TLS-terminating load balancer verified and forwards in a header (an ALB in
 # mTLS verify mode, nginx, HAProxy, Envoy/Istio, Traefik). Believed only from the balancer: by
@@ -518,6 +572,14 @@ challenge = "http-01"
 # zone_id = ""                         # the zone's ID (Overview page)
 # api_token_env = "CLOUDFLARE_API_TOKEN"
 # propagation_secs = 30                # wait before the CA looks for the record
+#
+# Or Route 53, with credentials found as the AWS SDKs find them: AWS_ACCESS_KEY_ID /
+# AWS_SECRET_ACCESS_KEY (/ AWS_SESSION_TOKEN), an EKS service account's role (IRSA), or EKS Pod
+# Identity / an ECS task role. Allowed route53:ChangeResourceRecordSets and
+# route53:ListResourceRecordSets on the hosted zone, and route53:GetChange.
+# [tls.acme.dns]
+# provider = "route53"
+# zone_id = "Z0123456789ABCDEFGHIJ"    # the hosted zone ID
 
 # ── Managed mode (optional) ───────────────────────────────────────────────────────────────
 # Pull this edge's policy from a remote control plane and report operational metrics to it. OFF
@@ -539,7 +601,8 @@ forward_csp = true     # forward received CSP reports to the control plane
 enforce_quota = false
 quota_poll_interval = "30s"  # how often to poll the quota verdict
 # Keep the last policy pulled from the control plane on disk (written 0600, holds its secrets), so
-# a restart while the control plane is down starts on it instead of on this file alone.
+# a restart while the control plane is down starts on it instead of on this file alone. Usage the
+# control plane has not accepted is kept beside it (<cache_path>.usage) and reported after a restart.
 # cache_path = "/var/lib/eggrd/policy.json"
 # Until a pushed policy is applied: "local" serves on this file; "refuse" answers 503 (and
 # /__edgeguard/ready 503) instead.

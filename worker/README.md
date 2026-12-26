@@ -25,10 +25,20 @@ also want auth at the edge.
 > `Referrer-Policy`, `X-Content-Type-Options`, `X-Frame-Options` — and `Server` /
 > `X-Powered-By` were stripped.
 >
-> **The remaining gap is deployment, not execution.** It has not been deployed to a Cloudflare
-> account and served public traffic, so account-level concerns — routes, custom domains, secret
-> bindings, quotas — are still untested. What is settled is that the wasm builds, loads and
-> handles requests correctly in the real runtime.
+> **Deployed on 2026-11-14.** This bundle (`worker-build` 0.8.7, `wrangler` 4.146.0) was deployed to a
+> real Cloudflare account on the Free plan, attached two ways at once: a custom domain and a zone
+> route (`<host>/*`). Basic credentials were Worker secrets (`wrangler secret put`), never vars.
+> Through both attachments: `401` with no credentials (with the realm) and with a wrong password;
+> `200` with the right ones, carrying all six hardening headers; the origin's `X-Powered-By` gone
+> and its `Set-Cookie` made `Secure; HttpOnly`; the path, query, `X-Forwarded-Proto: https` and a
+> `POST` body reached the origin. Switched to `EDGEGUARD_AUTH_MODE=apikey` with
+> `EDGEGUARD_API_KEYS` as a secret: `401` without or with a wrong key, `200` with it in
+> `X-API-Key` or as `Authorization: Bearer`, and the Basic credentials no longer opened it.
+>
+> Two things only a real deploy shows. Cloudflare sets `Server: cloudflare` on every Worker
+> response, so whatever `Server` your origin sends never reaches a visitor, with or without
+> `EDGEGUARD_STRIP` (it still matters on workerd and behind other hosts). And the run was a
+> functional one: the plan's request and CPU quotas were not load-tested.
 >
 > The pure logic it relies on (the security-header set, the auth decision, cookie hardening,
 > header stripping, origin-URL joining, env parsing) is additionally unit-tested on the native

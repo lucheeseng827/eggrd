@@ -4,9 +4,11 @@
 //! payload contain data that must not leave (or arrive)". Three detector families, fastest-first:
 //!
 //!   * **signature** detectors — linear-time [`regex`] patterns for well-shaped secrets and PII
-//!     (provider keys, AWS keys, private-key blocks, emails, card-like numbers, SSNs, phones, IBANs).
+//!     (provider keys, AWS keys, private-key blocks, emails, card-like numbers, SSNs, phones, IBANs,
+//!     Malaysian, Singaporean and Indonesian ID numbers).
 //!     A signature may carry a post-match **validator** (e.g. the Luhn check for card numbers) so a
-//!     digit run that doesn't checksum is not flagged.
+//!     digit run that doesn't checksum is not flagged, and a **context word** that must come just
+//!     before (e.g. `NIK` before a bare 16-digit run, which a card number also fits).
 //!   * a **gazetteer** detector — an [`aho_corasick`] automaton over an operator-supplied term list
 //!     (known customer names, project codenames, internal identifiers). Linear-time, many-term, the
 //!     dictionary half Presidio leans on a deny-list for.
@@ -14,8 +16,9 @@
 //!     but match no signature (a catch-all; off by default since it can false-positive).
 //!
 //! When the optional `ner` cargo feature is built, a fourth family — a small **ONNX NER model**
-//! (GLiNER / DeBERTa class, via the pure-Rust [`edgeguard_ner`] crate) — runs over the buffered text
-//! to catch the entities regex can't: `person`, `address`, `org`. The NER family is the slow part and
+//! (BIO token classifier, DeBERTa / BERT class, via the pure-Rust [`edgeguard_ner`] crate) — runs
+//! over the buffered text to catch the entities regex can't: `person`, `address`, `org`. It reads a
+//! JSON body's string values, in windows, on the blocking pool ([`DlpEngine::scan_buffered`]). The NER family is the slow part and
 //! is **never** run on the streaming path; the always-present signature/gazetteer/entropy fast path is
 //! what actually enforces on a stream. With the `ner` feature off, the engine is byte-for-byte the
 //! deterministic-only engine and pulls no ML dependency (the single-static-binary promise).
@@ -39,7 +42,11 @@
 use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
 use std::hash::BuildHasher;
+#[cfg(feature = "ner")]
+use std::sync::Arc;
 use std::sync::OnceLock;
+#[cfg(feature = "ner")]
+use std::time::Duration;
 
 use aho_corasick::{AhoCorasick, MatchKind};
 use anyhow::{Context, Result};
@@ -58,6 +65,9 @@ pub const CATEGORIES: &[&str] = &[
     "ssn",
     "phone",
     "iban",
+    "my_mykad",
+    "sg_nric",
+    "id_nik",
     "high_entropy",
     "gazetteer",
     "person",
@@ -154,7 +164,21 @@ struct Detector {
     category: &'static str,
     re: Regex,
     validator: Option<fn(&str) -> bool>,
+    /// A match counts only when this matches the [`CONTEXT_WINDOW`] bytes before it (a word such
+    /// as `NIK` or `IC`): for ID shapes too plain to flag on their own, such as a bare digit run.
+    context: Option<Regex>,
 }
+
+/// How far before a match a detector's context word is looked for, in bytes. A streaming scanner
+/// that holds a span back for the next frame holds [`CONTEXT_HOLD`] bytes before it with it.
+pub const CONTEXT_WINDOW: usize = 40;
+
+/// [`CONTEXT_WINDOW`] plus one character (at most four bytes), the one that tells whether a
+/// context word at the window's edge is a word.
+pub const CONTEXT_HOLD: usize = CONTEXT_WINDOW + 4;
+
+/// The `[llm.dlp] national_ids` names, each also the category its findings are reported under.
+pub const NATIONAL_IDS: &[&str] = &["my_mykad", "sg_nric", "id_nik"];
 
 /// The compiled DLP engine. Built once per config (re)load and carried on the proxy
 /// [`Runtime`](crate::proxy::Runtime).
@@ -173,14 +197,77 @@ pub struct DlpEngine {
     /// Optional ONNX NER family (buffered path only). Present only with the `ner` cargo feature *and*
     /// `[llm.dlp.ner].enabled = true`.
     #[cfg(feature = "ner")]
-    ner: Option<NerDetector>,
+    ner: Option<Arc<NerDetector>>,
 }
 
-/// The compiled NER family: the loaded model plus the confidence floor below which a span is dropped.
+/// The compiled NER family: the loaded model, the confidence floor below which a span is dropped,
+/// and the limits that keep model runs off the request threads and bounded in time.
 #[cfg(feature = "ner")]
 struct NerDetector {
     engine: edgeguard_ner::NerEngine,
     threshold: f32,
+    /// Model runs allowed at once; a scan past it waits (inside its timeout) for a slot.
+    slots: Arc<tokio::sync::Semaphore>,
+    /// How long a buffered scan waits for a slot and the model, together.
+    timeout: Duration,
+    /// `on_unavailable = "block"`: a scan the model could not finish counts as a block.
+    fail_closed: bool,
+}
+
+/// How the NER family took part in one buffered scan (see [`DlpEngine::scan_buffered`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NerStatus {
+    /// No NER family: the feature is not built or `[llm.dlp.ner]` is off.
+    Off,
+    /// The model ran over the text.
+    Ran,
+    /// The model did not finish within `timeout_ms` (waiting for a slot included).
+    Timeout,
+    /// The model or tokenizer failed.
+    Error,
+}
+
+impl NerStatus {
+    /// The `outcome` label on `edgeguard_llm_dlp_ner_scans_total`.
+    pub fn label(self) -> &'static str {
+        match self {
+            NerStatus::Off => "off",
+            NerStatus::Ran => "ok",
+            NerStatus::Timeout => "timeout",
+            NerStatus::Error => "error",
+        }
+    }
+}
+
+/// What the NER family did in one buffered scan, for metrics and the fail-closed decision.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NerRun {
+    pub status: NerStatus,
+    /// Wall time from asking for a slot to the result (or the timeout).
+    pub seconds: f64,
+    /// Model runs (windows) it took.
+    pub windows: usize,
+    /// The text needed more than `max_windows` windows, so its head was not read.
+    pub truncated: bool,
+}
+
+impl NerRun {
+    const OFF: NerRun = NerRun {
+        status: NerStatus::Off,
+        seconds: 0.0,
+        windows: 0,
+        truncated: false,
+    };
+}
+
+/// The result of [`DlpEngine::scan_buffered`].
+#[derive(Debug, Clone)]
+pub struct BufferedScan {
+    pub findings: Vec<Finding>,
+    pub ner: NerRun,
+    /// The NER model was asked to run and did not, and `[llm.dlp.ner] on_unavailable = "block"`:
+    /// the caller must treat the payload as blocked whatever `findings` says.
+    pub ner_unavailable_blocks: bool,
 }
 
 impl DlpEngine {
@@ -189,6 +276,15 @@ impl DlpEngine {
     /// feature compiled in — fails here, at startup/reload.
     pub fn build(cfg: &DlpCfg) -> Result<Option<DlpEngine>> {
         let mode = DlpMode::parse(&cfg.mode)?;
+        // Checked even with DLP off, so a typo fails the load that brings it in, not a later one
+        // that turns DLP on.
+        for id in &cfg.national_ids {
+            anyhow::ensure!(
+                NATIONAL_IDS.contains(&id.as_str()),
+                "unknown [llm.dlp] national_ids entry {id:?} (known: {})",
+                NATIONAL_IDS.join(", ")
+            );
+        }
         if mode == DlpMode::Off {
             return Ok(None);
         }
@@ -196,7 +292,8 @@ impl DlpEngine {
         let mut detectors = Vec::new();
         let mut add = |category: &'static str,
                        pat: &str,
-                       validator: Option<fn(&str) -> bool>|
+                       validator: Option<fn(&str) -> bool>,
+                       context: Option<&str>|
          -> Result<()> {
             let re =
                 Regex::new(pat).with_context(|| format!("compiling DLP {category} pattern"))?;
@@ -208,6 +305,7 @@ impl DlpEngine {
                 category,
                 re,
                 validator,
+                context: context.map(context_re).transpose()?,
             });
             Ok(())
         };
@@ -215,6 +313,7 @@ impl DlpEngine {
             add(
                 "email",
                 r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}",
+                None,
                 None,
             )?;
         }
@@ -228,22 +327,23 @@ impl DlpEngine {
             };
             // 13–16 digits with optional space/dash separators *between* digits only (no leading or
             // trailing separator consumed), so the span is exactly the number.
-            add("credit_card", r"\b\d(?:[ \-]?\d){12,15}\b", validator)?;
+            add("credit_card", r"\b\d(?:[ \-]?\d){12,15}\b", validator, None)?;
         }
         if cfg.detect_secrets {
-            add("aws_key", r"\bAKIA[0-9A-Z]{16}\b", None)?;
+            add("aws_key", r"\bAKIA[0-9A-Z]{16}\b", None, None)?;
             // Provider-style keys: sk-/pk-/rk- followed by a long token (OpenAI/Anthropic/etc).
             // Include _ and - in the token character class to catch keys with embedded separators.
-            add("api_key", r"\b[A-Za-z]{2}-[A-Za-z0-9_-]{20,}\b", None)?;
+            add("api_key", r"\b[A-Za-z]{2}-[A-Za-z0-9_-]{20,}\b", None, None)?;
             add(
                 "private_key",
                 r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----",
+                None,
                 None,
             )?;
         }
         if cfg.detect_ssn {
             // US SSN, dash- or space-separated (a bare 9-digit run is too ambiguous to flag).
-            add("ssn", r"\b\d{3}[- ]\d{2}[- ]\d{4}\b", None)?;
+            add("ssn", r"\b\d{3}[- ]\d{2}[- ]\d{4}\b", None, None)?;
         }
         if cfg.detect_phone {
             // North-American / international-ish phone shapes. Opt-in: phone numbers false-positive
@@ -252,12 +352,59 @@ impl DlpEngine {
                 "phone",
                 r"\b(?:\+?\d{1,3}[ .\-]?)?(?:\(\d{3}\)|\d{3})[ .\-]?\d{3}[ .\-]?\d{4}\b",
                 None,
+                None,
             )?;
         }
         if cfg.detect_iban {
             // IBAN: 2-letter country + 2 check digits + 11–30 alnum. Opt-in (false-positives on
             // arbitrary uppercase+digit tokens).
-            add("iban", r"\b[A-Z]{2}\d{2}[A-Z0-9]{11,30}\b", None)?;
+            add("iban", r"\b[A-Z]{2}\d{2}[A-Z0-9]{11,30}\b", None, None)?;
+        }
+        let wants = |id: &str| cfg.national_ids.iter().any(|n| n == id);
+        if wants("my_mykad") {
+            // Malaysia MyKad: YYMMDD-PB-NNNN, the date and the place-of-birth code checked. Written
+            // with separators it is flagged as is; as a bare 12-digit run only after a word like IC.
+            add(
+                "my_mykad",
+                r"\b\d{6}-\d{2}-\d{4}\b|\b\d{6} \d{2} \d{4}\b",
+                Some(mykad_valid),
+                None,
+            )?;
+            add(
+                "my_mykad",
+                r"\b\d{12}\b",
+                Some(mykad_valid),
+                Some(
+                    r"mykad|my ?kad|nric|ic|i/c|k/p|kp|kad pengenalan|identity card|ic no|no\.? ?ic",
+                ),
+            )?;
+        }
+        if wants("sg_nric") {
+            // Singapore NRIC/FIN with the S, T, F or G prefix: the check letter must match. The
+            // M series (2022) is flagged only after a word like NRIC or FIN, its check letter unchecked.
+            add(
+                "sg_nric",
+                r"(?i)\b[STFG]\d{7}[A-Z]\b",
+                Some(sg_nric_valid),
+                None,
+            )?;
+            add(
+                "sg_nric",
+                r"(?i)\bM\d{7}[A-Z]\b",
+                None,
+                Some(r"nric|fin|ic|i/c|identity card|identification"),
+            )?;
+        }
+        if wants("id_nik") {
+            // Indonesia NIK: 16 digits, the province, regency, district, birth date (day + 40 for a
+            // woman) and serial checked, and only after a word like NIK or KTP: card numbers share
+            // the shape.
+            add(
+                "id_nik",
+                r"\b\d{16}\b",
+                Some(nik_valid),
+                Some(r"nik|ktp|e-?ktp|nomor induk kependudukan|nomor induk|no\.? ?ktp"),
+            )?;
         }
         if cfg.detect_prompt_injection {
             // A small, high-precision built-in deny set for the most common prompt-injection /
@@ -265,11 +412,11 @@ impl DlpEngine {
             // specific to keep the false-positive rate low on legitimate instructions. Each is its own
             // detector so the `prompt_injection` category counts every distinct hit.
             for pat in PROMPT_INJECTION_PATTERNS {
-                add("prompt_injection", pat, None)?;
+                add("prompt_injection", pat, None, None)?;
             }
         }
         for pat in &cfg.custom_patterns {
-            add("custom", pat, None)?;
+            add("custom", pat, None, None)?;
         }
 
         // Gazetteer (dictionary deny-list) — case-insensitive, leftmost-longest so the longest known
@@ -334,7 +481,7 @@ impl DlpEngine {
     /// `[llm.dlp.ner].enabled`. Without the feature, `enabled = true` is a hard configuration error so
     /// an operator who *thinks* they have ML coverage is told they are running the regex-only binary.
     #[cfg(feature = "ner")]
-    fn build_ner(cfg: &DlpCfg) -> Result<Option<NerDetector>> {
+    fn build_ner(cfg: &DlpCfg) -> Result<Option<Arc<NerDetector>>> {
         if !cfg.ner.enabled {
             return Ok(None);
         }
@@ -354,17 +501,35 @@ impl DlpEngine {
             !cfg.ner.labels.is_empty(),
             "llm.dlp.ner.enabled but llm.dlp.ner.labels is empty (need the model's id->BIO-label list)"
         );
+        let fail_closed = parse_on_unavailable(&cfg.ner.on_unavailable)?;
+        anyhow::ensure!(
+            cfg.ner.timeout_ms > 0,
+            "llm.dlp.ner.timeout_ms must be greater than 0"
+        );
+        let max_concurrent = match cfg.ner.max_concurrent {
+            0 => std::thread::available_parallelism().map_or(1, |n| n.get()),
+            n => n,
+        };
+        anyhow::ensure!(
+            max_concurrent <= tokio::sync::Semaphore::MAX_PERMITS,
+            "llm.dlp.ner.max_concurrent must be at most {}",
+            tokio::sync::Semaphore::MAX_PERMITS
+        );
         let engine = edgeguard_ner::NerEngine::load(edgeguard_ner::NerConfig {
             model_path: cfg.ner.model_path.clone().into(),
             tokenizer_path: cfg.ner.tokenizer_path.clone().into(),
             labels: cfg.ner.labels.clone(),
             max_seq_len: cfg.ner.max_seq_len,
+            max_windows: cfg.ner.max_windows,
         })
         .context("loading edge DLP NER model")?;
-        Ok(Some(NerDetector {
+        Ok(Some(Arc::new(NerDetector {
             engine,
             threshold: cfg.ner.threshold,
-        }))
+            slots: shared_ner_slots(max_concurrent),
+            timeout: Duration::from_millis(cfg.ner.timeout_ms),
+            fail_closed,
+        })))
     }
 
     /// Without the `ner` feature, `enabled = true` is rejected so the operator gets a clear error
@@ -377,6 +542,19 @@ impl DlpEngine {
              rebuild with `--features ner` or set llm.dlp.ner.enabled = false"
         );
         Ok(None)
+    }
+
+    /// `[llm.dlp.ner] on_unavailable = "block"`, with a model loaded: a buffered scan the model
+    /// could not finish blocks the payload.
+    pub fn ner_fail_closed(&self) -> bool {
+        #[cfg(feature = "ner")]
+        {
+            self.ner.as_ref().is_some_and(|n| n.fail_closed)
+        }
+        #[cfg(not(feature = "ner"))]
+        {
+            false
+        }
     }
 
     pub fn mode(&self) -> DlpMode {
@@ -414,12 +592,96 @@ impl DlpEngine {
         self.scan_inner(text, false)
     }
 
+    /// Scan a buffered body for the proxy: the deterministic families inline (they are fast and
+    /// linear-time), and the NER model, when loaded, on the blocking pool — never on the async
+    /// request thread — within `[llm.dlp.ner]`'s `max_concurrent` slots and `timeout_ms`. A model that
+    /// times out or fails adds no findings; [`BufferedScan::ner_unavailable_blocks`] says whether the
+    /// operator asked for that to block instead.
+    pub async fn scan_buffered(&self, text: &str) -> BufferedScan {
+        let mut raw = self.scan_inner_raw(text, false);
+        let ner = self.ner_off_thread(text, &mut raw).await;
+        let ner_unavailable_blocks =
+            self.ner_fail_closed() && matches!(ner.status, NerStatus::Timeout | NerStatus::Error);
+        BufferedScan {
+            findings: merge_findings(raw),
+            ner,
+            ner_unavailable_blocks,
+        }
+    }
+
+    #[cfg(feature = "ner")]
+    async fn ner_off_thread(&self, text: &str, raw: &mut Vec<Finding>) -> NerRun {
+        let Some(ner) = self.ner.clone() else {
+            return NerRun::OFF;
+        };
+        let started = std::time::Instant::now();
+        let owned = text.to_owned();
+        let det = Arc::clone(&ner);
+        let run = async move {
+            // The permit moves into the blocking task, so a run that outlives the timeout keeps its
+            // slot until it actually ends: `max_concurrent` bounds model runs, not waiting requests.
+            let permit = det.slots.clone().acquire_owned().await.ok()?;
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                ner_scan_text(&det, &owned)
+            })
+            .await
+            .ok()
+        };
+        let outcome = tokio::time::timeout(ner.timeout, run).await;
+        let seconds = started.elapsed().as_secs_f64();
+        match outcome {
+            Ok(Some(Ok((found, scan)))) => {
+                raw.extend(found);
+                NerRun {
+                    status: NerStatus::Ran,
+                    seconds,
+                    windows: scan.windows,
+                    truncated: scan.truncated,
+                }
+            }
+            Ok(Some(Err(e))) => {
+                tracing::warn!(error = %e, "DLP NER scan failed; deterministic findings only");
+                NerRun {
+                    status: NerStatus::Error,
+                    seconds,
+                    ..NerRun::OFF
+                }
+            }
+            // The semaphore was closed or the blocking task panicked.
+            Ok(None) => NerRun {
+                status: NerStatus::Error,
+                seconds,
+                ..NerRun::OFF
+            },
+            Err(_) => NerRun {
+                status: NerStatus::Timeout,
+                seconds,
+                ..NerRun::OFF
+            },
+        }
+    }
+
+    #[cfg(not(feature = "ner"))]
+    async fn ner_off_thread(&self, _text: &str, _raw: &mut Vec<Finding>) -> NerRun {
+        NerRun::OFF
+    }
+
     fn scan_inner(&self, text: &str, run_ner: bool) -> Vec<Finding> {
+        merge_findings(self.scan_inner_raw(text, run_ner))
+    }
+
+    fn scan_inner_raw(&self, text: &str, run_ner: bool) -> Vec<Finding> {
         let mut raw: Vec<Finding> = Vec::new();
         for d in &self.detectors {
             for m in d.re.find_iter(text) {
                 if let Some(v) = d.validator {
                     if !v(m.as_str()) {
+                        continue;
+                    }
+                }
+                if let Some(ctx) = &d.context {
+                    if !has_context(ctx, text, m.start()) {
                         continue;
                     }
                 }
@@ -447,39 +709,19 @@ impl DlpEngine {
         if run_ner {
             self.ner_findings(text, &mut raw);
         }
-        merge_findings(raw)
+        raw
     }
 
-    /// Append NER spans to `raw`, mapped to the engine's stable categories and gated by the confidence
-    /// floor. A no-op unless the `ner` feature is compiled and a model is loaded.
+    /// Append NER spans to `raw`, on the calling thread. A no-op unless the `ner` feature is compiled
+    /// and a model is loaded; a model fault adds nothing. The proxy uses
+    /// [`scan_buffered`](Self::scan_buffered) instead, which runs the model off the request thread.
     #[cfg(feature = "ner")]
     fn ner_findings(&self, text: &str, raw: &mut Vec<Finding>) {
         let Some(ner) = self.ner.as_ref() else {
             return;
         };
-        for span in ner.engine.scan(text) {
-            if span.score < ner.threshold {
-                continue;
-            }
-            let category = match map_ner_label(&span.label) {
-                Some(c) => c,
-                None => continue,
-            };
-            // Defensive: a model that emits an offset outside the text (or a non-char-boundary) is
-            // dropped rather than allowed to panic the redactor.
-            if span.start >= span.end
-                || span.end > text.len()
-                || !text.is_char_boundary(span.start)
-                || !text.is_char_boundary(span.end)
-            {
-                continue;
-            }
-            raw.push(Finding {
-                category,
-                start: span.start,
-                end: span.end,
-                score: span.score,
-            });
+        if let Ok((found, _)) = ner_scan_text(ner, text) {
+            raw.extend(found);
         }
     }
 
@@ -584,6 +826,501 @@ fn map_ner_label(label: &str) -> Option<&'static str> {
         "org" | "organization" | "organisation" => Some("org"),
         _ => None,
     }
+}
+
+/// The model-run slots for a limit of `n`, shared by every engine built with that limit while any
+/// is alive. A reload builds a new engine, but requests on the old one (and runs that outlived their
+/// timeout) still hold slots; sharing keeps the process at `n` runs at once across the swap. A
+/// reload that changes the limit starts a new set; runs already admitted finish under the old one.
+#[cfg(feature = "ner")]
+fn shared_ner_slots(n: usize) -> Arc<tokio::sync::Semaphore> {
+    static SLOTS: OnceLock<
+        std::sync::Mutex<HashMap<usize, std::sync::Weak<tokio::sync::Semaphore>>>,
+    > = OnceLock::new();
+    let mut slots = SLOTS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    slots.retain(|_, w| w.strong_count() > 0);
+    if let Some(s) = slots.get(&n).and_then(std::sync::Weak::upgrade) {
+        return s;
+    }
+    let s = Arc::new(tokio::sync::Semaphore::new(n));
+    slots.insert(n, Arc::downgrade(&s));
+    s
+}
+
+/// `[llm.dlp.ner] on_unavailable`: `skip` (default) → `false`, `block` → `true` (fail closed).
+#[cfg_attr(not(feature = "ner"), allow(dead_code))]
+fn parse_on_unavailable(s: &str) -> Result<bool> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "skip" | "" => Ok(false),
+        "block" => Ok(true),
+        other => {
+            anyhow::bail!("invalid llm.dlp.ner.on_unavailable {other:?} (expected skip|block)")
+        }
+    }
+}
+
+/// Run the NER model over the text a body carries and return findings with byte offsets into the
+/// body. A JSON body is read as its string values only (see [`json_text_segments`]), joined with
+/// blank lines, so the model reads prose rather than keys and punctuation and its windows go to the
+/// messages; anything else is read whole.
+#[cfg(feature = "ner")]
+fn ner_scan_text(ner: &NerDetector, text: &str) -> Result<(Vec<Finding>, edgeguard_ner::NerScan)> {
+    let segments = json_text_segments(text).unwrap_or_else(|| vec![Segment::whole(text)]);
+    let mut joined = String::new();
+    let mut starts = Vec::with_capacity(segments.len());
+    for seg in &segments {
+        if !joined.is_empty() {
+            joined.push_str("\n\n");
+        }
+        starts.push(joined.len());
+        joined.push_str(&seg.text);
+    }
+    let scan = ner.engine.try_scan(&joined)?;
+    let mut found = Vec::new();
+    for span in &scan.spans {
+        if span.score < ner.threshold {
+            continue;
+        }
+        let Some(category) = map_ner_label(&span.label) else {
+            continue;
+        };
+        for (start, end) in map_joined_span(&segments, &starts, span.start, span.end) {
+            // Defensive: a span that does not land on character boundaries of the body is dropped
+            // rather than allowed to panic the redactor.
+            if start < end
+                && end <= text.len()
+                && text.is_char_boundary(start)
+                && text.is_char_boundary(end)
+            {
+                found.push(Finding {
+                    category,
+                    start,
+                    end,
+                    score: span.score,
+                });
+            }
+        }
+    }
+    Ok((found, scan))
+}
+
+/// Map a span of the joined segment text back to byte ranges in the body: one per segment the span
+/// overlaps, so an entity the model reads across two JSON values (`"Alice"`, `"Smith"`) is
+/// redacted in both. The blank-line separators between segments map to nothing.
+#[cfg_attr(not(feature = "ner"), allow(dead_code))]
+fn map_joined_span(
+    segments: &[Segment],
+    starts: &[usize],
+    start: usize,
+    end: usize,
+) -> Vec<(usize, usize)> {
+    let first = starts.partition_point(|&s| s <= start).saturating_sub(1);
+    let mut out = Vec::new();
+    for (seg, &seg_start) in segments.iter().zip(starts).skip(first) {
+        if seg_start >= end {
+            break;
+        }
+        let local_start = start.max(seg_start) - seg_start;
+        let local_end = end
+            .min(seg_start + seg.text.len())
+            .saturating_sub(seg_start);
+        if local_start < local_end
+            && seg.text.is_char_boundary(local_start)
+            && seg.text.is_char_boundary(local_end)
+        {
+            out.push((seg.raw_offset(local_start), seg.raw_offset(local_end)));
+        }
+    }
+    out
+}
+
+/// One piece of text the NER model reads: decoded text, and where each of its bytes came from in
+/// the body.
+#[derive(Debug)]
+#[cfg_attr(not(feature = "ner"), allow(dead_code))]
+struct Segment {
+    text: String,
+    /// `raw[i]` is the body offset of the source of decoded byte `i` (all bytes of a character from
+    /// an escape such as `é` map to the escape's backslash); `raw[text.len()]` is the closing
+    /// quote. `None`: the text is the body itself.
+    raw: Option<Vec<usize>>,
+}
+
+#[cfg_attr(not(feature = "ner"), allow(dead_code))]
+impl Segment {
+    fn whole(text: &str) -> Segment {
+        Segment {
+            text: text.to_owned(),
+            raw: None,
+        }
+    }
+
+    /// Body offset of decoded byte `i` (a character boundary, or `text.len()`). Because a
+    /// character's source is contiguous, the end of character `i - 1` is the start of character `i`.
+    fn raw_offset(&self, i: usize) -> usize {
+        match &self.raw {
+            Some(map) => map[i],
+            None => i,
+        }
+    }
+}
+
+/// JSON keys whose string values are identifiers, enums or encoded bytes, never prose: not given to
+/// the model. The encoded ones (`b64_json`, a thinking block's `signature`, `encrypted_content`)
+/// would otherwise cost windows on base64; `data` is left out only under `input_audio` (see
+/// [`ner_skips_key`]), as other `data` fields can be prose.
+const NER_SKIP_KEYS: &[&str] = &[
+    "model",
+    "role",
+    "type",
+    "object",
+    "id",
+    "finish_reason",
+    "stop_reason",
+    "tool_call_id",
+    "system_fingerprint",
+    "encoding_format",
+    "detail",
+    "format",
+    "service_tier",
+    "b64_json",
+    "signature",
+    "encrypted_content",
+];
+
+/// Whether the value of member `key` is left out of the NER text. `under_input_audio`: the member's
+/// object is the value of an `input_audio` member, whose `data` is base64 audio.
+#[cfg_attr(not(feature = "ner"), allow(dead_code))]
+fn ner_skips_key(key: &str, under_input_audio: bool) -> bool {
+    NER_SKIP_KEYS.contains(&key) || (under_input_audio && key == "data")
+}
+
+/// The string values of a JSON object or array body, decoded, with a map back to body offsets:
+/// what an LLM request or response says, without its keys and punctuation. Values under
+/// [`NER_SKIP_KEYS`], `input_audio.data`, `data:` URLs (inline images) and blank strings are left
+/// out. `None` unless the whole body is one valid JSON object or array — a missing or extra comma
+/// or colon, a bare word, an unknown escape, an unclosed bracket or anything but whitespace after
+/// the root value — and the caller then reads the body whole, so text such as `[Draft] Alice wrote this` is still read.
+#[cfg_attr(not(feature = "ner"), allow(dead_code))]
+fn json_text_segments(body: &str) -> Option<Vec<Segment>> {
+    /// What the innermost open object or array accepts next.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Next {
+        /// After `{`: a key or `}`.
+        KeyOrClose,
+        /// After `,` in an object.
+        Key,
+        /// After a key.
+        Colon,
+        /// After `:` in an object, or `,` in an array.
+        Value,
+        /// After `[`: a value or `]`.
+        ValueOrClose,
+        /// After a value: `,` or the closing bracket.
+        CommaOrClose,
+    }
+    enum Ctx {
+        /// An object. `skip`: the current member's value is left out; `key_is_input_audio`: the
+        /// current member is `input_audio`; `under_input_audio`: this object is an `input_audio`
+        /// member's value.
+        Obj {
+            next: Next,
+            skip: bool,
+            key_is_input_audio: bool,
+            under_input_audio: bool,
+        },
+        /// An array; its string elements are left out when the member it is the value of is.
+        Arr { next: Next, skip: bool },
+    }
+    impl Ctx {
+        fn next(&mut self) -> &mut Next {
+            match self {
+                Ctx::Obj { next, .. } | Ctx::Arr { next, .. } => next,
+            }
+        }
+        fn wants_value(&self) -> bool {
+            matches!(
+                self,
+                Ctx::Obj {
+                    next: Next::Value,
+                    ..
+                } | Ctx::Arr {
+                    next: Next::Value | Next::ValueOrClose,
+                    ..
+                }
+            )
+        }
+    }
+    let b = body.as_bytes();
+    let mut i = 0;
+    while i < b.len() && is_json_ws(b[i]) {
+        i += 1;
+    }
+    if !matches!(b.get(i), Some(b'{') | Some(b'[')) {
+        return None;
+    }
+    let mut stack: Vec<Ctx> = Vec::new();
+    let mut segments = Vec::new();
+    let mut closed = false;
+    while i < b.len() {
+        let c = b[i];
+        if is_json_ws(c) {
+            i += 1;
+            continue;
+        }
+        if closed {
+            // Only whitespace may follow the root value.
+            return None;
+        }
+        // A value may start only where one is expected (the root is the first value).
+        let starts_value =
+            matches!(c, b'{' | b'[' | b'"') || !matches!(c, b'}' | b']' | b',' | b':');
+        let is_key = c == b'"'
+            && matches!(
+                stack.last(),
+                Some(Ctx::Obj {
+                    next: Next::KeyOrClose | Next::Key,
+                    ..
+                })
+            );
+        if starts_value && !is_key && !stack.is_empty() && !stack.last()?.wants_value() {
+            return None;
+        }
+        match c {
+            b'{' => {
+                let under_input_audio = matches!(
+                    stack.last(),
+                    Some(Ctx::Obj {
+                        key_is_input_audio: true,
+                        ..
+                    })
+                );
+                stack.push(Ctx::Obj {
+                    next: Next::KeyOrClose,
+                    skip: false,
+                    key_is_input_audio: false,
+                    under_input_audio,
+                });
+                i += 1;
+            }
+            b'[' => {
+                let skip = match stack.last() {
+                    Some(Ctx::Obj { skip, .. }) | Some(Ctx::Arr { skip, .. }) => *skip,
+                    None => false,
+                };
+                stack.push(Ctx::Arr {
+                    next: Next::ValueOrClose,
+                    skip,
+                });
+                i += 1;
+            }
+            b'}' | b']' => {
+                let ok = match stack.pop()? {
+                    Ctx::Obj { next, .. } => {
+                        c == b'}' && matches!(next, Next::KeyOrClose | Next::CommaOrClose)
+                    }
+                    Ctx::Arr { next, .. } => {
+                        c == b']' && matches!(next, Next::ValueOrClose | Next::CommaOrClose)
+                    }
+                };
+                if !ok {
+                    return None;
+                }
+                match stack.last_mut() {
+                    Some(parent) => *parent.next() = Next::CommaOrClose,
+                    None => closed = true,
+                }
+                i += 1;
+            }
+            b',' => {
+                let top = stack.last_mut()?;
+                let after = match top {
+                    Ctx::Obj { .. } => Next::Key,
+                    Ctx::Arr { .. } => Next::Value,
+                };
+                let next = top.next();
+                if *next != Next::CommaOrClose {
+                    return None;
+                }
+                *next = after;
+                i += 1;
+            }
+            b':' => {
+                match stack.last_mut()? {
+                    Ctx::Obj { next, .. } if *next == Next::Colon => *next = Next::Value,
+                    _ => return None,
+                }
+                i += 1;
+            }
+            b'"' => {
+                let (text, map, end) = decode_json_string(body, i)?;
+                let top = stack.last_mut()?;
+                if is_key {
+                    if let Ctx::Obj {
+                        next,
+                        skip,
+                        key_is_input_audio,
+                        under_input_audio,
+                    } = top
+                    {
+                        *skip = ner_skips_key(&text, *under_input_audio);
+                        *key_is_input_audio = text == "input_audio";
+                        *next = Next::Colon;
+                    }
+                } else {
+                    let skip = match top {
+                        Ctx::Obj { skip, .. } | Ctx::Arr { skip, .. } => *skip,
+                    };
+                    *top.next() = Next::CommaOrClose;
+                    if !(skip || text.starts_with("data:") || text.trim().is_empty()) {
+                        segments.push(Segment {
+                            text,
+                            raw: Some(map),
+                        });
+                    }
+                }
+                i = end;
+            }
+            // A number, `true`, `false` or `null`; anything else is not JSON.
+            _ => {
+                let start = i;
+                while i < b.len()
+                    && !matches!(b[i], b',' | b'}' | b']' | b':' | b'"' | b'{' | b'[')
+                    && !is_json_ws(b[i])
+                {
+                    i += 1;
+                }
+                if !is_json_literal(&body[start..i]) {
+                    return None;
+                }
+                *stack.last_mut()?.next() = Next::CommaOrClose;
+            }
+        }
+    }
+    if !closed {
+        return None;
+    }
+    Some(segments)
+}
+
+/// JSON whitespace: space, tab, newline, carriage return (not form feed or vertical tab).
+fn is_json_ws(c: u8) -> bool {
+    matches!(c, b' ' | b'\t' | b'\n' | b'\r')
+}
+
+/// `true`, `false`, `null` or a JSON number (`-0.5e3`; no leading zeros, `+`, `.5` or `NaN`).
+#[cfg_attr(not(feature = "ner"), allow(dead_code))]
+fn is_json_literal(s: &str) -> bool {
+    if matches!(s, "true" | "false" | "null") {
+        return true;
+    }
+    let b = s.as_bytes();
+    let mut i = 0;
+    let digits = |i: &mut usize| {
+        let start = *i;
+        while *i < b.len() && b[*i].is_ascii_digit() {
+            *i += 1;
+        }
+        *i > start
+    };
+    if b.get(i) == Some(&b'-') {
+        i += 1;
+    }
+    match b.get(i) {
+        Some(b'0') => i += 1,
+        Some(c) if c.is_ascii_digit() => {
+            digits(&mut i);
+        }
+        _ => return false,
+    }
+    if b.get(i) == Some(&b'.') {
+        i += 1;
+        if !digits(&mut i) {
+            return false;
+        }
+    }
+    if matches!(b.get(i), Some(b'e') | Some(b'E')) {
+        i += 1;
+        if matches!(b.get(i), Some(b'+') | Some(b'-')) {
+            i += 1;
+        }
+        if !digits(&mut i) {
+            return false;
+        }
+    }
+    i == b.len()
+}
+
+/// Decode the JSON string whose opening quote is at `quote`: its text, the body offset of each
+/// decoded byte's source (plus one entry for the closing quote), and the offset just past it. A
+/// lone or invalid surrogate decodes to U+FFFD; an unknown escape, a raw control character (JSON
+/// requires `\n`, not a newline) or an unterminated string is `None`.
+fn decode_json_string(body: &str, quote: usize) -> Option<(String, Vec<usize>, usize)> {
+    let b = body.as_bytes();
+    let mut i = quote + 1;
+    let mut out = String::new();
+    let mut map = Vec::new();
+    loop {
+        match *b.get(i)? {
+            b'"' => {
+                map.push(i);
+                return Some((out, map, i + 1));
+            }
+            c if c < 0x20 => return None,
+            b'\\' => {
+                let start = i;
+                let (ch, len) = match *b.get(i + 1)? {
+                    b'"' => ('"', 2),
+                    b'\\' => ('\\', 2),
+                    b'/' => ('/', 2),
+                    b'b' => ('\u{8}', 2),
+                    b'f' => ('\u{c}', 2),
+                    b'n' => ('\n', 2),
+                    b'r' => ('\r', 2),
+                    b't' => ('\t', 2),
+                    b'u' => {
+                        let hi = hex4(b, i + 2)?;
+                        if (0xD800..0xDC00).contains(&hi)
+                            && b.get(i + 6) == Some(&b'\\')
+                            && b.get(i + 7) == Some(&b'u')
+                        {
+                            match hex4(b, i + 8) {
+                                Some(lo) if (0xDC00..0xE000).contains(&lo) => {
+                                    let cp = 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00);
+                                    (char::from_u32(cp).unwrap_or('\u{FFFD}'), 12)
+                                }
+                                _ => ('\u{FFFD}', 6),
+                            }
+                        } else {
+                            (char::from_u32(hi).unwrap_or('\u{FFFD}'), 6)
+                        }
+                    }
+                    _ => return None,
+                };
+                map.extend(std::iter::repeat_n(start, ch.len_utf8()));
+                out.push(ch);
+                i += len;
+            }
+            _ => {
+                let ch = body.get(i..)?.chars().next()?;
+                map.extend(i..i + ch.len_utf8());
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+}
+
+/// Four hex digits at `at`, as a number.
+fn hex4(b: &[u8], at: usize) -> Option<u32> {
+    let s = std::str::from_utf8(b.get(at..at + 4)?).ok()?;
+    if !s.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    u32::from_str_radix(s, 16).ok()
 }
 
 /// Fixed placeholder affixes for reversible masking. A placeholder is `<edgeguard-<cat>-<n>>` — the
@@ -744,7 +1481,40 @@ fn render_redaction(style: RedactStyle, matched: &str, category: &str) -> String
 
 /// Keep the last four *characters* of `matched`, replacing every earlier character with `*`. For a
 /// span of four or fewer characters, the whole thing is starred (nothing safe to keep).
+///
+/// When `matched` is JSON string content with escapes (`Smit\u0068` in a JSON body), the characters
+/// counted and kept are the decoded ones (`mith`, not `0068`), written back escaped, so the body
+/// stays valid JSON and the kept tail is the one a reader sees.
 fn mask_keep_last4(matched: &str) -> String {
+    if matched.contains('\\') {
+        let quoted = format!("\"{matched}\"");
+        if let Some((decoded, _, next)) = decode_json_string(&quoted, 0) {
+            if next == quoted.len() {
+                return escape_json_content(&mask_chars_keep_last4(&decoded));
+            }
+        }
+    }
+    mask_chars_keep_last4(matched)
+}
+
+/// Write `s` as JSON string content: `"`, `\` and control characters escaped.
+fn escape_json_content(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn mask_chars_keep_last4(matched: &str) -> String {
     let chars: Vec<char> = matched.chars().collect();
     let keep = 4;
     if chars.len() <= keep {
@@ -785,6 +1555,115 @@ fn stable_token(s: &str) -> String {
 
 /// The Luhn (mod-10) checksum used by payment-card numbers. `s` may contain spaces/dashes; only the
 /// digits are considered. Returns false for an out-of-range digit count.
+/// Whether a context word ends before `at` and starts in the [`CONTEXT_WINDOW`] bytes before it.
+/// The slice searched reaches one character further back, so a word cut by the window's edge
+/// (`ic` at the end of `music`) is judged by the character really before it, not taken as a word
+/// that starts the text.
+fn has_context(ctx: &Regex, text: &str, at: usize) -> bool {
+    let mut from = at.saturating_sub(CONTEXT_WINDOW);
+    while !text.is_char_boundary(from) {
+        from += 1;
+    }
+    // One character before the window, when there is one: the word's left boundary.
+    let lead = text[..from].chars().next_back().map_or(0, char::len_utf8);
+    let slice = &text[from - lead..at];
+    ctx.find_iter(slice).any(|w| {
+        // A match at the slice start without the lead character is the `^` alternative: a word
+        // starting outside the window (lead > 0) or at the text start (lead == 0, allowed).
+        lead == 0 || w.start() > 0 || !slice.starts_with(|c: char| c.is_alphanumeric())
+    })
+}
+
+/// A case-insensitive regex matching any of the `|`-separated context words as whole words.
+fn context_re(words: &str) -> Result<Regex> {
+    Regex::new(&format!(r"(?i)(?:^|[^\pL\pN])(?:{words})(?:$|[^\pL\pN])"))
+        .context("compiling a DLP context pattern")
+}
+
+/// The ASCII digits of `s`, separators dropped.
+fn digits_of(s: &str) -> Vec<u8> {
+    s.bytes()
+        .filter(u8::is_ascii_digit)
+        .map(|b| b - b'0')
+        .collect()
+}
+
+/// Two digits as a number.
+fn two(d: &[u8]) -> u8 {
+    d[0] * 10 + d[1]
+}
+
+/// A real date, given the year's last two digits (the century is not known): 29 February only in
+/// a year divisible by four, `00` included, since 2000 was a leap year.
+fn real_date(day: u8, month: u8, yy: u8) -> bool {
+    let last = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if yy.is_multiple_of(4) => 29,
+        2 => 28,
+        _ => return false,
+    };
+    (1..=last).contains(&day)
+}
+
+/// Malaysia MyKad (`YYMMDD-PB-NNNN`): a real birth date and a place-of-birth code that the
+/// National Registration Department issues (01–16 and 21–59 for the states, 60–99 for other
+/// countries, less the unassigned 69, 70, 73, 80, 81 and 94–97).
+fn mykad_valid(s: &str) -> bool {
+    let d = digits_of(s);
+    if d.len() != 12 || !real_date(two(&d[4..6]), two(&d[2..4]), two(&d[0..2])) {
+        return false;
+    }
+    matches!(two(&d[6..8]), 1..=16 | 21..=68 | 71 | 72 | 74..=79 | 82..=93 | 98 | 99)
+}
+
+/// Singapore NRIC/FIN with an S, T, F or G prefix: the mod-11 check letter over the seven digits,
+/// weights 2 7 6 5 4 3 2, plus 4 for T and G.
+fn sg_nric_valid(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 9 {
+        return false;
+    }
+    let prefix = b[0].to_ascii_uppercase();
+    let weights = [2u32, 7, 6, 5, 4, 3, 2];
+    let mut sum: u32 = b[1..8]
+        .iter()
+        .zip(weights)
+        .map(|(c, w)| u32::from(c - b'0') * w)
+        .sum();
+    if matches!(prefix, b'T' | b'G') {
+        sum += 4;
+    }
+    let table: &[u8; 11] = match prefix {
+        b'S' | b'T' => b"JZIHGFEDCBA",
+        b'F' | b'G' => b"XWUTRQPNMLK",
+        _ => return false,
+    };
+    table[(sum % 11) as usize] == b[8].to_ascii_uppercase()
+}
+
+/// Indonesia NIK (`PPRRDD DDMMYY SSSS`): a province code in use, a regency and district that are
+/// not `00`, a real birth date (the day plus 40 for a woman) and a serial that is not `0000`.
+fn nik_valid(s: &str) -> bool {
+    let d = digits_of(s);
+    if d.len() != 16 {
+        return false;
+    }
+    let province = matches!(
+        two(&d[0..2]),
+        11..=19 | 21 | 31..=36 | 51..=53 | 61..=65 | 71..=76 | 81 | 82 | 91..=96
+    );
+    let mut day = two(&d[6..8]);
+    if day > 40 {
+        day -= 40;
+    }
+    province
+        && two(&d[2..4]) != 0
+        && two(&d[4..6]) != 0
+        && real_date(day, two(&d[8..10]), two(&d[10..12]))
+        && d[12..].iter().any(|&x| x != 0)
+}
+
 fn luhn_valid(s: &str) -> bool {
     let digits: Vec<u8> = s
         .bytes()
@@ -845,12 +1724,18 @@ fn merge_findings(mut findings: Vec<Finding>) -> Vec<Finding> {
     for f in findings {
         match merged.last_mut() {
             Some(last) if f.start <= last.end => {
+                // A national ID on exactly the span of a card number (a NIK that passes Luhn) is
+                // the more specific finding: it keeps its own category.
+                let more_specific = f.score == last.score
+                    && (f.start, f.end) == (last.start, last.end)
+                    && last.category == "credit_card"
+                    && NATIONAL_IDS.contains(&f.category);
                 if f.end > last.end {
                     last.end = f.end;
                 }
                 // Adopt the stronger finding's identity as a unit (category + score), so the two
                 // stay internally consistent across the merge.
-                if f.score > last.score {
+                if f.score > last.score || more_specific {
                     last.category = f.category;
                     last.score = f.score;
                 }
@@ -1112,6 +1997,184 @@ mod tests {
             .scan("ref 1234 5678 9012 3456 end")
             .iter()
             .any(|f| f.category == "credit_card"));
+    }
+
+    fn ids_engine(ids: &[&str]) -> DlpEngine {
+        DlpEngine::build(&DlpCfg {
+            mode: "redact".into(),
+            national_ids: ids.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        })
+        .unwrap()
+        .unwrap()
+    }
+
+    fn ids_in(e: &DlpEngine, text: &str) -> Vec<(&'static str, String)> {
+        e.scan(text)
+            .into_iter()
+            .map(|f| (f.category, text[f.start..f.end].to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn national_ids_are_off_by_default_and_unknown_names_fail() {
+        let e = engine("report");
+        assert!(e
+            .scan("IC 880101-14-5678, NRIC S1234567D, NIK 3201014501900001")
+            .iter()
+            .all(|f| !NATIONAL_IDS.contains(&f.category)));
+        for mode in ["report", "off"] {
+            let err = DlpEngine::build(&DlpCfg {
+                mode: mode.into(),
+                national_ids: vec!["my_ic".into()],
+                ..Default::default()
+            })
+            .err()
+            .expect("unknown national id, DLP on or off");
+            assert!(err.to_string().contains("my_ic"), "{err}");
+        }
+        for id in NATIONAL_IDS {
+            assert!(CATEGORIES.contains(id), "{id} is a category");
+        }
+    }
+
+    #[test]
+    fn mykad_checks_the_date_and_place_of_birth() {
+        let e = ids_engine(&["my_mykad"]);
+        let m = |t: &str| ids_in(&e, t);
+        // Written with separators: flagged without a context word.
+        assert_eq!(
+            m("born 880101-14-5678."),
+            vec![("my_mykad", "880101-14-5678".into())]
+        );
+        assert_eq!(
+            m("ref 880101 14 5678"),
+            vec![("my_mykad", "880101 14 5678".into())]
+        );
+        assert_eq!(m("000229-01-0001").len(), 1, "29 February 2000");
+        assert_eq!(m("880229-01-0001").len(), 1, "29 February 1988");
+        assert!(
+            m("990229-01-0001").is_empty(),
+            "no 29 February in a year ending 99"
+        );
+        assert_eq!(m("990228-01-0001").len(), 1);
+        // A month, day or place code that is not real.
+        for bad in [
+            "881301-14-5678",
+            "880230-14-5678",
+            "880100-14-5678",
+            "880101-00-5678",
+            "880101-70-5678",
+            "880101-97-5678",
+        ] {
+            assert!(m(bad).is_empty(), "{bad}");
+        }
+        // A bare 12-digit run only after a word like IC.
+        assert!(m("order 880101145678 shipped").is_empty());
+        assert_eq!(
+            m("No. IC: 880101145678"),
+            vec![("my_mykad", "880101145678".into())]
+        );
+        assert_eq!(m(r#"{"mykad":"880101145678"}"#).len(), 1);
+        assert!(
+            m("music 880101145678").is_empty(),
+            "ic inside a word is not context"
+        );
+        let far = format!("IC {} 880101145678", "x".repeat(40));
+        assert!(m(&far).is_empty(), "context more than 40 bytes back");
+        // The window edge cuts `music` to `ic`: still not a word.
+        let cut = format!("music{}880101145678", " ".repeat(38));
+        assert!(m(&cut).is_empty(), "a word cut by the window edge");
+        // A real IC starting right at the window edge counts, at the text start or after a space.
+        let edge = format!("IC{}880101145678", " ".repeat(38));
+        assert_eq!(m(&edge).len(), 1, "IC at the text start, 40 bytes back");
+        assert_eq!(
+            m(&format!("x {edge}")).len(),
+            1,
+            "IC after a space, 40 bytes back"
+        );
+    }
+
+    #[test]
+    fn sg_nric_checks_the_letter() {
+        let e = ids_engine(&["sg_nric"]);
+        let m = |t: &str| ids_in(&e, t);
+        for ok in [
+            "S1234567D",
+            "T1234567J",
+            "F1234567N",
+            "G1234567X",
+            "s1234567d",
+        ] {
+            assert_eq!(
+                m(&format!("id {ok} here")),
+                vec![("sg_nric", ok.into())],
+                "{ok}"
+            );
+        }
+        for bad in [
+            "S1234567A",
+            "T1234567D",
+            "F1234567X",
+            "A1234567D",
+            "S123456D",
+        ] {
+            assert!(m(bad).is_empty(), "{bad}");
+        }
+        // The M series is flagged only after a word like FIN.
+        assert!(m("part M1234567K").is_empty());
+        assert_eq!(m("FIN: M1234567K"), vec![("sg_nric", "M1234567K".into())]);
+    }
+
+    #[test]
+    fn nik_needs_a_context_word_and_a_real_date() {
+        let e = ids_engine(&["id_nik"]);
+        let m = |t: &str| ids_in(&e, t);
+        // Female (day + 40), born 5 January 1990, in province 32.
+        assert!(m("ref 3201014501900001").is_empty(), "no context word");
+        assert_eq!(
+            m("NIK: 3201014501900001"),
+            vec![("id_nik", "3201014501900001".into())]
+        );
+        assert_eq!(m("no. KTP 3201010501900001").len(), 1);
+        assert_eq!(m(r#"{"nik":"3201014501900001"}"#).len(), 1);
+        assert!(m("unik 3201014501900001").is_empty(), "nik inside a word");
+        assert!(m("NIK 3201012902910001").is_empty(), "29 February 1991");
+        assert_eq!(m("NIK 3201012902920001").len(), 1, "29 February 1992");
+        for bad in [
+            "1001014501900001", // province 10
+            "3200014501900001", // regency 00
+            "3201004501900001", // district 00
+            "3201013201900001", // day 32
+            "3201014513900001", // month 13
+            "3201014501900000", // serial 0000
+        ] {
+            assert!(m(&format!("NIK {bad}")).is_empty(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn national_ids_redact_and_mask() {
+        let e = ids_engine(&["my_mykad", "sg_nric", "id_nik"]);
+        let text = "IC 880101-14-5678, NRIC S1234567D, NIK 3201014501900001";
+        let f = e.scan(text);
+        assert_eq!(
+            e.redact(text, &f),
+            "IC [REDACTED:my_mykad], NRIC [REDACTED:sg_nric], NIK [REDACTED:id_nik]"
+        );
+        // The streamed path runs them too.
+        assert_eq!(e.scan_stream(text).len(), 3);
+    }
+
+    #[test]
+    fn a_nik_that_passes_luhn_keeps_its_category() {
+        let e = ids_engine(&["id_nik"]);
+        let nik = "3201014501900007";
+        assert!(luhn_valid(nik) && nik_valid(nik));
+        let text = format!("NIK: {nik}");
+        assert_eq!(cats(&e.scan(&text)), vec!["id_nik"]);
+        // A card number alone is still a card.
+        assert_eq!(cats(&e.scan("card 4111111111111111")), vec!["credit_card"]);
     }
 
     #[test]
@@ -1421,5 +2484,272 @@ mod tests {
             "carry={}",
             carry.len()
         );
+    }
+
+    // ---- NER reads a JSON body's string values (gateway L3) -----------------------------------
+
+    #[test]
+    fn json_segments_are_the_string_values_with_offsets_into_the_body() {
+        let body = r#"{"model":"gpt-4o","messages":[{"role":"system","content":"Be brief."},{"role":"user","content":"Hi, I am Zoë \"Z\" Smith\nfrom KL"}],"temperature":0.2,"stream":false}"#;
+        let segs = json_text_segments(body).unwrap();
+        let texts: Vec<_> = segs.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec!["Be brief.", "Hi, I am Zoë \"Z\" Smith\nfrom KL"]
+        );
+        let s = &segs[1];
+        let at = |needle: &str| {
+            let st = s.text.find(needle).unwrap();
+            &body[s.raw_offset(st)..s.raw_offset(st + needle.len())]
+        };
+        assert_eq!(at("Zoë"), r"Zoë");
+        assert_eq!(at("\"Z\""), r#"\"Z\""#);
+        assert_eq!(at("Smith\nfrom"), r"Smith\nfrom");
+        assert_eq!(
+            &body[s.raw_offset(0)..s.raw_offset(s.text.len())],
+            r#"Hi, I am Zoë \"Z\" Smith\nfrom KL"#
+        );
+    }
+
+    #[test]
+    fn json_segments_skip_ids_enums_and_inline_images() {
+        let body = r#"[{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}},{"type":"input_audio","input_audio":{"data":"UklGRiQAAABXQVZF","format":"wav"}},{"type":"text","text":"caption by Ann"},"plain",3,-1.5e3,null,true,{"id":"chatcmpl-1","stop":["\n\n"]},{"type":"function_call_output","output":{"data":"Ann called back","tags":[["x",{"id":"y"}]]}}]"#;
+        let texts: Vec<_> = json_text_segments(body)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.text)
+            .collect();
+        // `data` is left out under `input_audio` only: elsewhere it can be prose.
+        assert_eq!(
+            texts,
+            vec!["caption by Ann", "plain", "Ann called back", "x"]
+        );
+    }
+
+    #[test]
+    fn non_json_and_broken_json_are_read_whole() {
+        assert!(json_text_segments("Alice wrote this").is_none());
+        assert!(json_text_segments(r#"{"a":"unterminated"#).is_none());
+        assert!(json_text_segments(r#"{"a":"bad \q escape"}"#).is_none());
+        assert!(json_text_segments(r#"{"a":"\u+123"}"#).is_none());
+        assert!(json_text_segments(r#"]"#).is_none());
+        // Anything after the root value, or a bare word inside it, is not JSON: read whole.
+        assert!(json_text_segments(r#"{"a":"x"}}"#).is_none());
+        assert!(json_text_segments(r#"{"a":"x"} Alice Smith"#).is_none());
+        assert!(json_text_segments("[Draft] Alice Smith wrote this").is_none());
+        assert!(json_text_segments("[1, 2] Alice").is_none());
+        assert!(json_text_segments(r#"{"a":01}"#).is_none());
+        assert!(json_text_segments(r#"{"a":.5}"#).is_none());
+        // Out-of-place commas, colons, keys and values are not JSON either.
+        for bad in [
+            r#"{"role":"user" "content":"Alice Smith"}"#,
+            r#"{"role":"user",,"content":"x"}"#,
+            r#"{"role":"user","content"}"#,
+            r#"{"role"::"user"}"#,
+            r#"{"role":"user",}"#,
+            r#"["a" "b"]"#,
+            r#"["a",]"#,
+            r#"[,"a"]"#,
+            r#"{"a":1 2}"#,
+            r#"{"a":{"b":1}"c":2}"#,
+            r#"{"a":[1]]"#,
+            r#"{:"a"}"#,
+            r#"["a":1]"#,
+        ] {
+            assert!(json_text_segments(bad).is_none(), "accepted {bad}");
+        }
+        // A raw control character inside a string, or whitespace JSON does not allow.
+        assert!(json_text_segments("{\"role\":\"Alice\nSmith\"}").is_none());
+        assert!(json_text_segments("{\"a\":\"tab\there\"}").is_none());
+        assert!(json_text_segments("{\"role\":\"user\",\u{c}\"content\":\"Alice\"}").is_none());
+        assert!(json_text_segments("{\"a\":1}\u{b}").is_none());
+        assert!(json_text_segments("\u{c}{\"a\":1}").is_none());
+        // Whitespace after it, numbers and literals are fine.
+        assert!(json_text_segments("{\"a\":[-0.5e+3,1E2,0,true,false,null]}\n  ").is_some());
+        assert!(json_text_segments(" \t\r\n{ \"a\" :\t\"b\\nc\" }\r\n").is_some());
+        assert!(json_text_segments(r#" { } "#).is_some());
+        assert!(json_text_segments(r#"[[],{},{"a":{"b":[1,{"c":null}]}}]"#).is_some());
+    }
+
+    #[test]
+    fn surrogates_decode_and_map() {
+        let body = r#"["😀 x","\ud800 y"]"#;
+        let segs = json_text_segments(body).unwrap();
+        assert_eq!(segs[0].text, "😀 x");
+        assert_eq!(segs[1].text, "\u{FFFD} y");
+        let s = &segs[0];
+        let x = s.text.find('x').unwrap();
+        assert_eq!(&body[s.raw_offset(x)..s.raw_offset(x + 1)], "x");
+        assert_eq!(&body[s.raw_offset(0)..s.raw_offset(4)], r"😀");
+    }
+
+    #[test]
+    fn a_joined_span_maps_into_its_own_segment() {
+        let body = r#"{"a":"one","b":"two\tthree"}"#;
+        let segs = json_text_segments(body).unwrap();
+        // Joined: "one\n\ntwo\tthree": "one" at 0, "two\tthree" at 5.
+        let starts = [0, 5];
+        assert_eq!(map_joined_span(&segs, &starts, 9, 14), vec![(21, 26)]);
+        assert_eq!(&body[21..26], "three");
+        // The separator maps to nothing.
+        assert_eq!(map_joined_span(&segs, &starts, 0, 4), vec![(6, 9)]);
+        assert_eq!(&body[6..9], "one");
+        assert!(map_joined_span(&segs, &starts, 3, 5).is_empty());
+        // A span across two values maps into both.
+        assert_eq!(
+            map_joined_span(&segs, &starts, 1, 8),
+            vec![(7, 9), (16, 19)]
+        );
+        assert_eq!((&body[7..9], &body[16..19]), ("ne", "two"));
+    }
+
+    #[test]
+    fn mask_keeps_decoded_characters_of_json_content() {
+        // `Smit\u0068` reads `Smith`: the tail kept is `mith`, not `0068`.
+        assert_eq!(mask_keep_last4(r"Alice Smit\u0068"), "*******mith");
+        // An escape that survives into the kept tail is written back escaped.
+        assert_eq!(mask_keep_last4(r#"Ann \"Jo\""#), r#"****\"Jo\""#);
+        // Plain text without escapes is unchanged.
+        assert_eq!(mask_keep_last4("4111111111111111"), "************1111");
+    }
+
+    #[tokio::test]
+    async fn scan_buffered_without_ner_is_the_deterministic_scan() {
+        let e = engine("redact");
+        let text = r#"{"content":"mail a@b.co"}"#;
+        let scan = e.scan_buffered(text).await;
+        assert_eq!(scan.findings, e.scan(text));
+        assert_eq!(scan.ner.status, NerStatus::Off);
+        assert!(!scan.ner_unavailable_blocks);
+    }
+
+    // ---- With the model: the stand-in in edgeguard-ner/tests/fixtures (`alice` B-PER, `smith` I-PER).
+
+    #[cfg(feature = "ner")]
+    fn ner_engine(mode: &str, tweak: impl FnOnce(&mut DlpCfg)) -> DlpEngine {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/edgeguard-ner/tests/fixtures/");
+        let mut cfg = DlpCfg {
+            mode: mode.into(),
+            ..Default::default()
+        };
+        cfg.ner.enabled = true;
+        cfg.ner.model_path = format!("{dir}tiny-ner.onnx");
+        cfg.ner.tokenizer_path = format!("{dir}tiny-tokenizer.json");
+        cfg.ner.labels = vec!["O".into(), "B-PER".into(), "I-PER".into()];
+        cfg.ner.max_seq_len = 32;
+        cfg.ner.max_windows = 0;
+        tweak(&mut cfg);
+        DlpEngine::build(&cfg).unwrap().unwrap()
+    }
+
+    #[cfg(feature = "ner")]
+    #[tokio::test]
+    async fn ner_reads_the_last_message_of_a_long_chat_request() {
+        let system = "the ".repeat(300);
+        let body = format!(
+            r#"{{"model":"alice","messages":[{{"role":"system","content":"{system}"}},{{"role":"user","content":"I am Alice Smith"}}]}}"#
+        );
+        let e = ner_engine("redact", |_| {});
+        let scan = e.scan_buffered(&body).await;
+        assert_eq!(scan.ner.status, NerStatus::Ran);
+        assert!(scan.ner.windows > 1, "windows: {}", scan.ner.windows);
+        let out = e.redact(&body, &scan.findings);
+        assert!(
+            out.contains(r#""content":"I am [REDACTED:person]""#),
+            "{out}"
+        );
+        // The `model` value is an identifier, never read by the model, so never redacted.
+        assert!(out.contains(r#""model":"alice""#), "{out}");
+        serde_json::from_str::<serde_json::Value>(&out).expect("still JSON");
+    }
+
+    #[cfg(feature = "ner")]
+    #[tokio::test]
+    async fn ner_redacts_a_name_written_with_escapes() {
+        let body = r#"{"content":"from alice\tsmith"}"#;
+        let e = ner_engine("redact", |_| {});
+        let scan = e.scan_buffered(body).await;
+        let out = e.redact(body, &scan.findings);
+        assert_eq!(out, r#"{"content":"from [REDACTED:person]"}"#);
+    }
+
+    #[cfg(feature = "ner")]
+    #[tokio::test]
+    async fn a_name_split_across_two_values_is_redacted_in_both() {
+        let body = r#"{"first":"alice","last":"smith"}"#;
+        let e = ner_engine("redact", |_| {});
+        let scan = e.scan_buffered(body).await;
+        assert_eq!(
+            e.redact(body, &scan.findings),
+            r#"{"first":"[REDACTED:person]","last":"[REDACTED:person]"}"#
+        );
+    }
+
+    #[cfg(feature = "ner")]
+    #[tokio::test]
+    async fn ner_timeout_skips_or_blocks_and_keeps_deterministic_findings() {
+        let body = r#"{"content":"alice wrote a@b.co"}"#;
+        for (on, blocks) in [("skip", false), ("block", true)] {
+            let e = ner_engine("report", |c| {
+                c.ner.timeout_ms = 30;
+                c.ner.max_concurrent = 1;
+                c.ner.on_unavailable = on.into();
+            });
+            // Hold the only model slot, so the scan cannot start within its timeout.
+            let held = e.ner.as_ref().unwrap().slots.clone().acquire_owned().await;
+            let scan = e.scan_buffered(body).await;
+            drop(held);
+            assert_eq!(scan.ner.status, NerStatus::Timeout, "{on}");
+            assert_eq!(scan.ner_unavailable_blocks, blocks, "{on}");
+            assert!(scan.findings.iter().any(|f| f.category == "email"));
+            assert!(scan.findings.iter().all(|f| f.category != "person"));
+        }
+    }
+
+    #[cfg(feature = "ner")]
+    #[tokio::test]
+    async fn a_scan_waiting_for_a_slot_runs_once_it_is_free() {
+        // A deadline generous enough for a busy machine: this is about waiting, not timing out.
+        let e = Arc::new(ner_engine("report", |c| {
+            c.ner.timeout_ms = 30_000;
+            c.ner.max_concurrent = 2;
+        }));
+        let slots = e.ner.as_ref().unwrap().slots.clone();
+        let held = slots.clone().acquire_many_owned(2).await.unwrap();
+        let waiting = {
+            let e = Arc::clone(&e);
+            tokio::spawn(async move { e.scan_buffered(r#"{"content":"alice wrote"}"#).await })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !waiting.is_finished(),
+            "the scan waits while every slot is held"
+        );
+        drop(held);
+        let scan = waiting.await.unwrap();
+        assert_eq!(scan.ner.status, NerStatus::Ran);
+        assert!(scan.findings.iter().any(|f| f.category == "person"));
+    }
+
+    #[cfg(feature = "ner")]
+    #[test]
+    fn bad_ner_limits_fail_at_build() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/edgeguard-ner/tests/fixtures/");
+        for tweak in [
+            (|c: &mut DlpCfg| c.ner.on_unavailable = "panic".into()) as fn(&mut DlpCfg),
+            |c: &mut DlpCfg| c.ner.timeout_ms = 0,
+            |c: &mut DlpCfg| c.ner.max_concurrent = tokio::sync::Semaphore::MAX_PERMITS + 1,
+        ] {
+            let mut cfg = DlpCfg {
+                mode: "report".into(),
+                ..Default::default()
+            };
+            cfg.ner.enabled = true;
+            cfg.ner.model_path = format!("{dir}tiny-ner.onnx");
+            cfg.ner.tokenizer_path = format!("{dir}tiny-tokenizer.json");
+            cfg.ner.labels = vec!["O".into(), "B-PER".into()];
+            tweak(&mut cfg);
+            assert!(DlpEngine::build(&cfg).is_err());
+        }
     }
 }

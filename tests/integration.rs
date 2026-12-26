@@ -356,6 +356,79 @@ async fn api_key_gate_accepts_known_keys_only() {
     );
 }
 
+/// `auth.jwt.require`: a verified token without the scope is refused `403`, says which scope it
+/// needed (RFC 6750 `insufficient_scope`), and is counted as its own outcome; one with it passes.
+#[tokio::test]
+async fn jwt_required_scope_refuses_a_valid_token_without_it() {
+    let up = spawn_upstream().await;
+    let mut cfg = base_cfg(format!("http://{up}"));
+    cfg.auth = AuthCfg {
+        mode: "jwt".into(),
+        jwt: JwtCfg {
+            algorithm: "HS256".into(),
+            secret: "integration-secret".into(),
+            issuer: "edgeguard-it".into(),
+            require: [(
+                "scope".to_string(),
+                edgeguard::config::ClaimValues::One("api:write".into()),
+            )]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let proxy = spawn_proxy(cfg).await;
+    let call = |scope: &'static str| async move {
+        let token = sign_hs256(
+            "integration-secret",
+            json!({ "sub": "alice", "iss": "edgeguard-it", "exp": far_future(), "scope": scope }),
+        );
+        send_with_headers(
+            proxy,
+            "GET",
+            "/",
+            &[("authorization", &format!("Bearer {token}"))],
+            Bytes::new(),
+        )
+        .await
+    };
+
+    let read_only = call("api:read").await;
+    assert_eq!(read_only.status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        read_only.headers.get(header::WWW_AUTHENTICATE).unwrap(),
+        "Bearer error=\"insufficient_scope\", scope=\"api:write\""
+    );
+    assert_eq!(call("api:read api:write").await.status, StatusCode::OK);
+    // An invalid token is still a 401, not a 403: the claims of one are nobody's word.
+    let forged = sign_hs256(
+        "not-the-secret",
+        json!({ "sub": "mallory", "iss": "edgeguard-it", "exp": far_future(), "scope": "api:write" }),
+    );
+    assert_eq!(
+        send_with_headers(
+            proxy,
+            "GET",
+            "/",
+            &[("authorization", &format!("Bearer {forged}"))],
+            Bytes::new()
+        )
+        .await
+        .status,
+        StatusCode::UNAUTHORIZED
+    );
+    let m = scrape_until(
+        proxy,
+        "edgeguard_requests_total{outcome=\"insufficient_scope\"} 1\n",
+    )
+    .await;
+    assert!(
+        m.contains("edgeguard_requests_total{outcome=\"insufficient_scope\"} 1\n"),
+        "{m}"
+    );
+}
+
 #[tokio::test]
 async fn jwt_gate_hs256_validates_bearer_tokens() {
     let up = spawn_upstream().await;
@@ -1429,6 +1502,15 @@ async fn cors_preflight_and_decoration() {
     )
     .await;
     assert_eq!(pre.status, StatusCode::NO_CONTENT);
+    let m = scrape_until(
+        addr,
+        "edgeguard_requests_total{outcome=\"cors_preflight\"} 1\n",
+    )
+    .await;
+    assert!(
+        m.contains("edgeguard_requests_total{outcome=\"cors_preflight\"} 1\n"),
+        "{m}"
+    );
     assert_eq!(
         pre.headers
             .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
@@ -1504,6 +1586,16 @@ async fn ip_access_deny_and_allow() {
     deny_cfg.access.deny = vec!["127.0.0.1/32".into(), "::1/128".into()];
     let denied = spawn_proxy(deny_cfg).await;
     assert_eq!(get(denied, None).await.status, StatusCode::FORBIDDEN);
+    // Counted as itself, not as `other` (0.7): a deny spike shows on the dashboards.
+    let m = scrape_until(
+        denied,
+        "edgeguard_requests_total{outcome=\"ip_denied\"} 1\n",
+    )
+    .await;
+    assert!(
+        m.contains("edgeguard_requests_total{outcome=\"ip_denied\"} 1\n"),
+        "{m}"
+    );
 
     // Allowlist that excludes loopback -> 403 (whitelist semantics).
     let mut allow_other = base_cfg(format!("http://{upstream}"));
@@ -1614,6 +1706,11 @@ async fn websocket_passthrough_tunnels_bytes() {
     tokio::time::timeout(Duration::from_secs(5), exchange)
         .await
         .expect("websocket tunnel did not complete within 5s");
+    let m = scrape_until(addr, "edgeguard_requests_total{outcome=\"ws_upgrade\"} 1\n").await;
+    assert!(
+        m.contains("edgeguard_requests_total{outcome=\"ws_upgrade\"} 1\n"),
+        "{m}"
+    );
 }
 
 /// Upstream that reflects the `X-Request-Id` it received into a response header, so the test can
@@ -2387,6 +2484,49 @@ fn dlp_cfg(upstream: String, mode: &str) -> Config {
     cfg.auth.mode = "none".into();
     cfg.llm.dlp.mode = mode.into();
     cfg
+}
+
+/// With the `ner` feature: a name in the last message of a long chat request is redacted before it
+/// leaves, the JSON stays JSON, and the NER runs are counted. Uses the stand-in model in
+/// `edgeguard-ner/tests/fixtures` (`alice` is B-PER, `smith` I-PER).
+#[cfg(feature = "ner")]
+#[tokio::test]
+async fn dlp_ner_redacts_a_name_past_the_first_window() {
+    let up = spawn_echo_body_upstream().await;
+    let mut cfg = dlp_cfg(format!("http://{up}"), "redact");
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/edgeguard-ner/tests/fixtures/");
+    cfg.llm.dlp.ner.enabled = true;
+    cfg.llm.dlp.ner.model_path = format!("{dir}tiny-ner.onnx");
+    cfg.llm.dlp.ner.tokenizer_path = format!("{dir}tiny-tokenizer.json");
+    cfg.llm.dlp.ner.labels = vec!["O".into(), "B-PER".into(), "I-PER".into()];
+    cfg.llm.dlp.ner.max_seq_len = 32;
+    let proxy = spawn_proxy(cfg).await;
+
+    let system = "the ".repeat(150);
+    let body = Bytes::from(format!(
+        r#"{{"model":"gpt-4o","messages":[{{"role":"system","content":"{system}"}},{{"role":"user","content":"I am Alice Smith"}}]}}"#
+    ));
+    let r = send(proxy, "POST", "/v1/chat/completions", None, body).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert!(r.body.contains("I am [REDACTED:person]"), "{}", r.body);
+    assert!(!r.body.to_ascii_lowercase().contains("alice"), "{}", r.body);
+
+    let m = send(proxy, "GET", "/__edgeguard/metrics", None, Bytes::new()).await;
+    assert!(
+        m.body
+            .contains("edgeguard_llm_dlp_findings_total{category=\"person\"} 1"),
+        "{}",
+        m.body
+    );
+    let ok_scans: u64 = m
+        .body
+        .lines()
+        .find_map(|l| l.strip_prefix("edgeguard_llm_dlp_ner_scans_total{outcome=\"ok\"} "))
+        .unwrap_or_else(|| panic!("no successful-scan sample:\n{}", m.body))
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(ok_scans > 0, "{}", m.body);
 }
 
 #[tokio::test]

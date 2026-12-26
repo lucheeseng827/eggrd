@@ -4,7 +4,9 @@ Tested starting points for running eggrd 0.7.0 (`mancube/eggrd:0.7.0`, pinned by
 index digest `sha256:b19278b379a457e626954e148effffa2fe559613d55ff497fdaa862c8c4096f6`). Each
 directory has a README (when to use it, the architecture, a hardening checklist, how to verify)
 and a `smoke.sh` that brings the setup up, checks what the README promises, and takes it down.
-Every config passes `edgeguard doctor` with 0 errors on 0.7.0.
+Every config passes `edgeguard doctor` with 0 errors on 0.7.0, except the egress-mode ones,
+which need 0.8 (unreleased: a build of the tree): `egress/`'s, and `hybrid-pools/`'s egress
+proxy (`hybrid-pools/egress/edgeguard.toml`; its edge config passes on 0.7.0).
 
 | Setup | For | How it is tested |
 |---|---|---|
@@ -12,8 +14,10 @@ Every config passes `edgeguard doctor` with 0 errors on 0.7.0.
 | [`kubernetes/`](kubernetes/) | Kustomize: edge and app namespaces, default-deny NetworkPolicies, LoadBalancer or hostPort variant | **Run**: both variants on k3s v1.31 (`smoke-k3s.sh`) |
 | [`aws-nlb/`](aws-nlb/) | EKS behind an NLB with PROXY protocol v2 and the admin-port health check | **Validated** (doctor, kubeconform); eggrd's side **run** locally with HAProxy as the NLB. Not run on AWS here. |
 | [`aws-alb/`](aws-alb/) | An ALB (`forwarded_hops = 1`), CloudFront → ALB (`2`), GCP's external ALB (`2`), ALB mTLS passthrough, `trusted_proxy_names` | **Validated** (doctor, kubeconform, `terraform validate`); every behaviour **run** locally with nginx as the balancers. Not run on AWS or GCP here. |
-| [`hybrid-pools/`](hybrid-pools/) | A pool of on-prem and cloud targets, mTLS to upstreams, an egress proxy, ACME through it | **Run**: nginx, squid and Pebble stand-ins |
-| [`monitoring/`](monitoring/) | Prometheus + Grafana with monitoring bundle 1.6.2 and the 0.7 listener series | **Run**: against a live edge with traffic |
+| [`cloudflare/`](cloudflare/) | Behind a proxied Cloudflare record: Cloudflare's ranges *and* your own Authenticated Origin Pulls certificate, a script that keeps the ranges current, the login and one-time-code limits | **Run** behind a real Cloudflare zone (2026-11-14: Full (strict), Origin CA, Authenticated Origin Pulls with our own certificate, an origin open to the internet); every behaviour **run** locally with nginx as Cloudflare (`smoke.sh`); `update-ranges.sh` tested offline in CI (GNU and BusyBox) and checked weekly against the live lists. |
+| [`hybrid-pools/`](hybrid-pools/) | A pool of on-prem and cloud targets, mTLS to upstreams, ACME through an egress proxy that is a second eggrd in egress mode (0.8, unreleased: an image built from this tree; its `[egress]` imported from the Squid config it replaced) | **Run**: nginx and Pebble stand-ins, Docker or Podman (`EGGRD_IMAGE=eggrd:dev ./smoke.sh`) |
+| [`egress/`](egress/) | eggrd 0.8's egress mode (unreleased: an image built from this tree): a forward proxy that is the workloads' only way out, its allow list, and each refusal | **Run**: local origins only, Docker or Podman (`EGGRD_IMAGE=eggrd:dev ./smoke.sh`), locally or by a manual CI job (`workflow_dispatch`), not on each change |
+| [`monitoring/`](monitoring/) | Prometheus + Grafana with monitoring bundle 1.8.0 and the 0.7 listener series | **Run**: against a live edge with traffic |
 
 `tools/`: `host-rule.sh` (the interim Host allow-list rule), `mkpki.sh` (a throwaway test PKI),
 `kubeconform.sh`, and `smoke-lib.sh` (the scripts' shared helpers).

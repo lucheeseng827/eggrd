@@ -1,0 +1,16 @@
+{{- if and .Values.podDisruptionBudget.enabled (gt (int .Values.replicaCount) 1) }}
+# A node drain or a roll takes at most this many replicas at once.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "eggrd.fullname" . }}
+  labels:
+    {{- include "eggrd.labels" . | nindent 4 }}
+spec:
+  {{- /* A count, or a percentage such as "25%" (rounded up); `int` would make that 0. */}}
+  {{- $max := .Values.podDisruptionBudget.maxUnavailable }}
+  maxUnavailable: {{ if kindIs "string" $max }}{{ $max | quote }}{{ else }}{{ int $max }}{{ end }}
+  selector:
+    matchLabels:
+      {{- include "eggrd.selectorLabels" . | nindent 6 }}
+{{- end }}

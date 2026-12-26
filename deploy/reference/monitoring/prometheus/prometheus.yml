@@ -4,7 +4,7 @@ global:
 
 rule_files:
   - /etc/prometheus/alerts.yml        # the monitoring bundle's (monitoring/prometheus/alerts.yml)
-  - /etc/prometheus/rules-0.7.yml     # this setup's two 0.7 listener alerts
+  - /etc/prometheus/rules-0.7.yml     # this setup's X-Forwarded-For fallback alert
 
 scrape_configs:
   # The edge's admin listener. In Kubernetes, scrape the eggrd-admin Service (or a PodMonitor) from

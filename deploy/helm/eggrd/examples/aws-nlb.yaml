@@ -1,0 +1,56 @@
+# EKS behind an AWS Network Load Balancer with PROXY protocol v2, made by the AWS Load Balancer
+# Controller (v2.4+) from the chart's Service: eggrd terminates TLS, reads the client from the
+# PROXY header, and the NLB health-checks /__edgeguard/ready on the admin port. The settings of
+# deploy/reference/aws-nlb, as values.
+#
+#   helm install eggrd deploy/helm/eggrd -f deploy/helm/eggrd/examples/aws-nlb.yaml \
+#     --set upstream=http://web.app.svc.cluster.local:8080
+#
+# Set the NLB's subnets' CIDRs below (proxyProtocolTrusted and the NetworkPolicy), and create the
+# TLS Secret (cert-manager, or `kubectl create secret tls eggrd-tls ...`).
+allowedHosts: ["app.example.com"]
+
+forwarding:
+  proxyProtocol: true
+  # The NLB's subnets: its connections come from its own private addresses (IP targets).
+  proxyProtocolTrusted: ["10.0.0.0/24", "10.0.1.0/24"]
+
+# The NLB's deregistration (30 s below) takes longer than a Service's endpoints do.
+drain:
+  delaySeconds: 25
+  timeoutSeconds: 25
+  marginSeconds: 10
+
+service:
+  type: LoadBalancer
+  loadBalancerClass: service.k8s.aws/nlb
+  annotations:
+    service.beta.kubernetes.io/aws-load-balancer-type: external
+    # IP targets: the NLB sends to the pods directly, from its own addresses.
+    service.beta.kubernetes.io/aws-load-balancer-nlb-target-type: ip
+    service.beta.kubernetes.io/aws-load-balancer-scheme: internet-facing
+    # PROXY protocol v2 on every listener; eggrd reads it before the TLS handshake.
+    service.beta.kubernetes.io/aws-load-balancer-proxy-protocol: "*"
+    # HTTP check of /ready on the admin port: 503 the moment a pod starts draining. eggrd reads
+    # the NLB's v2 LOCAL header there.
+    service.beta.kubernetes.io/aws-load-balancer-healthcheck-protocol: http
+    service.beta.kubernetes.io/aws-load-balancer-healthcheck-port: "9090"
+    service.beta.kubernetes.io/aws-load-balancer-healthcheck-path: /__edgeguard/ready
+    service.beta.kubernetes.io/aws-load-balancer-healthcheck-interval: "10"
+    service.beta.kubernetes.io/aws-load-balancer-healthcheck-healthy-threshold: "2"
+    service.beta.kubernetes.io/aws-load-balancer-healthcheck-unhealthy-threshold: "2"
+    # Client IP preservation off (with it on, eggrd refuses the clients' PROXY headers as
+    # untrusted), and a deregistration delay longer than drain.delaySeconds.
+    service.beta.kubernetes.io/aws-load-balancer-target-group-attributes: deregistration_delay.timeout_seconds=30,preserve_client_ip.enabled=false
+
+# Only the NLB reaches the edge: its subnets on the traffic ports and on the admin port, where its
+# health checks go. Add Prometheus's namespace to adminFrom.
+networkPolicy:
+  enabled: true
+  ingressFrom:
+    - ipBlock: { cidr: 10.0.0.0/24 }
+    - ipBlock: { cidr: 10.0.1.0/24 }
+  adminFrom:
+    - ipBlock: { cidr: 10.0.0.0/24 }
+    - ipBlock: { cidr: 10.0.1.0/24 }
+    - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: monitoring } }

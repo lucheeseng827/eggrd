@@ -46,6 +46,9 @@ pub struct UpstreamTls {
 /// How to reach one upstream over TLS.
 struct Profile {
     config: Arc<ClientConfig>,
+    /// `config` offering only `h2` in ALPN, for a pool that speaks HTTP/2 to its targets
+    /// (`protocol = "http2"`). The same trust, client certificate and session cache otherwise.
+    h2_config: Arc<ClientConfig>,
     /// Overrides the URL's host as the name verified and sent as SNI.
     server_name: Option<ServerName<'static>>,
 }
@@ -66,23 +69,29 @@ impl UpstreamTls {
     /// listed twice.
     pub fn from_cfg(cfg: &UpstreamTlsCfg) -> Result<Self> {
         let mut identities: HashMap<(String, String), Arc<CertStore>> = HashMap::new();
-        let mut build =
-            |ca_path: &str, cert_path: &str, key_path: &str, server_name: &str, used_by: &str| {
-                build_profile(
-                    ca_path,
-                    cert_path,
-                    key_path,
-                    server_name,
-                    used_by,
-                    &mut identities,
-                )
-            };
+        let mut build = |ca_path: &str,
+                         cert_path: &str,
+                         key_path: &str,
+                         server_name: &str,
+                         pq: crate::tls::PostQuantum,
+                         used_by: &str| {
+            build_profile(
+                ca_path,
+                cert_path,
+                key_path,
+                server_name,
+                pq,
+                used_by,
+                &mut identities,
+            )
+        };
 
         let default = build(
             &cfg.ca_path,
             &cfg.cert_path,
             &cfg.key_path,
             &cfg.server_name,
+            cfg.post_quantum_mode()?,
             "upstream",
         )
         .context("[upstream_tls]")?;
@@ -105,6 +114,7 @@ impl UpstreamTls {
                 &cert,
                 &key_file,
                 &inherit(&t.server_name, &cfg.server_name),
+                cfg.target_post_quantum(t)?,
                 &format!("upstream:{}", t.target),
             )
             .with_context(|| format!("[[upstream_tls.targets]] target = {:?}", t.target))?;
@@ -150,6 +160,7 @@ fn build_profile(
     cert_path: &str,
     key_path: &str,
     server_name: &str,
+    pq: crate::tls::PostQuantum,
     used_by: &str,
     identities: &mut HashMap<(String, String), Arc<CertStore>>,
 ) -> Result<Profile> {
@@ -162,7 +173,8 @@ fn build_profile(
             .entry((cert_path.to_string(), key_path.to_string()))
             .or_insert_with(|| Arc::clone(identity.store()));
     }
-    let config = crate::outbound::client_config(roots, identity)?;
+    let config =
+        crate::outbound::client_config(roots, identity, Arc::new(crate::tls::provider_for(pq)))?;
 
     let server_name = if server_name.is_empty() {
         None
@@ -172,10 +184,50 @@ fn build_profile(
                 .with_context(|| format!("server_name {server_name:?} is not a DNS name or IP"))?,
         )
     };
+    let mut h2_config = config.clone();
+    h2_config.alpn_protocols = vec![b"h2".to_vec()];
     Ok(Profile {
         config: Arc::new(config),
+        h2_config: Arc::new(h2_config),
         server_name,
     })
+}
+
+/// TLS handshakes the edge completed to each `https://` upstream (`scheme://host:port`, as the
+/// other per-upstream series name it), full or resumed: one per connection the pool opens, so with
+/// that upstream's requests they say how often it opens one
+/// (`edgeguard_upstream_tls_handshakes_total`). A health check to the target's own address uses the
+/// same pool and counts; one on another port or host ([`UpstreamConnector::with_tls_of`]) does not.
+#[derive(Debug, Default)]
+pub struct UpstreamHandshakes(std::sync::Mutex<std::collections::BTreeMap<String, [u64; 2]>>);
+
+/// At most this many upstreams are counted apart; any more share one `_over_cap` series. Upstreams
+/// come from the config, so this is never reached but by a config with hundreds of them.
+const MAX_HANDSHAKE_SERIES: usize = 256;
+
+/// The handshake kinds counted, in [`UpstreamHandshakes::snapshot`]'s order.
+pub const HANDSHAKE_KINDS: [&str; 2] = ["full", "resumed"];
+
+impl UpstreamHandshakes {
+    fn record(&self, upstream: String, resumed: bool) {
+        let mut map = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let key = if map.len() >= MAX_HANDSHAKE_SERIES && !map.contains_key(&upstream) {
+            "_over_cap".to_string()
+        } else {
+            upstream
+        };
+        map.entry(key).or_default()[usize::from(resumed)] += 1;
+    }
+
+    /// Each upstream's handshakes so far, by [`HANDSHAKE_KINDS`].
+    pub fn snapshot(&self) -> Vec<(String, [u64; 2])> {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .map(|(k, v)| (k.clone(), *v))
+            .collect()
+    }
 }
 
 /// The upstream client's connector: TCP for `http://`, TCP then TLS for `https://`.
@@ -183,12 +235,18 @@ fn build_profile(
 pub struct UpstreamConnector {
     http: HttpConnector,
     tls: Arc<UpstreamTls>,
+    /// Shared by its clones (a health check's included), and read by the metrics.
+    handshakes: Arc<UpstreamHandshakes>,
     connect_timeout: Option<std::time::Duration>,
     /// Pick the TLS settings of this `(host, port)` rather than of the one dialled, and verify
     /// this host's name unless they name another. Set only on the connector a health check uses
     /// for another port or host of an `https://` target, so the check verifies and presents as
     /// requests to that target do.
     tls_as: Option<(String, u16)>,
+    /// Offer only `h2` in ALPN, and refuse a TLS upstream that does not agree to it. Set on the
+    /// connector of the HTTP/2 client ([`UpstreamConnector::http2`]); a plain `http://` upstream
+    /// is spoken to in HTTP/2 from the first byte (prior knowledge), so there is nothing to offer.
+    h2: bool,
 }
 
 impl UpstreamConnector {
@@ -204,9 +262,26 @@ impl UpstreamConnector {
         UpstreamConnector {
             http,
             tls,
+            handshakes: Arc::default(),
             connect_timeout,
             tls_as: None,
+            h2: false,
         }
+    }
+
+    /// This connector for the HTTP/2 client: TLS offers `h2` alone in ALPN, and a handshake that
+    /// does not settle on it fails, rather than leaving an HTTP/1.1 server to read an HTTP/2
+    /// preface. Its handshakes are counted with this one's.
+    pub fn http2(&self) -> UpstreamConnector {
+        UpstreamConnector {
+            h2: true,
+            ..self.clone()
+        }
+    }
+
+    /// The TLS handshakes this connector and its clones have completed.
+    pub fn handshakes(&self) -> Arc<UpstreamHandshakes> {
+        Arc::clone(&self.handshakes)
     }
 
     /// This connector, choosing the TLS settings of `target` (an upstream base URL) whatever
@@ -215,9 +290,13 @@ impl UpstreamConnector {
     /// check on another port or host (`health_check.port`, `check_host`), which would otherwise be
     /// looked up by where it dials and get the defaults. Itself, for a target that is not
     /// `https://`.
+    ///
+    /// Its handshakes are not counted with the requests' (`edgeguard_upstream_tls_handshakes_total`):
+    /// it dials an address no request goes to, a new connection for each check.
     pub fn with_tls_of(&self, target: &str) -> UpstreamConnector {
         UpstreamConnector {
             tls_as: target_key(target).ok(),
+            handshakes: Arc::default(),
             ..self.clone()
         }
     }
@@ -237,6 +316,8 @@ impl Service<Uri> for UpstreamConnector {
         let tls = Arc::clone(&self.tls);
         let connect_timeout = self.connect_timeout;
         let tls_as = self.tls_as.clone();
+        let handshakes = Arc::clone(&self.handshakes);
+        let h2 = self.h2;
         Box::pin(async move {
             match uri.scheme_str() {
                 Some("http") => Ok(UpstreamStream::Plain(http.call(uri).await?)),
@@ -253,7 +334,12 @@ impl Service<Uri> for UpstreamConnector {
                         Some(name) => name.clone(),
                         None => url_server_name(name_of)?,
                     };
-                    let config = Arc::clone(&profile.config);
+                    let config = Arc::clone(if h2 {
+                        &profile.h2_config
+                    } else {
+                        &profile.config
+                    });
+                    let label = format!("https://{host}:{}", uri.port_u16().unwrap_or(443));
                     let connect = async {
                         let tcp = http.call(uri).await?.into_inner();
                         let stream = TlsConnector::from(config).connect(server_name, tcp).await?;
@@ -270,6 +356,18 @@ impl Service<Uri> for UpstreamConnector {
                         }
                         None => connect.await?,
                     };
+                    if h2 && stream.get_ref().1.alpn_protocol() != Some(b"h2") {
+                        return Err(format!(
+                            "{label} did not agree to HTTP/2 in the TLS handshake (ALPN h2), \
+                             which protocol = \"http2\" needs"
+                        )
+                        .into());
+                    }
+                    let resumed = matches!(
+                        stream.get_ref().1.handshake_kind(),
+                        Some(rustls::HandshakeKind::Resumed)
+                    );
+                    handshakes.record(label, resumed);
                     Ok(UpstreamStream::Tls(Box::new(TokioIo::new(stream))))
                 }
                 other => Err(format!("unsupported upstream scheme {other:?}").into()),
@@ -446,6 +544,8 @@ impl UpstreamResult {
             if let Some(client) = err.downcast_ref::<hyper_util::client::legacy::Error>() {
                 connect |= client.is_connect();
             }
+            // A connector that is not connected: nothing reached the app, as with a refusal.
+            connect |= err.is::<crate::connect::NotConnected>();
             if let Some(hyper) = err.downcast_ref::<hyper::Error>() {
                 reset |= hyper.is_incomplete_message() || hyper.is_canceled();
             }
@@ -481,6 +581,22 @@ pub fn error_chain(e: &(dyn std::error::Error + 'static)) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// A health check on another port or host dials an address no request goes to: its
+    /// handshakes are kept apart from the requests' series.
+    #[test]
+    fn a_check_on_another_address_does_not_count_with_the_requests() {
+        let tls = Arc::new(UpstreamTls::from_cfg(&UpstreamTlsCfg::default()).unwrap());
+        let connector = UpstreamConnector::new(tls, None);
+        let same = connector.clone();
+        assert!(Arc::ptr_eq(&connector.handshakes(), &same.handshakes()));
+        let check = connector.with_tls_of("https://api.internal:8443");
+        assert!(!Arc::ptr_eq(&connector.handshakes(), &check.handshakes()));
+        check
+            .handshakes
+            .record("https://10.0.0.5:9443".into(), false);
+        assert!(connector.handshakes().snapshot().is_empty());
+    }
+
     use super::*;
     use crate::config::UpstreamTlsTarget;
 
@@ -667,5 +783,66 @@ mod tests {
             error_chain(&e),
             "client error (Connect): invalid peer certificate: UnknownIssuer"
         );
+    }
+}
+
+#[cfg(test)]
+mod post_quantum_tests {
+    use super::*;
+    use crate::config::UpstreamTlsTarget;
+
+    fn groups(tls: &UpstreamTls, host: &str, port: u16) -> Vec<String> {
+        tls.profile(host, port)
+            .config
+            .crypto_provider()
+            .kx_groups
+            .iter()
+            .map(|g| format!("{:?}", g.name()))
+            .collect()
+    }
+
+    /// `[upstream_tls] post_quantum` sets what every upstream is offered; a target's own value
+    /// overrides it for that upstream only, and an empty one inherits.
+    #[test]
+    fn each_upstream_is_offered_its_own_groups() {
+        let hybrid = ["X25519MLKEM768", "X25519", "secp256r1", "secp384r1"];
+        let classical = ["X25519", "secp256r1", "secp384r1"];
+        let target = |url: &str, pq: &str| UpstreamTlsTarget {
+            target: url.into(),
+            post_quantum: pq.into(),
+            ..Default::default()
+        };
+
+        let tls = UpstreamTls::from_cfg(&UpstreamTlsCfg {
+            targets: vec![
+                target("https://old.internal", "off"),
+                target("https://new.internal", ""),
+            ],
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(groups(&tls, "anything.example", 443), hybrid);
+        assert_eq!(groups(&tls, "old.internal", 443), classical);
+        assert_eq!(groups(&tls, "new.internal", 443), hybrid);
+
+        let tls = UpstreamTls::from_cfg(&UpstreamTlsCfg {
+            post_quantum: "off".into(),
+            targets: vec![
+                target("https://pq.internal", "prefer"),
+                target("https://inherits.internal", ""),
+            ],
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(groups(&tls, "anything.example", 443), classical);
+        assert_eq!(groups(&tls, "pq.internal", 443), hybrid);
+        assert_eq!(groups(&tls, "inherits.internal", 443), classical);
+
+        let e = UpstreamTls::from_cfg(&UpstreamTlsCfg {
+            targets: vec![target("https://typo.internal", "of")],
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert!(format!("{e:#}").contains("post_quantum"), "{e:#}");
     }
 }

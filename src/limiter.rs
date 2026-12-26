@@ -28,7 +28,7 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use tracing::warn;
@@ -105,6 +105,12 @@ impl Gcra {
             .saturating_sub(self.tolerance)
     }
 
+    /// How long (µs) a request refused at `now` must wait for the bucket to admit again: the
+    /// `Retry-After` of a `429`. Zero when it would be admitted now.
+    pub fn wait_us(&self, stored_tat: Option<u64>, now: u64) -> u64 {
+        self.next_admit_at(stored_tat, now).saturating_sub(now)
+    }
+
     /// The burst: how many admissions a fresh bucket allows (`tolerance / emission_interval`).
     pub fn burst(&self) -> u64 {
         self.tolerance / self.emission_interval.max(1)
@@ -168,8 +174,9 @@ enum Store {
 }
 
 impl Store {
-    /// Returns `Ok(true)` to admit, `Ok(false)` to reject, `Err` on a store failure.
-    async fn admit(&self, key: &str, g: &Gcra, now: u64) -> Result<bool> {
+    /// `Ok(None)` admits; `Ok(Some(µs))` refuses, and says how long until the key would be
+    /// admitted again; `Err` is a store failure.
+    async fn admit(&self, key: &str, g: &Gcra, now: u64) -> Result<Option<u64>> {
         match self {
             Store::Memory(s) => Ok(s.admit(key, g, now)),
             Store::Redis(s) => s.admit(key, g, now).await,
@@ -186,22 +193,23 @@ struct MemoryStore {
 }
 
 impl MemoryStore {
-    fn admit(&self, key: &str, g: &Gcra, now: u64) -> bool {
+    fn admit(&self, key: &str, g: &Gcra, now: u64) -> Option<u64> {
         let mut map = self.tats.lock().expect("limiter store mutex poisoned");
-        match gcra_admit(map.get(key).copied(), now, g) {
+        let stored = map.get(key).copied();
+        match gcra_admit(stored, now, g) {
             Some(new_tat) => {
                 map.insert(key.to_string(), new_tat);
-                true
+                None
             }
-            None => false,
+            None => Some(g.wait_us(stored, now).max(1)),
         }
     }
 }
 
 /// GCRA as a Redis Lua script: GET the TAT, run the same arithmetic as [`gcra_admit`], and SET
 /// the new TAT with a TTL only when the request is admitted — all atomically server-side, so
-/// concurrent replicas can't race the check against the update. Returns `1` to admit, `0` to
-/// reject.
+/// concurrent replicas can't race the check against the update. Returns `0` to admit, or, to
+/// reject, how many µs until it would admit (always > 0): the `Retry-After`.
 const GCRA_LUA: &str = r#"
 local tat = redis.call('GET', KEYS[1])
 local now = tonumber(ARGV[1])
@@ -216,12 +224,12 @@ end
 local new_tat = tat + interval
 local allow_at = new_tat - tolerance
 if now < allow_at then
-  return 0
+  return allow_at - now
 end
 local ttl_ms = math.ceil((new_tat - now) / 1000)
 if ttl_ms < 1 then ttl_ms = 1 end
 redis.call('SET', KEYS[1], new_tat, 'PX', ttl_ms)
-return 1
+return 0
 "#;
 
 /// Redis-backed shared store. The connection is established lazily on first use (so a replica
@@ -252,14 +260,14 @@ impl RedisStore {
         })
     }
 
-    async fn admit(&self, key: &str, g: &Gcra, now: u64) -> Result<bool> {
+    async fn admit(&self, key: &str, g: &Gcra, now: u64) -> Result<Option<u64>> {
         let manager = self
             .conn
             .get_or_try_init(|| redis::aio::ConnectionManager::new(self.client.clone()))
             .await
             .context("connecting to redis rate-limit store")?;
         let mut conn = manager.clone();
-        let admitted: i64 = self
+        let wait_us: i64 = self
             .script
             .key(key)
             .arg(now)
@@ -268,7 +276,7 @@ impl RedisStore {
             .invoke_async(&mut conn)
             .await
             .context("evaluating redis GCRA script")?;
-        Ok(admitted == 1)
+        Ok((wait_us > 0).then_some(wait_us as u64))
     }
 }
 
@@ -277,8 +285,9 @@ impl RedisStore {
 pub enum Admit {
     /// Within the limit — proceed.
     Allowed,
-    /// Over the limit — reject with `429`; the scope (`ip`/`route`/`key`) names which limit.
-    Limited(&'static str),
+    /// Over the limit — reject with `429`; the scope (`ip`/`route`/`key`) names which limit, and
+    /// the duration is how long until it would admit again (the `Retry-After`).
+    Limited(&'static str, Duration),
     /// The store failed and `fail_open` is off — reject with `503`.
     Error,
 }
@@ -375,8 +384,8 @@ impl DistributedLimiter {
 
     async fn admit(&self, key: &str, g: &Gcra, now: u64, scope: &'static str) -> Admit {
         match self.store.admit(key, g, now).await {
-            Ok(true) => Admit::Allowed,
-            Ok(false) => Admit::Limited(scope),
+            Ok(None) => Admit::Allowed,
+            Ok(Some(wait_us)) => Admit::Limited(scope, Duration::from_micros(wait_us)),
             Err(e) => {
                 if self.fail_open {
                     warn!(error = %format!("{e:#}"), scope, "rate-limit store error; failing open (allowing request)");
@@ -388,6 +397,29 @@ impl DistributedLimiter {
             }
         }
     }
+}
+
+/// Check `key` against a local (`governor`) limiter: `Err` with how long until it would admit
+/// again, when it refuses. Measured on a `DefaultClock`, as governor's own examples do (0.6 has no
+/// accessor for the limiter's own): quanta's clocks share one calibration, so its instants
+/// compare with the limiter's. One clock, built on the first refusal.
+pub fn check_local<K>(
+    limiter: &governor::RateLimiter<
+        K,
+        governor::state::keyed::DefaultKeyedStateStore<K>,
+        governor::clock::DefaultClock,
+    >,
+    key: &K,
+) -> std::result::Result<(), Duration>
+where
+    K: std::hash::Hash + Eq + Clone,
+{
+    use governor::clock::Clock;
+    static CLOCK: std::sync::OnceLock<governor::clock::DefaultClock> = std::sync::OnceLock::new();
+    limiter
+        .check_key(key)
+        .map(|_| ())
+        .map_err(|refused| refused.wait_time_from(CLOCK.get_or_init(Default::default).now()))
 }
 
 /// Current wall-clock time in microseconds since the Unix epoch (the GCRA TAT's basis).
@@ -462,6 +494,43 @@ mod tests {
     }
 
     #[test]
+    fn a_refusal_says_how_long_until_the_bucket_admits_again() {
+        // 1/min with a burst of 3: three at once, then the fourth waits a full interval.
+        let g = gcra("1/min", 3);
+        let now = 7_000_000_000;
+        let mut tat = None;
+        for _ in 0..3 {
+            tat = gcra_admit(tat, now, &g);
+        }
+        assert!(gcra_admit(tat, now, &g).is_none());
+        assert_eq!(g.wait_us(tat, now), 60_000_000);
+        // 20 s later, 40 s to go; and once it would admit, nothing to wait for.
+        assert_eq!(g.wait_us(tat, now + 20_000_000), 40_000_000);
+        assert_eq!(g.wait_us(tat, now + 60_000_000), 0);
+        assert!(gcra_admit(tat, now + 60_000_000, &g).is_some());
+    }
+
+    #[tokio::test]
+    async fn the_shared_store_refuses_with_the_wait() {
+        let rl = RateLimitCfg {
+            enabled: true,
+            rate: "1/min".into(),
+            burst: 1,
+            ..Default::default()
+        };
+        let limiter = DistributedLimiter::build(&rl, StoreMode::Memory).unwrap();
+        let ip: IpAddr = "192.0.2.9".parse().unwrap();
+        assert_eq!(limiter.check_ip_route(ip, "/").await, Admit::Allowed);
+        match limiter.check_ip_route(ip, "/").await {
+            Admit::Limited("ip", wait) => assert!(
+                wait > Duration::from_secs(59) && wait <= Duration::from_secs(60),
+                "{wait:?}"
+            ),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn gcra_admit_does_not_advance_tat_on_rejection() {
         let g = gcra("1/min", 1);
         let now = 2_000_000_000;
@@ -486,7 +555,10 @@ mod tests {
 
         // burst of 1: first allowed, second (same IP) limited under the "ip" scope.
         assert_eq!(limiter.check_ip_route(ip, "/").await, Admit::Allowed);
-        assert_eq!(limiter.check_ip_route(ip, "/").await, Admit::Limited("ip"));
+        assert!(matches!(
+            limiter.check_ip_route(ip, "/").await,
+            Admit::Limited("ip", _)
+        ));
         // A different IP has its own bucket.
         let ip2: IpAddr = "203.0.113.8".parse().unwrap();
         assert_eq!(limiter.check_ip_route(ip2, "/").await, Admit::Allowed);
@@ -512,10 +584,10 @@ mod tests {
 
         // /api/ uses the strict override (scope "route"); a non-/api/ path uses the global.
         assert_eq!(limiter.check_ip_route(ip, "/api/x").await, Admit::Allowed);
-        assert_eq!(
+        assert!(matches!(
             limiter.check_ip_route(ip, "/api/x").await,
-            Admit::Limited("route")
-        );
+            Admit::Limited("route", _)
+        ));
         assert_eq!(limiter.check_ip_route(ip, "/public").await, Admit::Allowed);
     }
 
@@ -536,7 +608,10 @@ mod tests {
         let limiter = DistributedLimiter::build(&rl, StoreMode::Memory).unwrap();
 
         assert_eq!(limiter.check_key("apikey:abc").await, Admit::Allowed);
-        assert_eq!(limiter.check_key("apikey:abc").await, Admit::Limited("key"));
+        assert!(matches!(
+            limiter.check_key("apikey:abc").await,
+            Admit::Limited("key", _)
+        ));
         // A different principal is independent.
         assert_eq!(limiter.check_key("apikey:def").await, Admit::Allowed);
     }
@@ -616,10 +691,17 @@ mod tests {
             Admit::Allowed => {}
             other => panic!("unexpected first admit: {other:?}"),
         }
-        // burst = 3: two more admitted, the fourth limited under the "ip" scope.
+        // burst = 3: two more admitted, the fourth limited under the "ip" scope, for about the
+        // minute the script says it has to wait.
         assert_eq!(limiter.check_ip_route(ip, "/").await, Admit::Allowed);
         assert_eq!(limiter.check_ip_route(ip, "/").await, Admit::Allowed);
-        assert_eq!(limiter.check_ip_route(ip, "/").await, Admit::Limited("ip"));
+        match limiter.check_ip_route(ip, "/").await {
+            Admit::Limited("ip", wait) => assert!(
+                wait > Duration::from_secs(59) && wait <= Duration::from_secs(60),
+                "{wait:?}"
+            ),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
         // A different IP keys a fresh bucket.
         let ip2: IpAddr = "203.0.113.21".parse().unwrap();
         assert_eq!(limiter.check_ip_route(ip2, "/").await, Admit::Allowed);
@@ -653,7 +735,10 @@ mod tests {
             other => panic!("unexpected first admit: {other:?}"),
         }
         // burst = 1: the second call for the same principal is limited under the "key" scope.
-        assert_eq!(limiter.check_key("apikey:abc").await, Admit::Limited("key"));
+        assert!(matches!(
+            limiter.check_key("apikey:abc").await,
+            Admit::Limited("key", _)
+        ));
         // A different principal has its own bucket.
         assert_eq!(limiter.check_key("apikey:def").await, Admit::Allowed);
     }

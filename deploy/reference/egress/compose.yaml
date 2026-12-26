@@ -1,0 +1,100 @@
+# eggrd 0.8 reference: egress mode. A workload whose only way out is eggrd's [egress] listener,
+# a listed origin it may reach through it, and destinations it may not. See README.md;
+# ./smoke.sh runs and checks it.
+#
+# Everything is local: three internal networks, no route off the machine. "workloads" holds the
+# client and eggrd; "origins" holds eggrd and the origins; "ops" holds eggrd's admin listener and
+# the container that reads it. The client is on "workloads" only, so
+# it has no route to an origin except through eggrd: proxy-only egress enforced by the topology,
+# as a NetworkPolicy enforces it on Kubernetes (the Helm chart's
+# examples/networkpolicy-egress-only-way-out.yaml).
+#
+# eggrd 0.8 is not released yet: EGGRD_IMAGE names an image built from this tree
+# (`docker build -t eggrd:dev .` in the crate root).
+name: ${COMPOSE_PROJECT_NAME:-eggrd-egress}
+
+x-hardened: &hardened
+  read_only: true
+  tmpfs: ["/tmp:size=16m"]
+  cap_drop: ["ALL"]
+  security_opt: ["no-new-privileges:true"]
+
+services:
+  edge:
+    <<: *hardened
+    image: ${EGGRD_IMAGE:-eggrd:dev}
+    command: ["--config", "/etc/edgeguard/edgeguard.toml"]
+    user: "65532:65532"
+    restart: unless-stopped
+    stop_grace_period: 20s
+    mem_limit: 192m
+    cpus: 0.5
+    pids_limit: 256
+    environment: { RUST_LOG: info }
+    volumes: ["./config:/etc/edgeguard:ro"]
+    # As a tampered DNS answer would: a listed name pointed at the cloud metadata address.
+    extra_hosts: ["metadata.example:169.254.169.254"]
+    networks:
+      workloads: { ipv4_address: 10.233.20.2 }
+      origins: { ipv4_address: 10.233.21.2 }
+      # The admin listener (/__edgeguard/metrics) binds this address only (admin_addr), so the
+      # workloads cannot reach it. In production this is where Prometheus scrapes from.
+      ops: { ipv4_address: 10.233.22.2 }
+
+  # Stands in for Prometheus: on "ops" only, it reads eggrd's admin listener. smoke.sh and you:
+  #   docker compose exec ops curl -s http://edge:9090/__edgeguard/metrics | grep egress
+  ops:
+    <<: *hardened
+    image: docker.io/curlimages/curl:8.11.1
+    command: ["sleep", "86400"]
+    user: "65532:65532"
+    networks: [ops]
+    depends_on: [edge]
+
+  # A workload: HTTPS_PROXY and HTTP_PROXY name the egress listener. smoke.sh runs curl in it.
+  client:
+    <<: *hardened
+    image: docker.io/curlimages/curl:8.11.1
+    command: ["sleep", "86400"]
+    user: "65532:65532"
+    environment:
+      HTTPS_PROXY: http://edge:3128
+      # curl reads only the lowercase name for http:// URLs (an uppercase HTTP_PROXY can be set
+      # by a CGI request header, "httpoxy"); other clients read the uppercase one.
+      http_proxy: http://edge:3128
+      HTTP_PROXY: http://edge:3128
+      NO_PROXY: ""
+    networks: [workloads]
+    depends_on: [edge]
+
+  # The listed origin (whoami echoes the request it got).
+  listed:
+    <<: *hardened
+    image: docker.io/traefik/whoami:v1.10.3
+    environment: { WHOAMI_NAME: listed, WHOAMI_PORT_NUMBER: "8000" }
+    networks:
+      origins:
+        ipv4_address: 10.233.21.10
+        aliases: [listed.example]
+
+  # An origin no list lets the workloads reach, under a name that is not listed and one that is
+  # but resolves to its private address.
+  other:
+    <<: *hardened
+    image: docker.io/traefik/whoami:v1.10.3
+    environment: { WHOAMI_NAME: other, WHOAMI_PORT_NUMBER: "8000" }
+    networks:
+      origins:
+        ipv4_address: 10.233.21.11
+        aliases: [other.example, inside.example]
+
+networks:
+  workloads:
+    internal: true
+    ipam: { config: [{ subnet: 10.233.20.0/24, ip_range: 10.233.20.128/25 }] }
+  origins:
+    internal: true
+    ipam: { config: [{ subnet: 10.233.21.0/24, ip_range: 10.233.21.128/25 }] }
+  ops:
+    internal: true
+    ipam: { config: [{ subnet: 10.233.22.0/24, ip_range: 10.233.22.128/25 }] }

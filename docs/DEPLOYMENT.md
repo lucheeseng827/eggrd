@@ -69,6 +69,26 @@ becomes the public listener and forwards to it.** Four ways to wire that:
   `FROM`, (3) per-platform deploy templates (Railway/Render/Fly) so "add EdgeGuard" is
   copy-paste.
 
+## Keep the ops endpoints private
+
+`/__edgeguard/metrics` names every consumer the edge authenticates, and `/__edgeguard/tls` and
+`/__edgeguard/upstreams` describe what sits behind it. By default (`server.admin_port = 0`) they
+share the public port with the proxy and answer anyone. Close them, in order of preference:
+
+1. **A private listener**: `server.admin_port = 9090` (or `ADMIN_PORT`), on `admin_addr`
+   `127.0.0.1` for a same-host scraper or a private interface's address. The public port then
+   serves only the proxy and the CSP sink, and any other `/__edgeguard/*` path there is `404`.
+   Point the platform's health check at the admin port.
+2. **A token**, where a second port is not an option: `EDGEGUARD_OPS_TOKEN` (or
+   `EDGEGUARD_OPS_TOKEN_FILE`) sets `server.ops_token`, and the three endpoints answer `401`
+   without `Authorization: Bearer <token>`. Health and readiness stay open for probes. A
+   Prometheus job sends it with `authorization: { credentials_file: /etc/prometheus/eggrd-ops }`.
+3. **The network**: a load-balancer or ingress rule that does not route `/__edgeguard/` from
+   outside.
+
+An edge that authenticates its callers and does none of these logs a warning at startup, and
+`edgeguard doctor` reports it.
+
 ## Platform notes
 
 - **Railway** — deploy the repo; set `APP_PORT=3000`. Railway injects `$PORT`; EdgeGuard
@@ -78,6 +98,11 @@ becomes the public listener and forwards to it.** Four ways to wire that:
 - **Fly.io** — see [`../examples/fly.toml`](../examples/fly.toml).
 - **VPS / Coolify** — run the binary under systemd, or `docker compose` with EdgeGuard as
   the front container.
+- **Kubernetes** — the Helm chart in [`../deploy/helm/eggrd`](../deploy/helm/eggrd/README.md)
+  (from 0.8): the admin listener on its own port and Service, drain timings the grace period
+  outlasts, a PodDisruptionBudget, `trusted_forwarders` required with `X-Forwarded-For`, a
+  `restricted` pod, and values for an AWS NLB or ALB. Or the kustomize setups in
+  [`../deploy/reference/kubernetes`](../deploy/reference/kubernetes/).
 
 > Health vs readiness: `/__edgeguard/health` is liveness (is EdgeGuard itself up);
 > `/__edgeguard/ready` probes the upstream and reports ready only once it's reachable. Point
@@ -262,6 +287,23 @@ forwarded_hops = 1        # an ALB, Cloudflare, nginx, Traefik
   went straight to the ALB, at the cost of keeping those ranges current. In 0.8 an empty list
   keeps the 0.7 behaviour with a `doctor` warning; from 0.9 `trust_forwarded_for` without it fails
   startup.
+- **Or by its certificate: `server.trusted_forwarder_names`.** A balancer on a network whose
+  addresses others share (a mesh ingress, a shared edge network) can be named instead: the headers
+  are believed on a connection whose TLS client certificate, verified by `[tls.client_auth]`, has
+  one of the names. The listener must ask for one (`[tls.client_auth] mode = "optional"` or
+  `"required"`), so this needs EdgeGuard to terminate TLS from the balancer; startup refuses it
+  otherwise. With `trusted_forwarders` too, a connection must match both. Issue the balancer's
+  certificate from a CA the listener trusts, with a name nothing else from that CA carries.
+
+  ```toml
+  [server]
+  trust_forwarded_for = true
+  trusted_forwarder_names = ["spiffe://prod.example/ns/ingress/*"]
+
+  [tls.client_auth]
+  mode = "optional"
+  ca_path = "/etc/eggrd/mesh-ca.pem"
+  ```
 - **Up to 0.7.0-rc.1, the leftmost entry was taken.** That one is client-written, so any client
   could choose its address *through* the balancer, getting a fresh rate-limit bucket per request
   or passing `[access]` rules. Fixed in 0.7.0.
@@ -282,10 +324,12 @@ forwarded_hops = 1        # an ALB, Cloudflare, nginx, Traefik
   that read any of these (chi's `RealIP` prefers `True-Client-IP` and `X-Real-IP`) see the same
   client the edge rate-limited. A CDN that rewrites `Host` and sends the viewer's host as
   `X-Forwarded-Host` should forward the original `Host` instead. `X-Forwarded-Host` now always
-  matches the `Host` the request asked for, but that `Host` is the client's choice: EdgeGuard has
-  no allowed-hosts setting, so an app that builds absolute links (password-reset emails,
-  redirects) must still check the host against its own list (Django's `ALLOWED_HOSTS`, Rails'
-  `config.hosts`) or use a configured public URL.
+  matches the `Host` the request asked for, but that `Host` is the client's choice. List the names
+  you serve in `server.allowed_hosts`, and any other is answered `421` before it reaches the app.
+  The Host allow-list WAF rule earlier deployments generated for this can go. Without the list,
+  an app that builds absolute links (password-reset emails, redirects) must check the host
+  against its own list (Django's `ALLOWED_HOSTS`, Rails' `config.hosts`) or use a configured
+  public URL.
 
 **Behind an L4 balancer** (`server.proxy_protocol`). The balancer writes one line (v1) or a binary
 block (v2) naming the client before anything else on the connection, and before the TLS handshake
@@ -548,6 +592,62 @@ egress:
   collector shows up only as a timeout.
 - On other CNIs the `ipBlock` does no harm beside the `podSelector`; test the same way.
 
+## eggrd as the workloads' egress proxy (0.8, experimental)
+
+The section above is about the edge's own calls going out through someone's proxy. With
+[`[egress]`](CONFIG.md#egress--egress-mode-a-forward-proxy-experimental-08) eggrd **is** that
+proxy, for other workloads: they reach a listed destination through it and nothing else. Two
+things decide whether that holds, and neither is in eggrd's config:
+
+1. **Each client must be pointed at it, in its own way.** There is no one setting every client
+   reads: curl reads `HTTPS_PROXY` but only the lowercase `http_proxy`; git reads
+   `http.proxy`; pip `--proxy`; npm its `https-proxy` and `proxy`; Go the environment; Java
+   neither the environment nor anything but `HttpClient.Builder.proxy` or
+   `-Dhttps.proxyHost`/`-Dhttps.proxyPort`; Node's undici only the `ProxyAgent` it is given;
+   Chromium `--proxy-server` or a PAC file (`--proxy-pac-url=http://<eggrd>:3128/proxy.pac`, with
+   `egress.pac = true`). CONFIG.md's `[egress]` section has the table, each row run through the
+   listener by `deploy/reference/egress/matrix/` (`matrix.sh`: curl, git, pip, npm,
+   `go mod download`, Java 21 `HttpClient`, Python `requests`, Node `undici`, Chromium through
+   Playwright), with how each is told to trust a private CA.
+2. **`NO_PROXY` is the client's own.** A host in a client's `NO_PROXY` (or Java's
+   `http.nonProxyHosts`, Chromium's `--proxy-bypass-list`) is connected to directly, and eggrd
+   never sees it. Clients disagree on what the variable means, and some ignore it. So make eggrd
+   the only way out: an internal network (`deploy/reference/egress/`), a NetworkPolicy (the Helm
+   chart's `examples/networkpolicy-egress-only-way-out.yaml`), or security groups. Then a client
+   that skips the proxy fails instead of leaving unrecorded.
+
+A refusal is `403` with `X-Eggrd-Egress: <reason>`, at once. How soon a client reports it is the
+client's: in the matrix, timing each client's whole command, curl, git, go, Java, Python
+`requests`, undici and Chromium took 0.2 s or less; npm 0.41 s and 0.87 s in two runs; pip
+1.35 s and 1.99 s with `--retries 0`, and about 9 s (8.85 s, 9.25 s) with its default retries,
+five with backoff. A tunnel's `200` is Squid's `200 Connection established`, so a client that
+worked through Squid reads it the same way (`tests/egress_compat.rs` records Squid's answers and
+holds eggrd to them).
+
+**Behind an estate's own proxy**, `egress.parent` chains eggrd to it: eggrd decides, then the
+parent carries what eggrd allows. The matrix's `chained` pass runs every client through eggrd
+chained to Squid 6.13 and checks that Squid's access log names listed destinations only, every
+line from eggrd. A `CONNECT` the parent refuses (any answer but a `2xx`) comes back to the client
+as eggrd's `403`, reason `parent-refused`; to a forwarded `http://` request only the parent's
+`407` does, and its other answers (its `403` among them) reach the client as the origin's would,
+recorded as answered. With `public_only = false` and a parent, eggrd resolves nothing and the
+parent does, which suits an edge whose own DNS cannot see the destinations' names. It also hands
+the parent the address check: eggrd still allows only listed names (and the addresses its `cidr`
+entries list, a `/0` among them, unchecked), but a listed name that resolves, or is made to
+resolve, to a private, loopback or link-local address (the cloud metadata service's
+`169.254.169.254` among them) is kept off it only by the parent's own resolver and policy, so
+configure the parent to refuse internal destinations (CONFIG.md's `parent`).
+
+**Name resolution in the release image.** Its binary is static (musl). Where the resolver
+answers `SERVFAIL` for a name rather than `NXDOMAIN` (Docker's embedded DNS on an internal
+network does), musl waits out the whole `timeout` of `/etc/resolv.conf` for each lookup (5 s
+unless set; Docker copies the host's options into its containers), and eggrd asks for a name
+twice (as an absolute name, then as given), both within `connect_timeout`. So a listed name that
+does not resolve is `502` after about twice that timeout, at most `connect_timeout` (10 s by
+default): 4.0 s on a host with `options timeout:2`. An unlisted name is refused before anything is
+resolved, so refusals stay immediate. A resolver that answers `NXDOMAIN` has no such delay, and
+neither has a glibc build, which gives up on `SERVFAIL` at once.
+
 ## Failover between sites — an upstream pool
 
 An edge in front of on-prem servers with a cloud standby, or the reverse, can spread load and
@@ -633,6 +733,9 @@ docker run -p 80:80 -p 443:443 \
   over TLS instead of being silently downgraded to a `GET`.
 - Binding `:80` needs privilege or `CAP_NET_BIND_SERVICE`. On Kubernetes, prefer a Service that
   maps `:80` to a high port and set `redirect_port` to that instead of running as root.
+- `Location` names `server.port` unless it is 443. Behind a Service or balancer that the world
+  reaches on 443, in front of an edge on 8443, set `redirect_to_port = 443` (from 0.8), or
+  visitors are sent to `https://host:8443/`, which nothing outside can reach.
 - The `Host` header is attacker-controlled. A malformed host (spaces, CR/LF, userinfo, over-long)
   is always answered `400` rather than reflected into `Location`; set `redirect_hosts` to pin
   redirects to the names you serve, which is what stops a forged `Host` from producing a redirect

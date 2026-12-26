@@ -169,7 +169,7 @@ async fn a_proxied_request_says_who_called_which_route_and_upstream() {
     }];
     let (addr, _stop) = proxy(cfg).await;
 
-    let resp = reqwest::Client::new()
+    let resp = edgeguard::tls::reqwest_client()
         .post(format!("http://{addr}/api/orders?token=abc123secretvalue"))
         .header("x-api-key", "partner-key")
         .header("user-agent", "partner-sdk/2.1")
@@ -196,7 +196,7 @@ async fn a_proxied_request_says_who_called_which_route_and_upstream() {
         "the body, and headers"
     );
     assert!(r["bytes_out"].as_u64().unwrap() >= 5);
-    assert!(r["tls_version"].is_null() && r["client_cert"].is_null());
+    assert!(r["tls_version"].is_null() && r["tls_group"].is_null() && r["client_cert"].is_null());
     assert_eq!(r["edge_id"], "edge-test");
 }
 
@@ -281,7 +281,7 @@ async fn the_principal_can_be_hashed_or_left_out() {
         cfg.auth.users = [("alice@example.com".to_string(), "pw".to_string())].into();
         cfg.log.principal = toml::Value::String(mode.into()).try_into().unwrap();
         let (addr, _stop) = proxy(cfg).await;
-        let status = reqwest::Client::new()
+        let status = edgeguard::tls::reqwest_client()
             .get(format!("http://{addr}/me"))
             .basic_auth("alice@example.com", Some("pw"))
             .send()
@@ -329,7 +329,7 @@ async fn an_mtls_request_records_the_tls_version_and_the_client_certificate() {
     ));
 
     let leaf = client_ca.client_with(vec![uri("spiffe://prod.example/ns/web/frontend")], "web", 9);
-    let client = reqwest::Client::builder()
+    let client = edgeguard::tls::reqwest_builder()
         .add_root_certificate(reqwest::Certificate::from_pem(server_ca.pem.as_bytes()).unwrap())
         .identity(reqwest::Identity::from_pem(&leaf.identity_pem()).unwrap())
         .build()
@@ -344,6 +344,8 @@ async fn an_mtls_request_records_the_tls_version_and_the_client_certificate() {
 
     let r = record(&records, "/hello").await;
     assert_eq!(r["tls_version"], "TLSv1.3");
+    // reqwest takes the process default (`init_crypto`): post-quantum preferred, as the listener.
+    assert_eq!(r["tls_group"], "X25519MLKEM768");
     assert_eq!(r["client_cert"], "spiffe://prod.example/ns/web/frontend");
     assert_eq!(r["principal"], "spiffe://prod.example/ns/web/frontend");
 }

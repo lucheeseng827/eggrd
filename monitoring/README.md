@@ -64,8 +64,11 @@ The traffic generator exercises every series, so the dashboard's panels all move
 The **API usage** dashboard reads the per-route, per-consumer and per-upstream series, the edge's
 own overhead, and the connection cap, which the pinned 0.7.0 image exports. The `api` route
 answers, and the `legacy` route points at a closed port, so one upstream shows `connect_error`
-beside a healthy one. For the 0.7 listener series (TLS handshakes, requests in flight,
-`X-Forwarded-For` resolution) with traffic, see `deploy/reference/monitoring`.
+beside a healthy one. Its last two rows are the 0.7 listener series (requests in flight, the TLS
+handshake failure ratio, connections closed before a ClientHello, requests in flight to each
+pool target) and the per-route service-level objectives (30-day error budget left, and the 1h
+burn rate against the alerts' thresholds). The demo serves plain HTTP, so the TLS panels stay
+empty here; for them with traffic, see `deploy/reference/monitoring`.
 
 ## Monitor your own EdgeGuard
 
@@ -109,7 +112,9 @@ It assumes the standard EdgeGuard metric names (`edgeguard_requests_total`,
 `edgeguard_waf_hits_total`, `edgeguard_csp_reports_total`) — no relabeling required. The
 **API usage** dashboard
 ([`grafana/dashboards/edgeguard-api-usage.json`](grafana/dashboards/edgeguard-api-usage.json))
-imports the same way.
+and the **LLM** dashboard
+([`grafana/dashboards/edgeguard-llm.json`](grafana/dashboards/edgeguard-llm.json)) import the
+same way.
 
 ### Metrics referenced
 
@@ -139,17 +144,40 @@ API usage dashboard:
 | `edgeguard_upstream_ejections_total` | counter | `route`, `upstream`, `reason` | ejections |
 | `edgeguard_client_cert_header_total` | counter | `result` | forwarded client certificates |
 | `edgeguard_proxy_protocol_total` | counter | `listener`, `result` | PROXY protocol headers |
+| `edgeguard_tls_handshake_versions_total` | counter | `listener`, `version` | client TLS versions |
+| `edgeguard_tls_handshake_groups_total` | counter | `listener`, `group` | client key exchange (`X25519MLKEM768` = post-quantum) |
+| `edgeguard_upstream_tls_handshakes_total` | counter | `upstream`, `kind` | upstream handshakes per request, share resumed |
+
+LLM dashboard:
+
+| Metric | Type | Labels | Panels |
+|---|---|---|---|
+| `edgeguard_llm_requests_total` | counter | `result` (`metered`/`unpriced`/`no_usage`) | requests/s, requests by result |
+| `edgeguard_llm_tokens_total`, `…_cached_tokens_total`, `…_reasoning_tokens_total` | counter | `direction` | tokens by direction |
+| `edgeguard_llm_cost_microdollars_total` | counter | — | spend rate |
+| `edgeguard_llm_model_tokens_total` / `…_model_cost_microdollars_total` | counter | `model`, `kind` / `model` | tokens and spend by model |
+| `edgeguard_llm_team_cost_microdollars_total` | counter | `team` | spend by team |
+| `edgeguard_llm_ttft_seconds`, `edgeguard_llm_tpot_seconds` | histogram | `le` | time to first token, time per output token |
+| `edgeguard_llm_budget_consumed_ratio` | gauge | `budget` | most spent budget, budget consumed |
+| `edgeguard_llm_budget_blocked_total`, `…_budget_reconcile_failures_total` | counter | `scope` / — | refused by a budget |
+| `edgeguard_llm_keyvault_total`, `…_dlp_findings_total`, `…_dlp_blocked_total` | counter | `result` / `category` / — | key vault and DLP |
+| `edgeguard_upstream_requests_total` | counter | `upstream`, `result` | provider errors |
 
 ## Alerts
 
-[`prometheus/alerts.yml`](prometheus/alerts.yml) carries three groups:
+[`prometheus/alerts.yml`](prometheus/alerts.yml) carries five groups:
 - **`edgeguard`**: request-level availability, latency, abuse signals and limiter health.
 - **`edgeguard-api`**: per upstream, route and listener, the group the API usage dashboard
   pairs with.
+- **`edgeguard-slo`**: per-route service-level objectives: the SLIs as recording rules and
+  multi-window, multi-burn-rate alerts on them (below).
 - **`edgeguard-acme-budget`**: certificate issuance and expiry. The expiry alerts read the whole
   `edgeguard_tls_cert_not_after_seconds` family, so they cover the client certificates the edge
   presents and the CAs it trusts for client certificates (`cert="client:…"`, `cert="client-ca:…"`).
   `EdgeGuardCrlStale` fires for a client-auth CRL past its `nextUpdate`.
+- **`edgeguard-llm`**: LLM budgets, time to first token and unpriced models, the group the LLM
+  dashboard pairs with (below). Provider errors are the `edgeguard-api` upstream alerts, per
+  upstream, providers among them.
 
 The `edgeguard-api` alerts:
 
@@ -168,9 +196,53 @@ The `edgeguard-api` alerts:
 | `EdgeGuardProxyProtocolRefusedLowRate` | connections are closed for an `untrusted` or `invalid` PROXY header in the last hour and none was proxied, for 30m (the low-traffic case of the alert above) |
 | `EdgeGuardProxyProtocolMissing` | connections from `proxy_protocol_trusted` arrive without a PROXY header and none with one, for 15m |
 | `EdgeGuardForwardedForUntrusted` | more than half of the requests carry an `X-Forwarded-For` from outside `server.trusted_forwarders`, at more than one request every 20s, for 15m |
+| `EdgeGuardTlsHandshakeFailureRatio` | more than 20% of a listener's TLS handshakes fail, at more than one handshake every 20s, for 10m (connections closed before a ClientHello are not handshakes) |
 
-Each has a unit test in [`prometheus/alerts.test.yml`](prometheus/alerts.test.yml), as do
-`EdgeGuardCrlStale` and the expiry alert on a client certificate: an input that
+The `edgeguard-llm` alerts:
+
+| Alert | Fires when |
+|---|---|
+| `EdgeGuardLlmBudgetNearlySpent` | a budget has used 90% or more of its limit, for 10m |
+| `EdgeGuardLlmBudgetBlocking` | a hard budget refuses requests (`over_budget`), per scope, for 5m |
+| `EdgeGuardLlmBudgetReconcileFailing` | settling budget reservations against the shared store failed on an edge in the last 15m, for 5m |
+| `EdgeGuardLlmTimeToFirstTokenSlow` | the p95 time to first token of streamed responses is over 5s, at 20 or more in 10m, for 15m (the histogram's last bucket is 10s) |
+| `EdgeGuardLlmUnpricedModel` (info) | requests name a model `[llm.models]` does not price, so their cost is not metered, for 15m |
+
+### Service-level objectives
+
+The `edgeguard-slo` group records, per route and over 5m, 30m, 1h and 6h:
+
+| Recording rule | What it is |
+|---|---|
+| `edgeguard:route_error_ratio:rate<window>` | share of the route's requests answered 5xx (by the edge or the upstream); `0`, not absent, for a route with none |
+| `edgeguard:route_slow_ratio:rate<window>` | share of the route's requests whose response headers took longer than 0.5s |
+| `edgeguard:slo_objective:availability` | the availability objective, `0.999` |
+| `edgeguard:slo_objective:latency` | the latency objective: `0.99` of requests within 0.5s |
+
+The alerts burn the error budget the objective leaves (`1 - objective`), on two windows each, so
+that a burst that stopped clears within minutes:
+
+| Alert | Fires when |
+|---|---|
+| `EdgeGuardRouteAvailabilityBudgetBurnFast` (critical) | over 1h and 5m, 5xx at more than 14.4 times the budget: 2% of a 30-day budget in an hour, for 2m |
+| `EdgeGuardRouteAvailabilityBudgetBurnSlow` | over 6h and 30m, at more than 6 times: 5% in six hours, for 15m |
+| `EdgeGuardRouteLatencyBudgetBurnFast` (critical) | the same as the fast availability burn, for responses over 0.5s |
+| `EdgeGuardRouteLatencyBudgetBurnSlow` | the same as the slow availability burn, for responses over 0.5s |
+
+None fires for a route below 0.1 req/s (about 360 requests an hour) over the long window, the
+floor `EdgeGuardUpstreamErrorRatio` uses: one failure among a few dozen requests is not a burn
+rate. To change an objective, edit the number in its
+`edgeguard:slo_objective:*` rule: every alert reads it. To change the latency threshold, pick
+another bucket bound of `edgeguard_route_request_duration_seconds` (0.005 0.01 0.025 0.05 0.1
+0.25 0.5 1 2.5 5 10) in the four `edgeguard:route_slow_ratio:*` rules. With several deployments
+in one Prometheus sharing route names, add `job` to the rules' `by (route)`. The API usage
+dashboard's *Service-level objectives* row shows each route's 30-day error budget left (from the
+recorded 1h ratios averaged over 30 days, so it reads no raw counters across the month) and its
+burn rate against the alerts' thresholds.
+
+Each `edgeguard-api` and `edgeguard-slo` alert has a unit test in
+[`prometheus/alerts.test.yml`](prometheus/alerts.test.yml), as do `EdgeGuardCrlStale` and the
+expiry alert on a client certificate: an input that
 makes it fire, and inputs that must not, such as a quiet upstream under the traffic guard or a
 listener under the threshold. Run them with
 `promtool test rules monitoring/prometheus/alerts.test.yml`.
@@ -202,12 +274,13 @@ monitoring/
 ├── prometheus/
 │   ├── prometheus.yml           # scrape config (bundled demo + commented host-gateway target)
 │   ├── alerts.yml               # alerting rules (part of the bundle)
-│   └── alerts.test.yml          # promtool unit tests for the edgeguard-api alerts
+│   └── alerts.test.yml          # promtool unit tests for the edgeguard-api, certificate and LLM alerts
 └── grafana/
     ├── provisioning/
     │   ├── datasources/prometheus.yml   # auto-wired Prometheus datasource
     │   └── dashboards/edgeguard.yml     # dashboard provider
     └── dashboards/
         ├── edgeguard-overview.json      # the reference dashboard (publishable template)
-        └── edgeguard-api-usage.json     # routes, upstreams, edge overhead, consumers
+        ├── edgeguard-api-usage.json     # routes, upstreams, edge overhead, consumers
+        └── edgeguard-llm.json           # LLM requests, tokens, spend, latency, budgets, providers
 ```

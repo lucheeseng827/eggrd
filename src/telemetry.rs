@@ -35,10 +35,10 @@ impl TraceContext {
     pub fn from_traceparent(traceparent: Option<&str>) -> TraceContext {
         let span_id = rand8();
         match traceparent.and_then(parse_traceparent) {
-            Some((trace_id, parent)) => TraceContext {
-                trace_id,
+            Some(parent) => TraceContext {
+                trace_id: parent.trace_id,
                 span_id,
-                parent_span_id: Some(parent),
+                parent_span_id: Some(parent.span_id),
             },
             None => TraceContext {
                 trace_id: rand16(),
@@ -46,6 +46,45 @@ impl TraceContext {
                 parent_span_id: None,
             },
         }
+    }
+
+    /// A new span in this one's trace, with this one as its parent: an upstream attempt's CLIENT
+    /// span under the request's SERVER span.
+    pub fn child(&self) -> TraceContext {
+        TraceContext {
+            trace_id: self.trace_id,
+            span_id: rand8(),
+            parent_span_id: Some(self.span_id),
+        }
+    }
+
+    /// Whether this context continues a caller's trace (it arrived with a valid `traceparent`)
+    /// rather than starting one.
+    pub fn continues_caller(&self) -> bool {
+        self.parent_span_id.is_some()
+    }
+}
+
+/// The sampled flag of an inbound `traceparent`: what the caller decided about recording this
+/// trace. `None` when there is none, or it does not parse (a fresh trace is started then).
+pub fn parent_sampled(traceparent: Option<&str>) -> Option<bool> {
+    traceparent.and_then(parse_traceparent).map(|p| p.sampled)
+}
+
+/// Whether to record a request's trace. With `follow_parent`, a caller that sent a valid
+/// `traceparent` decides, by its sampled flag: its trace is recorded wholly or not at all,
+/// whatever share this edge would sample on its own. Otherwise, and for a trace this edge starts,
+/// `sample_rate` decides from the trace id. This is OpenTelemetry's default sampler,
+/// `parentbased_traceidratio`; without `follow_parent`, `traceidratio`.
+pub fn should_record(
+    sample_rate: f64,
+    follow_parent: bool,
+    parent_sampled: Option<bool>,
+    trace_id: &[u8; 16],
+) -> bool {
+    match parent_sampled {
+        Some(sampled) if follow_parent => sampled,
+        _ => trace_sampled(sample_rate, trace_id),
     }
 }
 
@@ -95,7 +134,7 @@ impl TelemetryRuntime {
         let client = if enabled {
             crate::outbound::builder(&cfg.outbound, "llm.telemetry", cfg.endpoint.trim())?.0
         } else {
-            reqwest::Client::builder()
+            crate::tls::reqwest_builder()
         }
         .timeout(Duration::from_millis(cfg.timeout_ms.max(1)))
         .build()
@@ -249,10 +288,10 @@ pub fn build_export_json(r: &SpanRecord, service_name: &str) -> Value {
     })
 }
 
-/// Whether a trace id falls in the sampled fraction, as a free function so the HTTP server span and
-/// the LLM client span reach the SAME verdict for one request. Deterministic per trace: folding both
-/// 64-bit halves together is the uniform draw, so a trace is sampled consistently wherever it is
-/// evaluated and a trace is never half-recorded.
+/// Whether a trace id falls in the sampled fraction. Deterministic per trace: folding both 64-bit
+/// halves together is the uniform draw, so a trace is sampled consistently wherever it is evaluated
+/// and a trace is never half-recorded. The HTTP spans decide with [`should_record`], which asks
+/// this only when the caller has not decided.
 pub fn trace_sampled(sample_rate: f64, trace_id: &[u8; 16]) -> bool {
     if sample_rate >= 1.0 {
         return true;
@@ -265,11 +304,13 @@ pub fn trace_sampled(sample_rate: f64, trace_id: &[u8; 16]) -> bool {
     ((hi ^ lo) as f64 / u64::MAX as f64) < sample_rate
 }
 
-/// Render a [`TraceContext`] as the W3C `traceparent` header value to send upstream.
+/// Render a [`TraceContext`] as the W3C `traceparent` header value to send upstream: the attempt's
+/// CLIENT span as the parent.
 ///
 /// `01` in the flags means sampled. This is only ever built for a span we are recording, so the
 /// upstream is told the trace is sampled — which is what makes the app's own spans join this trace
-/// instead of being dropped by its sampler.
+/// instead of being dropped by its sampler. A request the edge does not record forwards the
+/// caller's `traceparent` as it came, sampled flag and all.
 pub fn traceparent_header(ctx: &TraceContext) -> String {
     format!("00-{}-{}-01", hex(&ctx.trace_id), hex(&ctx.span_id))
 }
@@ -328,13 +369,100 @@ impl ServerSpan {
     }
 }
 
-/// Build the OTLP-JSON for a batch of server spans — one POST body for many spans.
+/// One attempt to send a request to an upstream target, rendered as an OpenTelemetry **CLIENT**
+/// span: a child of the request's SERVER span, and the parent the upstream is told of in its
+/// `traceparent`, so the app's own span hangs under the attempt that reached it. A request sent on
+/// to the next target after one refused the connection has one per target tried.
 ///
-/// Batched because a proxy emits one span per request. One POST each would make the tracing backend
-/// the busiest thing the edge talks to and would put a network round trip in the path of every
-/// request's teardown.
+/// It ends when the response's headers arrive, or the attempt fails: the body streams on to the
+/// client under the SERVER span, which ends when it is done.
+#[derive(Clone, Debug)]
+pub struct ClientSpan {
+    pub ctx: TraceContext,
+    /// As [`ServerSpan::method`].
+    pub method: String,
+    pub method_original: Option<String>,
+    /// The target and the request's path as the log writes them: no credentials, and the query
+    /// sanitised as the access log's is.
+    pub url_full: String,
+    pub server_address: String,
+    /// `None` for a connector, which has no port of its own.
+    pub server_port: Option<u16>,
+    /// The upstream's status, when it answered.
+    pub status_code: Option<u16>,
+    /// Why the attempt got no answer (`connect_error`, `tls_error`, `timeout`, …), when it did not.
+    pub failure: Option<String>,
+    /// How many attempts went before this one: `http.request.resend_count`, sent from 1.
+    pub resend_count: u32,
+    pub start_unix_nano: u128,
+    pub end_unix_nano: u128,
+}
+
+impl ClientSpan {
+    /// `server.address` and `server.port` for a target's base URL (`scheme://host[:port]`): the
+    /// host without an IPv6 address's brackets, and the scheme's port when none is written. A
+    /// connector (`connector://<name>`) is its name, with no port.
+    pub fn server_of(base: &str) -> (String, Option<u16>) {
+        if let Some(name) = crate::connect::target_name(base) {
+            return (name.to_string(), None);
+        }
+        let Ok(uri) = base.parse::<hyper::Uri>() else {
+            return (String::new(), None);
+        };
+        let host = uri.host().unwrap_or_default();
+        let host = host
+            .strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+            .unwrap_or(host);
+        let port = uri.port_u16().unwrap_or(match uri.scheme_str() {
+            Some("https") => 443,
+            _ => 80,
+        });
+        (host.to_string(), Some(port))
+    }
+}
+
+/// A span for the shipper: a request's SERVER span, or one of its upstream attempts' CLIENT spans.
+#[derive(Clone, Debug)]
+pub enum Span {
+    Server(ServerSpan),
+    Client(ClientSpan),
+}
+
+impl From<ServerSpan> for Span {
+    fn from(span: ServerSpan) -> Span {
+        Span::Server(span)
+    }
+}
+
+impl From<ClientSpan> for Span {
+    fn from(span: ClientSpan) -> Span {
+        Span::Client(span)
+    }
+}
+
+/// Build the OTLP-JSON for a batch of spans — one POST body for many spans.
+///
+/// Batched because a proxy emits a span per request, and one per upstream attempt. One POST each
+/// would make the tracing backend the busiest thing the edge talks to and would put a network round
+/// trip in the path of every request's teardown.
+pub fn build_spans_json(spans: &[Span], service_name: &str) -> Value {
+    let rendered = spans
+        .iter()
+        .map(|span| match span {
+            Span::Server(s) => render_server_span(s),
+            Span::Client(c) => render_client_span(c),
+        })
+        .collect();
+    wrap_spans(rendered, service_name)
+}
+
+/// [`build_spans_json`] for SERVER spans alone.
 pub fn build_server_spans_json(spans: &[ServerSpan], service_name: &str) -> Value {
-    let rendered: Vec<Value> = spans.iter().map(render_server_span).collect();
+    wrap_spans(spans.iter().map(render_server_span).collect(), service_name)
+}
+
+fn wrap_spans(rendered: Vec<Value>, service_name: &str) -> Value {
     json!({
         "resourceSpans": [{
             "resource": { "attributes": [ kv_str("service.name", service_name) ] },
@@ -402,6 +530,53 @@ fn render_server_span(r: &ServerSpan) -> Value {
     span
 }
 
+fn render_client_span(r: &ClientSpan) -> Value {
+    let mut attrs = vec![
+        // Required by the spec for a client span.
+        kv_str("http.request.method", &r.method),
+        kv_str("server.address", &r.server_address),
+        kv_str("url.full", &r.url_full),
+    ];
+    if let Some(port) = r.server_port {
+        attrs.push(kv_int("server.port", port as u64));
+    }
+    if let Some(orig) = &r.method_original {
+        attrs.push(kv_str("http.request.method_original", orig));
+    }
+    if let Some(code) = r.status_code {
+        attrs.push(kv_int("http.response.status_code", code as u64));
+    }
+    if r.resend_count > 0 {
+        attrs.push(kv_int("http.request.resend_count", r.resend_count as u64));
+    }
+    // Unlike a SERVER span's, a CLIENT span's 4xx is an error too: the request this edge sent did
+    // not get what it asked for. No answer at all is one, named for why.
+    let error = r.failure.clone().or_else(|| {
+        r.status_code
+            .filter(|code| *code >= 400)
+            .map(|code| code.to_string())
+    });
+    if let Some(error) = &error {
+        attrs.push(kv_str("error.type", error));
+    }
+    let mut span = json!({
+        "traceId": hex(&r.ctx.trace_id),
+        "spanId": hex(&r.ctx.span_id),
+        "name": r.method,
+        "kind": 3,          // CLIENT
+        "startTimeUnixNano": r.start_unix_nano.to_string(),
+        "endTimeUnixNano": r.end_unix_nano.to_string(),
+        "attributes": attrs,
+    });
+    if error.is_some() {
+        span["status"] = json!({ "code": 2 });
+    }
+    if let Some(parent) = &r.ctx.parent_span_id {
+        span["parentSpanId"] = Value::String(hex(parent));
+    }
+    span
+}
+
 fn kv_str(key: &str, value: &str) -> Value {
     json!({ "key": key, "value": { "stringValue": value } })
 }
@@ -413,36 +588,59 @@ fn kv_double(key: &str, value: f64) -> Value {
     json!({ "key": key, "value": { "doubleValue": value } })
 }
 
-/// Parse a W3C `traceparent` (`VV-<32hex trace>-<16hex span>-FF`). Returns `(trace_id, span_id)` when
-/// well-formed with non-zero ids; else `None` (a malformed header just means "start a fresh trace").
-fn parse_traceparent(s: &str) -> Option<([u8; 16], [u8; 8])> {
-    let mut parts = s.trim().split('-');
-    let _version = parts.next()?;
-    let trace_hex = parts.next()?;
-    let span_hex = parts.next()?;
-    let _flags = parts.next()?;
-    if parts.next().is_some() || trace_hex.len() != 32 || span_hex.len() != 16 {
-        return None;
-    }
-    let trace: [u8; 16] = hex_to_bytes::<16>(trace_hex)?;
-    let span: [u8; 8] = hex_to_bytes::<8>(span_hex)?;
-    if trace == [0u8; 16] || span == [0u8; 8] {
-        return None; // all-zero ids are "invalid" per the spec
-    }
-    Some((trace, span))
+/// A caller's span, from its `traceparent`.
+struct Parent {
+    trace_id: [u8; 16],
+    span_id: [u8; 8],
+    /// Bit 0 of the trace flags: the caller is recording this trace.
+    sampled: bool,
 }
 
-/// Decode exactly `N` bytes from a `2N`-char lowercase/uppercase hex string; `None` on any non-hex.
-fn hex_to_bytes<const N: usize>(s: &str) -> Option<[u8; N]> {
+/// Parse a W3C `traceparent` (`VV-<32hex trace>-<16hex span>-FF`), or `None` when it is not one
+/// (a malformed header just means "start a fresh trace"). Version `00` has exactly those four
+/// fields; a later version may add more after another `-`, which are ignored, as the spec says a
+/// receiver of a version it does not know should. Version `ff` and all-zero ids are invalid.
+fn parse_traceparent(s: &str) -> Option<Parent> {
+    let mut parts = s.trim().split('-');
+    let version = parts.next()?;
+    let trace_hex = parts.next()?;
+    let span_hex = parts.next()?;
+    let flags = parts.next()?;
+    let version: [u8; 1] = lower_hex_to_bytes::<1>(version)?;
+    let flags: [u8; 1] = lower_hex_to_bytes::<1>(flags)?;
+    if version[0] == 0xff || (version[0] == 0 && parts.next().is_some()) {
+        return None;
+    }
+    let trace_id: [u8; 16] = lower_hex_to_bytes::<16>(trace_hex)?;
+    let span_id: [u8; 8] = lower_hex_to_bytes::<8>(span_hex)?;
+    if trace_id == [0u8; 16] || span_id == [0u8; 8] {
+        return None; // all-zero ids are "invalid" per the spec
+    }
+    Some(Parent {
+        trace_id,
+        span_id,
+        sampled: flags[0] & 0x01 == 0x01,
+    })
+}
+
+/// Decode exactly `N` bytes from a `2N`-char lowercase hex string; `None` on anything else,
+/// uppercase included: `traceparent`'s fields are lowercase hex, and a receiver ignores a header
+/// that is not, as a strict one downstream would.
+fn lower_hex_to_bytes<const N: usize>(s: &str) -> Option<[u8; N]> {
+    fn nibble(c: u8) -> Option<u8> {
+        match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            _ => None,
+        }
+    }
     if s.len() != N * 2 {
         return None;
     }
     let mut out = [0u8; N];
     let bytes = s.as_bytes();
     for i in 0..N {
-        let hi = (bytes[i * 2] as char).to_digit(16)?;
-        let lo = (bytes[i * 2 + 1] as char).to_digit(16)?;
-        out[i] = (hi * 16 + lo) as u8;
+        out[i] = (nibble(bytes[i * 2])? << 4) | nibble(bytes[i * 2 + 1])?;
     }
     Some(out)
 }
@@ -598,6 +796,160 @@ mod tests {
         for _ in 0..100 {
             assert_eq!(trace_sampled(0.5, &a), trace_sampled(0.5, &a));
         }
+    }
+
+    #[test]
+    fn the_caller_s_sampled_flag_is_read_from_its_traceparent() {
+        let tp = |version: &str, flags: &str| {
+            format!("{version}-{}-{}-{flags}", "11".repeat(16), "22".repeat(8))
+        };
+        assert_eq!(parent_sampled(Some(&tp("00", "01"))), Some(true));
+        assert_eq!(parent_sampled(Some(&tp("00", "00"))), Some(false));
+        // Bit 0 alone: another flag set beside it (W3C level 2's `random`) changes nothing.
+        assert_eq!(parent_sampled(Some(&tp("00", "03"))), Some(true));
+        assert_eq!(parent_sampled(Some(&tp("00", "02"))), Some(false));
+        assert_eq!(parent_sampled(None), None);
+        // Not a traceparent: flags or version not hex, version ff, or a 00 with a fifth field.
+        for bad in [
+            tp("00", "zz"),
+            tp("0x", "01"),
+            tp("ff", "01"),
+            format!("{}-extra", tp("00", "01")),
+        ] {
+            assert_eq!(parent_sampled(Some(&bad)), None, "{bad}");
+            assert!(!TraceContext::from_traceparent(Some(&bad)).continues_caller());
+        }
+        // A later version may carry more fields; its first four are read.
+        let later = format!("{}-whatever-comes", tp("01", "01"));
+        assert_eq!(parent_sampled(Some(&later)), Some(true));
+        assert!(TraceContext::from_traceparent(Some(&later)).continues_caller());
+    }
+
+    #[test]
+    fn the_caller_decides_when_it_sent_a_traceparent_and_the_rate_when_not() {
+        let id = [0x42; 16];
+        // Followed: its flag, whatever the rate.
+        assert!(should_record(0.0, true, Some(true), &id));
+        assert!(!should_record(1.0, true, Some(false), &id));
+        // No caller decision: the rate.
+        assert!(should_record(1.0, true, None, &id));
+        assert!(!should_record(0.0, true, None, &id));
+        // Not followed: the rate, as before.
+        assert!(!should_record(0.0, false, Some(true), &id));
+        assert!(should_record(1.0, false, Some(false), &id));
+    }
+
+    #[test]
+    fn an_attempt_is_a_child_of_the_request_s_span() {
+        let server = TraceContext::from_traceparent(Some(&format!(
+            "00-{}-{}-01",
+            "11".repeat(16),
+            "22".repeat(8)
+        )));
+        let attempt = server.child();
+        assert_eq!(attempt.trace_id, server.trace_id);
+        assert_eq!(attempt.parent_span_id, Some(server.span_id));
+        assert_ne!(attempt.span_id, server.span_id);
+        assert_ne!(
+            server.child().span_id,
+            attempt.span_id,
+            "each attempt its own"
+        );
+        assert!(server.continues_caller());
+        assert!(!TraceContext::from_traceparent(None).continues_caller());
+    }
+
+    fn attempt(status: Option<u16>, failure: Option<&str>, resend_count: u32) -> ClientSpan {
+        ClientSpan {
+            ctx: TraceContext {
+                trace_id: [1u8; 16],
+                span_id: [3u8; 8],
+                parent_span_id: Some([2u8; 8]),
+            },
+            method: "POST".into(),
+            method_original: None,
+            url_full: "http://app.internal:3000/orders?id=7".into(),
+            server_address: "app.internal".into(),
+            server_port: Some(3000),
+            status_code: status,
+            failure: failure.map(str::to_owned),
+            resend_count,
+            start_unix_nano: 1_000,
+            end_unix_nano: 2_000,
+        }
+    }
+
+    fn only_span(v: &Value) -> &Value {
+        &v["resourceSpans"][0]["scopeSpans"][0]["spans"][0]
+    }
+
+    #[test]
+    fn an_attempt_is_a_client_span_with_the_client_semconv() {
+        let v = build_spans_json(&[attempt(Some(200), None, 0).into()], "edgeguard");
+        let span = only_span(&v);
+        assert_eq!(span["kind"], 3, "CLIENT");
+        assert_eq!(span["name"], "POST");
+        assert_eq!(span["parentSpanId"], hex(&[2u8; 8]));
+        assert_eq!(span["spanId"], hex(&[3u8; 8]));
+        let attrs = attrs_of(&v);
+        assert_eq!(attrs["http.request.method"]["stringValue"], "POST");
+        assert_eq!(attrs["server.address"]["stringValue"], "app.internal");
+        assert_eq!(attrs["server.port"]["intValue"], "3000");
+        assert_eq!(
+            attrs["url.full"]["stringValue"],
+            "http://app.internal:3000/orders?id=7"
+        );
+        assert_eq!(attrs["http.response.status_code"]["intValue"], "200");
+        // A first attempt carries no resend count, and a success no error.
+        assert!(!attrs.contains_key("http.request.resend_count"));
+        assert!(!attrs.contains_key("error.type"));
+        assert!(span.get("status").is_none());
+    }
+
+    #[test]
+    fn an_attempt_s_4xx_5xx_and_no_answer_are_errors_and_a_retry_is_counted() {
+        for (status, failure, error) in [
+            (Some(404), None, "404"),
+            (Some(503), None, "503"),
+            (None, Some("connect_error"), "connect_error"),
+        ] {
+            let v = build_spans_json(&[attempt(status, failure, 1).into()], "edgeguard");
+            let span = only_span(&v);
+            assert_eq!(span["status"]["code"], 2, "{error}");
+            let attrs = attrs_of(&v);
+            assert_eq!(attrs["error.type"]["stringValue"], error);
+            assert_eq!(attrs["http.request.resend_count"]["intValue"], "1");
+            assert_eq!(
+                attrs.contains_key("http.response.status_code"),
+                status.is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn one_batch_carries_server_and_client_spans_alike() {
+        let v = build_spans_json(
+            &[srv(200).into(), attempt(Some(200), None, 0).into()],
+            "edgeguard",
+        );
+        let spans = v["resourceSpans"][0]["scopeSpans"][0]["spans"]
+            .as_array()
+            .unwrap();
+        let kinds: Vec<_> = spans.iter().map(|s| s["kind"].clone()).collect();
+        assert_eq!(kinds, [json!(2), json!(3)]);
+    }
+
+    #[test]
+    fn a_target_s_address_and_port_come_from_its_url() {
+        let of = ClientSpan::server_of;
+        let at = |host: &str, port| (host.to_string(), Some(port));
+        assert_eq!(of("http://app.internal:3000"), at("app.internal", 3000));
+        assert_eq!(of("http://app.internal"), at("app.internal", 80));
+        assert_eq!(of("https://api.example.com"), at("api.example.com", 443));
+        assert_eq!(of("http://[::1]:8080"), at("::1", 8080));
+        assert_eq!(of("http://10.0.0.7:81"), at("10.0.0.7", 81));
+        // A connector has no port: not 80, as an http:// URL without one would say.
+        assert_eq!(of("connector://orders"), ("orders".to_string(), None));
     }
 
     #[test]
@@ -772,6 +1124,18 @@ mod tests {
         assert!(TraceContext::from_traceparent(Some(zero))
             .parent_span_id
             .is_none());
+        // Uppercase hex in any field is not a traceparent: the spec's fields are lowercase.
+        for upper in [
+            "00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00F067AA0BA902B7-01",
+            "0A-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-0F",
+        ] {
+            assert!(parse_traceparent(upper).is_none(), "{upper}");
+        }
+        assert!(
+            parse_traceparent("0a-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-0f").is_some()
+        );
     }
 
     #[test]
@@ -859,7 +1223,7 @@ mod tests {
 /// outage into a proxy outage.
 #[derive(Clone)]
 pub struct SpanShipper {
-    tx: tokio::sync::mpsc::Sender<ServerSpan>,
+    tx: tokio::sync::mpsc::Sender<Span>,
     stats: std::sync::Arc<SpanShipStats>,
 }
 
@@ -878,8 +1242,8 @@ impl SpanShipper {
     }
 
     /// Hand a span to the shipper. Never blocks, never awaits, never fails the caller.
-    pub fn record(&self, span: ServerSpan) {
-        if self.tx.try_send(span).is_err() {
+    pub fn record(&self, span: impl Into<Span>) {
+        if self.tx.try_send(span.into()).is_err() {
             self.stats
                 .dropped_queue_full
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -928,10 +1292,10 @@ struct SpanShipTask {
 impl SpanShipTask {
     async fn run(
         self,
-        mut rx: tokio::sync::mpsc::Receiver<ServerSpan>,
+        mut rx: tokio::sync::mpsc::Receiver<Span>,
         mut shutdown: tokio::sync::watch::Receiver<bool>,
     ) {
-        let mut buf: Vec<ServerSpan> = Vec::with_capacity(self.batch);
+        let mut buf: Vec<Span> = Vec::with_capacity(self.batch);
         let mut tick = tokio::time::interval(self.interval);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // `interval`'s first tick completes immediately; consume it so the configured interval means
@@ -970,9 +1334,9 @@ impl SpanShipTask {
         }
     }
 
-    async fn flush(&self, buf: &mut Vec<ServerSpan>) {
+    async fn flush(&self, buf: &mut Vec<Span>) {
         let n = buf.len() as u64;
-        let body = build_server_spans_json(buf, &self.service_name);
+        let body = build_spans_json(buf, &self.service_name);
         buf.clear();
         match self.http.post(&self.endpoint).json(&body).send().await {
             Ok(r) if r.status().is_success() => {

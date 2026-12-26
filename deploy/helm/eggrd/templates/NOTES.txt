@@ -1,0 +1,35 @@
+eggrd {{ .Chart.AppVersion }} is deployed as {{ include "eggrd.fullname" . }} in {{ .Release.Namespace }}, sending to {{ .Values.upstream }}.
+
+{{- if eq .Values.tls.mode "secret" }}
+
+TLS reads the kubernetes.io/tls Secret {{ include "eggrd.tlsSecret" . }}: the pods wait until it exists.
+  kubectl -n {{ .Release.Namespace }} create secret tls {{ include "eggrd.tlsSecret" . }} --cert=tls.crt --key=tls.key
+(or a cert-manager Certificate with that secretName).
+{{- else if eq .Values.tls.mode "selfSigned" }}
+
+TLS uses a self-signed certificate per pod: it proves no identity. Use tls.mode=secret in production.
+{{- end }}
+
+Check the config it runs:
+  kubectl -n {{ .Release.Namespace }} get configmap {{ include "eggrd.fullname" . }} -o jsonpath='{.data.edgeguard\.toml}' > edgeguard.toml
+  edgeguard doctor --config edgeguard.toml
+
+{{- if and (not .Values.networkPolicy.enabled) (not (include "eggrd.opsToken" .)) }}
+
+WARNING: any pod in the cluster can reach the admin port ({{ int .Values.ports.admin }}). /__edgeguard/metrics names the
+consumers this edge authenticates, and /tls and /upstreams describe what is behind it. Set
+networkPolicy.enabled=true with networkPolicy.adminFrom (Prometheus), or require a token for them:
+an EDGEGUARD_OPS_TOKEN entry in env, from a Secret (see the chart's README).
+{{- end }}
+{{- if .Values.egress.enabled }}
+
+Egress mode (experimental) admits {{ join ", " .Values.egress.sources }}. Workloads send out through it with
+  HTTPS_PROXY=http://{{ include "eggrd.fullname" . }}-egress.{{ .Release.Namespace }}:{{ int .Values.egress.service.port }}
+{{- if .Values.networkPolicy.enabled }}
+The chart's NetworkPolicy admits the egress port ({{ int .Values.egress.port }}) from egress.networkPolicyFrom only.
+{{- end }}
+{{- end }}
+
+Health and metrics are on the admin port, inside the cluster only:
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "eggrd.fullname" . }}-admin {{ int .Values.ports.admin }}
+  curl -s localhost:{{ int .Values.ports.admin }}/__edgeguard/ready

@@ -41,9 +41,7 @@ impl Cidr {
         match addr {
             IpAddr::V4(v4) => {
                 let prefix = match prefix_part {
-                    Some(p) => p
-                        .parse::<u8>()
-                        .ok()
+                    Some(p) => prefix_digits(p)
                         .filter(|p| *p <= 32)
                         .with_context(|| format!("invalid IPv4 CIDR prefix in {s:?} (0-32)"))?,
                     None => 32,
@@ -53,9 +51,7 @@ impl Cidr {
             }
             IpAddr::V6(v6) => {
                 let prefix = match prefix_part {
-                    Some(p) => p
-                        .parse::<u8>()
-                        .ok()
+                    Some(p) => prefix_digits(p)
                         .filter(|p| *p <= 128)
                         .with_context(|| format!("invalid IPv6 CIDR prefix in {s:?} (0-128)"))?,
                     None => 128,
@@ -101,6 +97,15 @@ impl Cidr {
             _ => false,
         }
     }
+}
+
+/// A prefix length: ASCII digits only. `u8`'s own parse takes a leading `+`, so `/+0` would read
+/// as `/0`, every address, while a reader (or the Helm chart's open-proxy guard) sees no `/0`.
+fn prefix_digits(p: &str) -> Option<u8> {
+    if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    p.parse().ok()
 }
 
 /// The `/prefix` network mask for IPv4. `prefix == 0` yields `0` (matches everything) without the
@@ -228,5 +233,36 @@ mod tests {
             deny: vec![],
         })
         .is_err());
+    }
+
+    #[test]
+    fn a_prefix_is_digits_only() {
+        for bad in [
+            "0.0.0.0/+0",
+            "::/+0",
+            "10.0.0.0/+8",
+            "10.0.0.0/-8",
+            "10.0.0.0/ 8",
+            "10.0.0.0/8 /8",
+            "10.0.0.0/",
+            "::/",
+            "10.0.0.0/0x8",
+        ] {
+            assert!(Cidr::parse(bad).is_err(), "{bad}");
+        }
+        for (good, prefix) in [
+            ("0.0.0.0/0", 0),
+            ("0.0.0.0/00", 0),
+            ("10.0.0.0/08", 8),
+            (" 10.0.0.0/8 ", 8),
+            ("::/0", 0),
+            ("2001:db8::/032", 32),
+        ] {
+            match Cidr::parse(good).unwrap() {
+                Cidr::V4 { prefix: p, .. } | Cidr::V6 { prefix: p, .. } => {
+                    assert_eq!(p, prefix, "{good}")
+                }
+            }
+        }
     }
 }

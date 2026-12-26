@@ -99,7 +99,7 @@ async fn a_thousand_paths_produce_only_the_configured_route_labels() {
     }];
     let (addr, _) = proxy(cfg).await;
 
-    let client = reqwest::Client::new();
+    let client = edgeguard::tls::reqwest_client();
     for i in 0..1000 {
         let path = match i % 4 {
             0 => format!("/api/items/{i}"),
@@ -152,7 +152,7 @@ async fn consumers_are_counted_by_principal_with_bytes_on_both_response_paths() 
         cfg.validation.stream_responses = streaming;
         let (addr, _) = proxy(cfg).await;
 
-        let client = reqwest::Client::new();
+        let client = edgeguard::tls::reqwest_client();
         let send = |key: Option<&'static str>| {
             let mut req = client.get(format!("http://{addr}/things"));
             if let Some(k) = key {
@@ -220,7 +220,7 @@ async fn the_consumer_cap_folds_the_rest_and_zero_turns_consumers_off() {
         .collect();
     cfg.metrics.consumer_series_max = 3;
     let (addr, _) = proxy(cfg.clone()).await;
-    let client = reqwest::Client::new();
+    let client = edgeguard::tls::reqwest_client();
     for i in 0..10 {
         let auth = base64::engine::general_purpose::STANDARD.encode(format!("user{i}:pw"));
         let status = client

@@ -1,10 +1,15 @@
-# Reference: hybrid pools (on-prem + cloud), mTLS to upstreams, an egress proxy, ACME through it
+# Reference: hybrid pools (on-prem + cloud), mTLS to upstreams, eggrd egress, ACME through it
 
-eggrd 0.7.0 in front of an app that runs on two on-prem servers with a cloud standby, in a network
-whose only way out is an egress proxy. It shows the 0.7 pool features, mutual TLS to an upstream,
-`[outbound]`, and a certificate ordered from an ACME CA through the proxy. `./smoke.sh` runs the
-whole topology on one machine with stand-ins (nginx for the servers, squid for the proxy, Pebble
-for the CA) and checks every claim below.
+eggrd in front of an app that runs on two on-prem servers with a cloud standby, in a network
+whose only way out is an egress proxy, and that proxy is a second eggrd in egress mode
+(`[egress]`, 0.8). It shows the 0.7 pool features, mutual TLS to an upstream, `[outbound]`, and a
+certificate ordered from an ACME CA through the proxy. `./smoke.sh` runs the whole topology on one
+machine, with stand-ins for what is not eggrd (nginx for the servers, Pebble for the CA), and
+checks every claim below.
+
+eggrd 0.8 is not released yet, so both eggrd containers run an image built from this tree:
+`docker build -t eggrd:dev .` in the crate root, then `EGGRD_IMAGE=eggrd:dev ./smoke.sh`. Once 0.8
+is out, pin it by digest.
 
 ## When to use it
 
@@ -29,15 +34,17 @@ for the CA) and checks every claim below.
                   │   (the cloud's via check_host cloud-mgmt.example.internal)               │
                   └─ ACME, collectors, JWKS ──CONNECT──► egress :3128 ───► ACME CA (internet)  │
                      └──────────────────────────────────────────────────────────────────────┘
+                                              egress: a second eggrd, in egress mode ([egress])
 ```
 
 | File | What it is |
 |---|---|
 | `config/edgeguard.toml` | The edge: four pools, `[upstream_tls]`, `[outbound]`, `[tls.acme]` through the proxy. |
-| `compose.yaml` | The edge (hardened as in `../compose-single-vm`) on the internal network only, the ingress, the stand-ins, three networks. |
+| `compose.yaml` | The edge (hardened as in `../compose-single-vm`) on the internal network only, the ingress, the egress eggrd and its healthcheck sidecar, the stand-ins, three networks. |
 | `ingress/haproxy.cfg` | The way in: TCP passthrough to the edge's 443/80/9090 with PROXY protocol v2. |
 | `upstreams/*.conf.template` | nginx as the on-prem servers (app on :8000, health on :8081) and the cloud target (TLS on :8443 requiring a client certificate, health on :8081). |
-| `egress/squid.conf` | The egress proxy: CONNECT only, to allow-listed ports. |
+| `egress/edgeguard.toml` | The egress proxy: eggrd in egress mode, `CONNECT` only, to allow-listed ports. Its `[egress]` section is what `edgeguard egress import` wrote from `egress/squid.conf`, with two reviewed changes (below). |
+| `egress/squid.conf` | The Squid config this reference ran before 0.8. **No longer run**: kept as the importer's input and as a test fixture (`tests/egress_squid_import.rs` reads it). |
 | `smoke.sh` | The test. Makes a throwaway PKI with `../tools/mkpki.sh`. |
 
 ## The pool settings, and what each is for
@@ -98,6 +105,53 @@ Check it once deployed: request the site from a known address and look for that 
   Let's Encrypt's HTTP-01 check still has to reach the edge on `:80` from the internet; where it
   cannot, use DNS-01 (`[tls.acme] challenge = "dns-01"`, `[tls.acme.dns]` takes the proxy too).
 
+## The egress proxy is eggrd
+
+The proxy is a **second eggrd**, in egress mode, not the edge's own `[egress]` section. It sits
+where the Squid it replaced sat: on `site` and on `outside`, the one container with a foot in
+each, so the edge (on `site` alone) still has no route out but through it. The edge's own
+`[egress]` listener could not be the way out: the edge has no route off `site`, so a proxy inside
+it would have nowhere to send a tunnel, and giving the edge a routed network to fix that is the
+bypass the hardening checklist forbids. A separate process is also what managed mode requires:
+there the control-plane client may not use the edge's own egress listener (loading refuses it, as
+that listener stops while no policy has arrived and the client is what fetches the policy). This
+edge runs no control plane; one added later reaches it through `[outbound] proxy`, this proxy,
+with nothing to change.
+
+- **Its config, `egress/edgeguard.toml`**, came from the importer: `edgeguard egress import -o
+  ... egress/squid.conf`, with nothing unmapped. Squid's `http_access deny !allowed_ports`, `allow
+  CONNECT localnet`, `deny all` became `sources` (`localnet`'s three private ranges), `ports = [443,
+  14000]`, an entry for every name and every address (`*`, `0.0.0.0/0`, `::/0`) with
+  `connect_only = true` (Squid allowed `CONNECT` only, so a plain `http://` request is `403`
+  `method`), and `log_format = "squid"` (Squid's own access-log line, which is why `smoke.sh`'s
+  `CONNECT pebble:14000` check reads it unchanged).
+- **`public_only`, exactly.** eggrd checks a name again after DNS: with `public_only` (the
+  default) a destination with any private address is refused (`403` `private-address`), where
+  Squid connected to it, unless a `cidr` entry **other than a `/0`** lists that address on its
+  port. The imported `0.0.0.0/0` and `::/0` list every address but open no private one. So
+  nothing on `site` (the servers, the edge's admin port) is reachable through the proxy, where
+  Squid's config allowed a `CONNECT` to any of them on 443: `smoke.sh` checks a `CONNECT` to
+  `onprem-a.example.internal:443` gets `403` with `X-Eggrd-Egress: private-address`.
+- **Two changes by hand, reviewed and marked in the file.**
+  - One `allow` entry: the test CA is at a private address on `outside`, which `compose.yaml`
+    pins to `10.233.12.10`, so `{ cidr = "10.233.12.10/32", ports = [14000], connect_only =
+    true }` lists that one address, on the CA's port, for `CONNECT` only. With a public CA you
+    would leave it out.
+  - `sources` narrowed from all of RFC 1918 (Squid's `localnet`, as imported) to the `site`
+    subnet, `10.233.10.0/24`: the clients are the edge and `smoke.sh`'s probes on `site`, and
+    the wider list let anything on `outside`, the CA included, use the proxy. `smoke.sh` checks
+    a client on `outside` gets `403` `source`.
+- **The rest of the file** is what every eggrd needs: a public listener (eggrd always runs one,
+  on every address: there is no setting to bind it to loopback) whose upstream is its own egress
+  listener on loopback, so it is a dead end on purpose (`405` to anything forwarded there;
+  `smoke.sh` checks it from `site`) and is not published; and the admin listener on loopback.
+- **Its healthcheck.** The image is distroless and the admin listener is on its own loopback, so
+  a busybox sidecar on `site`, `egress-health`, carries it (`nc -z egress 3128`, as
+  `../compose-single-vm`'s `edge-health` does for the edge), and the edge `depends_on` it being
+  healthy: its first ACME order does not race the proxy's start.
+- The edge's `[outbound] proxy = "http://egress:3128"` did not change: the service keeps Squid's
+  name and port.
+
 ## Hardening checklist
 
 - [ ] Proxy-only egress enforced by the topology: the edge is attached to the internal `site`
@@ -106,7 +160,7 @@ Check it once deployed: request the site from a known address and look for that 
       and names each client in a PROXY v2 header (`proxy_protocol_trusted` is the ingress's
       address alone). Do not add the edge to a routed network to "make it reachable": that is the
       bypass. `./smoke.sh` checks the edge's networks and that `site` reaches nothing outside.
-      The proxy admits only the ports it needs (`egress/squid.conf`), and logs every CONNECT.
+      The proxy admits only the ports it needs (`egress/edgeguard.toml`), and logs every CONNECT.
       On a VM without Compose, the same rule is a host firewall that drops the edge's egress
       except to the proxy.
 - [ ] `[upstream_tls] ca_path` set (only the private CA), client certificate presented, the target
@@ -115,23 +169,33 @@ Check it once deployed: request the site from a known address and look for that 
 - [ ] Health checks point at an endpoint that checks what the app depends on; `expect_body` when it
       reports degradation in a `200`.
 - [ ] `eject_after_5xx` set, but not so low that one buggy endpoint ejects a working server.
-- [ ] The ACME account file is `0600` (0.7 writes it `0644`; `smoke.sh` prints the modes). The
-      key eggrd writes is `0600`.
+- [ ] The ACME account file is `0600` (0.8 writes it so; 0.7 wrote it `0644`; `smoke.sh` checks
+      the modes). The key eggrd writes is `0600`.
 - [ ] Container hardening as in `../compose-single-vm` (read-only, non-root, capabilities, limits,
-      digest pin, admin on loopback).
+      digest pin, admin on loopback). The digest pin is missing here for now (`EGGRD_IMAGE`, a
+      build of the tree): pin by digest once 0.8 is released (`docs/RELEASE-0.8.0-PLAN.md`).
+- [ ] The fixed subnets (`10.233.10.0/24` for `site`, `10.233.11.0/24` for `public`,
+      `10.233.12.0/24` for `outside`) do not overlap a network or address pool the host already
+      uses (Docker's `default-address-pools`, a VPN, the LAN); change them, and the addresses
+      the configs name in them, if they do.
 
 ## Verify
 
-`./smoke.sh` (Docker or Podman):
+`EGGRD_IMAGE=eggrd:dev ./smoke.sh` (Docker or Podman; `KEEP=1` leaves it running). Rootless
+Podman without cgroup controllers delegated refuses `mem_limit`, `cpus` and `pids_limit`; an
+override file that resets them (`mem_limit: !reset null` ...) in `COMPOSE_FILE` runs it there.
 
 | Check | Expect |
 |---|---|
 | `doctor` | 0 errors |
-| The edge's first start | `starting ACME order`, `ACME certificate stored`; squid logged `CONNECT pebble:14000` |
+| The edge's first start | `starting ACME order`, `ACME certificate stored`; the egress eggrd logged `CONNECT pebble:14000` (its Squid-format line) |
 | The certificate the edge serves | issued by the CA (`Pebble Intermediate CA`) |
-| ACME file modes | `key.pem` 600, `acme/account.json` **644** (0.7; chmod it) |
+| ACME file modes | `key.pem` 600, `acme/account.json` 600 (0.8; 0.7 wrote it 644: chmod it there) |
 | The edge's networks | the internal `site` network only |
 | From `site`, without the proxy: the CA, a public address | unreachable (`000`); through the proxy the CA answers `200` |
+| A `CONNECT` through the proxy to `onprem-a.example.internal:443` (on `site`) | `403`, `X-Eggrd-Egress: private-address` |
+| A client on `outside` using the proxy | `403`, `X-Eggrd-Egress: source` |
+| `http://egress:8080/` from `site` (the proxy's public listener) | `405` |
 | Clients through the ingress | `edgeguard_proxy_protocol_total{listener="public",result="proxied"}` rising |
 | A client at 10.233.11.150 on the public network | the edge logs `"client_ip":"10.233.11.150"` |
 | The edge recreated at a new address | the same ingress (not restarted) reaches it: runtime DNS |

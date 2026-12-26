@@ -169,7 +169,7 @@ impl TailInspector {
             // frame it arrived in.
             let carried_text = String::from_utf8_lossy(&buf[..char_start(buf, carried)]).len();
             let findings: Vec<_> = dlp
-                .scan(&text)
+                .scan_stream(&text)
                 .into_iter()
                 .filter(|f| f.end > carried_text)
                 .collect();

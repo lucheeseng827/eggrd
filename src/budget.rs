@@ -527,6 +527,9 @@ pub struct Denial {
     pub name: String,
     pub scope: BudgetScope,
     pub unit: BudgetUnit,
+    /// Seconds until the denying budget's window turns over and it has room again: the
+    /// `Retry-After` of the answer.
+    pub retry_after_secs: u64,
     /// Budgets reserved before this denial that failed to roll back against the store — drift,
     /// like a failed [`BudgetEngine::reconcile`]/[`BudgetEngine::release`] settle. The caller
     /// should feed this into the same `edgeguard_llm_budget_reconcile_failures_total` counter.
@@ -660,6 +663,7 @@ impl BudgetEngine {
                         name: budget.name.clone(),
                         scope: budget.scope,
                         unit: budget.unit,
+                        retry_after_secs: budget.resets_in(now),
                         rollback_failures,
                     });
                 }
@@ -888,6 +892,38 @@ mod tests {
         assert_eq!(store.reserve("k", 0, 1000, 60_000).used_after, 50);
     }
 
+    #[test]
+    fn a_denial_says_when_the_window_turns_over() {
+        let hourly = Budget::build(&token_budget(100.0, "1h")).unwrap();
+        assert_eq!(hourly.resets_in(5 * 3600 + 100), 3500);
+        assert_eq!(
+            hourly.resets_in(5 * 3600),
+            3600,
+            "at the boundary, a whole window"
+        );
+        assert_eq!(hourly.resets_in(6 * 3600 - 1), 1);
+    }
+
+    /// The denial's wait is in seconds on the engine's own clock: within a second of what the rest
+    /// of the window is now. A `now` in milliseconds would land in 1..=3600 too, but not here.
+    #[tokio::test]
+    async fn a_denial_waits_out_the_rest_of_its_window_in_seconds() {
+        let eng = engine(vec![token_budget(10.0, "1h")]);
+        let est = Spend {
+            tokens: 60,
+            cost_micros: 0,
+        };
+        let expected = 3600 - now_secs() % 3600;
+        match eng.reserve(dims(Some("alice"), "gpt-4o"), est).await {
+            Reserved::Denied(d) => assert!(
+                d.retry_after_secs.abs_diff(expected) <= 1,
+                "{} vs {expected}",
+                d.retry_after_secs
+            ),
+            _ => panic!("expected a denial"),
+        }
+    }
+
     #[tokio::test]
     async fn reserve_admits_until_limit_then_denies() {
         let eng = engine(vec![token_budget(100.0, "1h")]);
@@ -902,7 +938,7 @@ mod tests {
         ));
         assert!(matches!(
             eng.reserve(dims(Some("alice"), "gpt-4o"), est).await,
-            Reserved::Denied(d) if d.name == "test"
+            Reserved::Denied(d) if d.name == "test" && (1..=3600).contains(&d.retry_after_secs)
         ));
         // A different principal has its own budget.
         assert!(matches!(

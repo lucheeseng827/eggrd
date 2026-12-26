@@ -1,12 +1,16 @@
-# eggrd 0.7 reference: a hybrid pool (two on-prem servers, a cloud standby behind mutual TLS), an
-# egress proxy, and an ACME CA reachable only through it. See README.md; ./smoke.sh runs it.
+# eggrd reference: a hybrid pool (two on-prem servers, a cloud standby behind mutual TLS), an
+# egress proxy that is a second eggrd in egress mode, and an ACME CA reachable only through it.
+# See README.md; ./smoke.sh runs it.
 #
-# Every upstream and the CA here are stand-ins (nginx, squid, Pebble) so the whole topology runs
-# on one machine. The edge is on ONE network, "site", which is internal: no route off the machine.
+# The upstreams and the CA here are stand-ins (nginx, Pebble) so the whole topology runs on one
+# machine. The edge is on ONE network, "site", which is internal: no route off the machine.
 # Clients reach it through "ingress" (HAProxy, TCP passthrough with PROXY protocol v2), the only
 # container on both "public" and "site"; the edge's only way out is the egress proxy, which sits on
 # "site" and "outside". So proxy-only egress is enforced by the topology, not by host rules: a
 # process in the edge cannot reach anything the proxy does not let through. smoke.sh checks it.
+#
+# eggrd 0.8 (egress mode) is not released yet: EGGRD_IMAGE names an image built from this tree
+# (`docker build -t eggrd:dev .` in the crate root), for the edge and the proxy alike.
 #
 # Needs ./pki (or PKI_DIR): ../tools/mkpki.sh ./pki, plus pebble-minica.pem from the Pebble
 # container (smoke.sh does both). Test material only; never commit it.
@@ -25,10 +29,10 @@ x-nginx: &nginx
 services:
   edge:
     <<: *hardened
-    image: docker.io/mancube/eggrd:0.7.0@sha256:b19278b379a457e626954e148effffa2fe559613d55ff497fdaa862c8c4096f6
+    image: ${EGGRD_IMAGE:-eggrd:dev}
     command: ["--config", "/etc/edgeguard/edgeguard.toml"]
     user: "65532:65532"
-    cap_add: ["NET_BIND_SERVICE"]          # :443, and :80 for the HTTP-01 challenge
+    cap_add: ["NET_BIND_SERVICE"]         # :443, and :80 for the HTTP-01 challenge
     restart: unless-stopped
     stop_grace_period: 15s
     mem_limit: 192m
@@ -43,6 +47,8 @@ services:
       site: {}                             # internal only: no published port, no route out
     depends_on:
       edge-init: { condition: service_completed_successfully }
+      # The first ACME order goes through the proxy: start once its listener accepts.
+      egress-health: { condition: service_healthy }
 
   # The way in. TCP passthrough with PROXY protocol v2 (server.proxy_protocol_trusted names this
   # address), so the edge serves real client addresses. Its own networks are the only bridge
@@ -92,10 +98,43 @@ services:
     networks:
       site: { aliases: [cloud.example.internal, cloud-mgmt.example.internal] }
 
+  # The egress proxy: a second eggrd, in egress mode, where the Squid it replaced sat. Its own
+  # process, not the edge's [egress] section: the edge has no route out, so a proxy inside it
+  # would have nowhere to send a tunnel (and, in managed mode, the edge's control-plane client
+  # may not use its own egress listener). The only container on "site" and "outside". Its
+  # [egress] section is what `edgeguard egress import` wrote from egress/squid.conf (no longer
+  # run; kept as the importer's input and a test fixture). The directory is mounted, for reload.
   egress:
-    image: docker.io/ubuntu/squid:6.6-24.04_beta
-    volumes: ["./egress/squid.conf:/etc/squid/squid.conf:ro"]
-    networks: [site, outside]
+    <<: *hardened
+    image: ${EGGRD_IMAGE:-eggrd:dev}
+    command: ["--config", "/etc/edgeguard/edgeguard.toml"]
+    user: "65532:65532"
+    restart: unless-stopped
+    stop_grace_period: 20s
+    mem_limit: 128m
+    cpus: 0.5
+    pids_limit: 256
+    environment: { RUST_LOG: info }
+    volumes: ["./egress:/etc/edgeguard:ro"]
+    networks: [site, outside]                # no published port: its :8080 is a dead end (egress/edgeguard.toml)
+
+  # The egress eggrd is distroless (no shell, no curl) and its admin listener is on its own
+  # loopback, so this sidecar carries its healthcheck, as compose-single-vm's edge-health does:
+  # the egress listener accepts a connection. The edge waits for it (depends_on).
+  egress-health:
+    <<: *hardened
+    image: docker.io/library/busybox:1.36.1
+    user: "65532:65532"
+    command: ["sleep", "2147483647"]
+    networks: [site]
+    depends_on: [egress]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "nc", "-z", "-w", "3", "egress", "3128"]
+      interval: 5s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
 
   # Stand-in ACME CA. PEBBLE_VA_ALWAYS_VALID skips the HTTP-01 check (nothing here is reachable
   # from a CA); every other step of the order runs, through the proxy.
@@ -103,7 +142,9 @@ services:
     image: ghcr.io/letsencrypt/pebble:2.6.0
     command: ["-config", "test/config/pebble-config.json"]
     environment: { PEBBLE_VA_ALWAYS_VALID: "1", PEBBLE_VA_NOSLEEP: "1" }
-    networks: { outside: { aliases: [pebble] } }
+    networks:
+      # Pinned: egress/edgeguard.toml lists this one address (10.233.12.10/32, port 14000).
+      outside: { ipv4_address: 10.233.12.10, aliases: [pebble] }
 
 networks:
   public:                         # published ports; only the ingress is on it
@@ -111,7 +152,10 @@ networks:
   site:                           # the edge, the servers, the ingress and the proxy: no route out
     internal: true
     ipam: { config: [{ subnet: 10.233.10.0/24, ip_range: 10.233.10.0/25 }] }
-  outside: {}                     # the proxy's side: the "internet", where the CA is
+  outside:                        # the proxy's side: the "internet", where the CA is
+    # fixed: egress/edgeguard.toml lists the test CA's private address in it, outside ip_range,
+    # so it is never handed to another container
+    ipam: { config: [{ subnet: 10.233.12.0/24, ip_range: 10.233.12.128/25 }] }
 
 volumes:
   edge-state: {}

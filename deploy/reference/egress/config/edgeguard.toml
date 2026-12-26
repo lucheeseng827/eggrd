@@ -1,0 +1,39 @@
+# eggrd 0.8 reference: egress mode, a forward proxy that is the workloads' only way out. The
+# public listener is here because eggrd always runs one. It binds every address, so a workload
+# can connect to it. Its upstream is eggrd's own egress listener on loopback, which answers what
+# it forwards (origin-form) with 405, so it leads nowhere and is no way round the egress list and
+# record; and it accepts a connection, so /__edgeguard/ready says 200 (a closed port would keep
+# it at 503).
+# Passes `edgeguard doctor` with 0 errors (infos for the private addresses the list opens).
+
+[server]
+port = 8080
+upstream = "http://127.0.0.1:3128"
+admin_port = 9090
+admin_addr = "10.233.22.2"     # eggrd's address on "ops" only: the workloads cannot reach it
+allowed_hosts = ["edge.example.test"]
+drain_delay = "1s"
+drain_timeout = "10s"
+
+[egress]
+enabled = true
+listen = "0.0.0.0:3128"
+# The workloads' network, and nothing else: a non-loopback listen with no sources is a doctor
+# error, and every address with auth = "none" an open proxy.
+sources = ["10.233.20.0/24"]
+connect_timeout = "5s"
+idle_timeout = "1m"
+max_tunnel_life = "1h"
+max_tunnels = 256
+public_only = true
+allow = [
+  # The origin the workloads may use. Its address is a private one (it runs beside eggrd), so a
+  # cidr entry lists that address too; without it public_only refuses the name.
+  { host = "listed.example", ports = [8000] },
+  { cidr = "10.233.21.10/32", ports = [8000] },
+  # Listed, but resolving to an address no cidr entry lists (the other origin): private-address.
+  { host = "inside.example", ports = [8000] },
+  # Listed, but pointed at the cloud metadata address (extra_hosts in compose.yaml), as a
+  # tampered DNS answer would: private-address, and never connected to.
+  { host = "metadata.example", ports = [8000] },
+]

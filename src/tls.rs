@@ -20,19 +20,155 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tracing::info;
 
-/// Install a process-wide default crypto provider (ring). Idempotent and best-effort: if a
-/// provider is already installed (e.g. by the JWKS HTTP client) this is a no-op.
+/// Install the process-wide default crypto provider with post-quantum key exchange preferred
+/// ([`provider`]). Idempotent and best-effort: if a provider is already installed this is a no-op.
 ///
-/// `ring` is the only provider linked (see the rustls entry in Cargo.toml), so rustls would
-/// resolve it from crate features anyway. Installing it explicitly keeps that independent of
-/// the dependency graph: a future dep that re-enables `rustls/aws_lc_rs` would otherwise make
-/// every feature-based `CryptoProvider` lookup ambiguous — and those lookups panic.
+/// aws-lc-rs is the only rustls provider linked. reqwest is built with its `*-no-provider`
+/// feature, so it takes the process default and PANICS ("No provider set") if none is installed:
+/// every reqwest client in this crate is built from [`reqwest_builder`], which calls this first.
+/// `edgeguard` (serve) installs the default itself right after loading the config, with
+/// [`init_crypto_for`] and `[upstream_tls] post_quantum`, before any client is built.
 pub fn init_crypto() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        init_crypto_for(PostQuantum::Prefer);
+    }
+}
+
+/// `reqwest::Client::builder()`, with the process-default crypto provider installed first
+/// ([`init_crypto`]). reqwest is built `*-no-provider`, so `build()` panics ("No provider set")
+/// with none installed: every reqwest client in this crate is built from here, and clippy's
+/// `disallowed-methods` (`clippy.toml`) forbids the direct constructors.
+#[allow(clippy::disallowed_methods)]
+pub fn reqwest_builder() -> reqwest::ClientBuilder {
+    init_crypto();
+    reqwest::Client::builder()
+}
+
+/// A reqwest client with the default settings, as `reqwest::Client::new()` (which panics the same way
+/// on a build failure), from [`reqwest_builder`].
+pub fn reqwest_client() -> reqwest::Client {
+    reqwest_builder()
+        .build()
+        .expect("a reqwest client with the default settings builds")
+}
+
+/// Install [`provider_for`]`(pq)` as the process-wide default, which every outbound client that
+/// has no rustls config of its own uses (reqwest's, and redis's `rediss://`). Returns `false`
+/// when a provider was already installed with other key-exchange groups: the first one stays.
+pub fn init_crypto_for(pq: PostQuantum) -> bool {
+    if provider_for(pq).install_default().is_ok() {
+        return true;
+    }
+    default_post_quantum() == Some(pq)
+}
+
+/// Whether to offer the hybrid post-quantum key exchange `X25519MLKEM768`: `[tls]` and
+/// `[upstream_tls]` `post_quantum`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PostQuantum {
+    /// `X25519MLKEM768` first, then the classical groups (the default).
+    #[default]
+    Prefer,
+    /// The classical groups only, as eggrd 0.7: X25519, P-256, P-384.
+    Off,
+}
+
+impl PostQuantum {
+    /// Parse a `post_quantum` value; `key` names the setting in the error
+    /// (`tls.post_quantum`).
+    pub fn parse(value: &str, key: &str) -> Result<PostQuantum> {
+        match value {
+            "prefer" => Ok(PostQuantum::Prefer),
+            "off" => Ok(PostQuantum::Off),
+            other => anyhow::bail!("unknown {key} {other:?} (expected prefer|off)"),
+        }
+    }
+
+    /// The value as it is written in the config.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PostQuantum::Prefer => "prefer",
+            PostQuantum::Off => "off",
+        }
+    }
+}
+
+/// The key-exchange groups offered (as a client) and accepted (as a server), most preferred
+/// first. With [`PostQuantum::Prefer`] the hybrid `X25519MLKEM768` leads; a peer that does not know
+/// it negotiates X25519 as before, with no extra round trip (a client sends key shares for both).
+pub fn kx_groups(pq: PostQuantum) -> Vec<&'static dyn rustls::crypto::SupportedKxGroup> {
+    use rustls::crypto::aws_lc_rs::kx_group;
+    let mut groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup> =
+        vec![kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1];
+    if pq == PostQuantum::Prefer {
+        groups.insert(0, kx_group::X25519MLKEM768);
+    }
+    groups
+}
+
+/// The one rustls crypto provider this crate uses, aws-lc-rs, with the key-exchange groups of
+/// [`kx_groups`]`(pq)`.
+pub fn provider_for(pq: PostQuantum) -> rustls::crypto::CryptoProvider {
+    rustls::crypto::CryptoProvider {
+        kx_groups: kx_groups(pq),
+        ..rustls::crypto::aws_lc_rs::default_provider()
+    }
+}
+
+/// [`provider_for`] with post-quantum key exchange preferred, the default.
+pub fn provider() -> rustls::crypto::CryptoProvider {
+    provider_for(PostQuantum::Prefer)
+}
+
+/// The process-wide default provider ([`init_crypto_for`]), installing [`provider`] if none is:
+/// what the outbound clients that build their own rustls config use, so they offer the same
+/// groups as those that take the default.
+pub fn default_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    if let Some(installed) = rustls::crypto::CryptoProvider::get_default() {
+        return installed.clone();
+    }
+    init_crypto();
+    rustls::crypto::CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| Arc::new(provider()))
+}
+
+/// Which [`PostQuantum`] the installed default provider follows; `None` with none installed.
+pub fn default_post_quantum() -> Option<PostQuantum> {
+    let installed = rustls::crypto::CryptoProvider::get_default()?;
+    Some(post_quantum_of(installed))
+}
+
+fn post_quantum_of(provider: &rustls::crypto::CryptoProvider) -> PostQuantum {
+    let pq = provider
+        .kx_groups
+        .iter()
+        .any(|g| g.name() == rustls::NamedGroup::X25519MLKEM768);
+    if pq {
+        PostQuantum::Prefer
+    } else {
+        PostQuantum::Off
+    }
+}
+
+/// The key-exchange groups a handshake can negotiate, as the listener counts them
+/// (`edgeguard_tls_handshake_groups_total`) and the access log names them (`tls_group`).
+pub const TLS_GROUPS: [&str; 4] = ["X25519MLKEM768", "X25519", "secp256r1", "secp384r1"];
+
+/// The name of a negotiated key-exchange group, one of [`TLS_GROUPS`]; `None` for any other
+/// (none can be negotiated: [`kx_groups`] offers no other).
+pub fn group_name(group: rustls::NamedGroup) -> Option<&'static str> {
+    match group {
+        rustls::NamedGroup::X25519MLKEM768 => Some(TLS_GROUPS[0]),
+        rustls::NamedGroup::X25519 => Some(TLS_GROUPS[1]),
+        rustls::NamedGroup::secp256r1 => Some(TLS_GROUPS[2]),
+        rustls::NamedGroup::secp384r1 => Some(TLS_GROUPS[3]),
+        _ => None,
+    }
 }
 
 /// Build a rustls [`ServerConfig`] from a PEM certificate chain and private key. Uses an
-/// explicit ring provider so it doesn't depend on which provider happens to be the process
+/// explicit provider ([`provider`]) so it doesn't depend on which provider happens to be the process
 /// default. Advertises HTTP/1.1 via ALPN (the proxy speaks HTTP/1.1 upstream).
 ///
 /// The certificate is served through a [`CertStore`](crate::certstore::CertStore), so it can be
@@ -62,19 +198,48 @@ pub fn server_config_with(
 /// [`server_config_with`], verifying client certificates with `client_auth` when given
 /// (`[tls.client_auth]`, mutual TLS).
 ///
-/// With client authentication on, TLS session resumption is off: no session cache and no
-/// tickets. A resumed session is not verified again — rustls restores the certificate the
-/// original handshake accepted — so a client certificate revoked by a CRL reload would keep
-/// connecting for as long as its session lived. Every connection pays a full handshake instead,
-/// which keep-alive amortises.
+/// With client authentication on, TLS session resumption is off: a resumed session is not verified
+/// again (see `no_resumption`). Every connection pays a full handshake instead, which keep-alive
+/// amortises.
 pub fn server_config_with_client_auth(
     resolver: Arc<dyn rustls::server::ResolvesServerCert>,
     client_auth: Option<Arc<crate::client_auth::ClientAuth>>,
 ) -> Result<Arc<ServerConfig>> {
-    let builder =
-        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .context("selecting TLS protocol versions")?;
+    server_config_with_alpn(resolver, client_auth, true)
+}
+
+/// The protocols the listener offers in ALPN, most preferred first: `h2` (with `http2`), then
+/// `http/1.1`. The accept loop tells the two apart by the HTTP/2 preface, as it does for h2c, so
+/// whichever the client picks is served.
+pub fn alpn_protocols(http2: bool) -> Vec<Vec<u8>> {
+    let mut protocols = Vec::with_capacity(2);
+    if http2 {
+        protocols.push(b"h2".to_vec());
+    }
+    protocols.push(b"http/1.1".to_vec());
+    protocols
+}
+
+/// [`server_config_with_client_auth`], offering HTTP/2 only with `http2` (`tls.http2`).
+pub fn server_config_with_alpn(
+    resolver: Arc<dyn rustls::server::ResolvesServerCert>,
+    client_auth: Option<Arc<crate::client_auth::ClientAuth>>,
+    http2: bool,
+) -> Result<Arc<ServerConfig>> {
+    server_config_with_options(resolver, client_auth, http2, PostQuantum::Prefer)
+}
+
+/// [`server_config_with_alpn`], accepting the key-exchange groups of `pq` (`tls.post_quantum`):
+/// with [`PostQuantum::Off`] a client that offers only `X25519MLKEM768` is refused, as by eggrd 0.7.
+pub fn server_config_with_options(
+    resolver: Arc<dyn rustls::server::ResolvesServerCert>,
+    client_auth: Option<Arc<crate::client_auth::ClientAuth>>,
+    http2: bool,
+    pq: PostQuantum,
+) -> Result<Arc<ServerConfig>> {
+    let builder = ServerConfig::builder_with_provider(Arc::new(provider_for(pq)))
+        .with_safe_default_protocol_versions()
+        .context("selecting TLS protocol versions")?;
     let verifies_clients = client_auth.is_some();
     let mut config = match client_auth {
         Some(verifier) => builder
@@ -83,11 +248,19 @@ pub fn server_config_with_client_auth(
         None => builder.with_no_client_auth().with_cert_resolver(resolver),
     };
     if verifies_clients {
-        config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
-        config.send_tls13_tickets = 0;
+        no_resumption(&mut config);
     }
-    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    config.alpn_protocols = alpn_protocols(http2);
     Ok(Arc::new(config))
+}
+
+/// Turn TLS session resumption off: no session cache and no tickets. For every listener that
+/// verifies client certificates. A resumed session is not verified again: rustls restores the
+/// certificate the original handshake accepted, so one that has expired or been revoked since would
+/// keep connecting for as long as its session lived.
+pub(crate) fn no_resumption(config: &mut ServerConfig) {
+    config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+    config.send_tls13_tickets = 0;
 }
 
 pub(crate) fn load_certs(path: &str) -> Result<Vec<CertificateDer<'static>>> {
@@ -153,11 +326,11 @@ pub fn redirect_location(
     host_header: Option<&str>,
     path_and_query: &str,
     tls_port: u16,
-    allowed: &[String],
+    allowed: &RedirectHosts,
 ) -> Option<String> {
     let host = host_header?;
     let bare = split_authority(host)?;
-    if !allowed.is_empty() && !allowed.iter().any(|a| a.eq_ignore_ascii_case(bare)) {
+    if !allowed.allows(bare) {
         return None;
     }
     Some(if tls_port == 443 {
@@ -165,6 +338,33 @@ pub fn redirect_location(
     } else {
         format!("https://{bare}:{tls_port}{path_and_query}")
     })
+}
+
+/// The hosts the redirect listener reflects into `Location`.
+#[derive(Debug, Clone, Default)]
+pub struct RedirectHosts {
+    /// `tls.redirect_hosts`, matched exactly (ignoring case).
+    listed: Vec<String>,
+    /// `server.allowed_hosts`, used when `tls.redirect_hosts` is empty.
+    served: crate::hosts::AllowedHosts,
+}
+
+impl RedirectHosts {
+    /// `tls.redirect_hosts`, or when it is empty `server.allowed_hosts`; both empty, any host.
+    pub fn new(redirect_hosts: &[String], allowed_hosts: crate::hosts::AllowedHosts) -> Self {
+        RedirectHosts {
+            listed: redirect_hosts.to_vec(),
+            served: allowed_hosts,
+        }
+    }
+
+    fn allows(&self, bare: &str) -> bool {
+        if self.listed.is_empty() {
+            self.served.allows_bare(bare)
+        } else {
+            self.listed.iter().any(|a| a.eq_ignore_ascii_case(bare))
+        }
+    }
 }
 
 /// Split a `Host` header into its host part, rejecting anything that is not a bare authority.
@@ -225,7 +425,7 @@ fn is_valid_host(host: &str) -> bool {
 fn redirect_router(
     tls_port: u16,
     status: StatusCode,
-    allowed: Vec<String>,
+    allowed: RedirectHosts,
     challenges: Option<crate::acme::ChallengeMap>,
 ) -> Router {
     let allowed = Arc::new(allowed);
@@ -311,7 +511,7 @@ pub async fn serve_redirect(
     listener: TcpListener,
     tls_port: u16,
     status: u16,
-    allowed: Vec<String>,
+    allowed: RedirectHosts,
     challenges: Option<crate::acme::ChallengeMap>,
     opts: crate::serve::ServeOpts,
     shutdown: watch::Receiver<bool>,
@@ -340,13 +540,78 @@ pub async fn serve_redirect(
 mod tests {
     use super::*;
 
+    fn names(groups: &[&'static dyn rustls::crypto::SupportedKxGroup]) -> Vec<String> {
+        groups.iter().map(|g| format!("{:?}", g.name())).collect()
+    }
+
+    #[test]
+    fn post_quantum_takes_prefer_or_off_and_names_the_key_on_anything_else() {
+        assert_eq!(
+            PostQuantum::parse("prefer", "tls.post_quantum").unwrap(),
+            PostQuantum::Prefer
+        );
+        assert_eq!(
+            PostQuantum::parse("off", "tls.post_quantum").unwrap(),
+            PostQuantum::Off
+        );
+        assert_eq!(PostQuantum::default(), PostQuantum::Prefer);
+        for bad in ["", "on", "Prefer", "require", "true"] {
+            let e = PostQuantum::parse(bad, "upstream_tls.post_quantum")
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("upstream_tls.post_quantum"), "{e}");
+            assert!(e.contains("prefer|off"), "{e}");
+        }
+        for pq in [PostQuantum::Prefer, PostQuantum::Off] {
+            assert_eq!(PostQuantum::parse(pq.as_str(), "k").unwrap(), pq);
+        }
+    }
+
+    /// The lists the listener accepts and the clients offer, in order. `off` is exactly what
+    /// 0.7 negotiated with ring: X25519, P-256, P-384.
+    #[test]
+    fn prefer_leads_with_the_hybrid_group_and_off_is_the_classical_list() {
+        assert_eq!(
+            names(&kx_groups(PostQuantum::Prefer)),
+            ["X25519MLKEM768", "X25519", "secp256r1", "secp384r1"]
+        );
+        assert_eq!(
+            names(&kx_groups(PostQuantum::Off)),
+            ["X25519", "secp256r1", "secp384r1"]
+        );
+        assert_eq!(
+            names(&provider_for(PostQuantum::Off).kx_groups),
+            ["X25519", "secp256r1", "secp384r1"]
+        );
+        assert_eq!(
+            names(&provider().kx_groups),
+            names(&kx_groups(PostQuantum::Prefer))
+        );
+        assert_eq!(post_quantum_of(&provider()), PostQuantum::Prefer);
+        assert_eq!(
+            post_quantum_of(&provider_for(PostQuantum::Off)),
+            PostQuantum::Off
+        );
+    }
+
+    /// Every group either list can negotiate has a name in the series, and its own.
+    #[test]
+    fn every_negotiable_group_has_a_bounded_name() {
+        for g in kx_groups(PostQuantum::Prefer) {
+            let name = group_name(g.name()).expect("named");
+            assert_eq!(name, format!("{:?}", g.name()));
+            assert!(TLS_GROUPS.contains(&name));
+        }
+        assert_eq!(group_name(rustls::NamedGroup::FFDHE2048), None);
+    }
+
     #[test]
     fn load_server_config_errors_on_missing_files() {
         assert!(load_server_config("/no/such/cert.pem", "/no/such/key.pem").is_err());
     }
 
     fn loc(host: Option<&str>, pq: &str, port: u16) -> Option<String> {
-        redirect_location(host, pq, port, &[])
+        redirect_location(host, pq, port, &RedirectHosts::default())
     }
 
     #[test]
@@ -412,7 +677,7 @@ mod tests {
 
     #[test]
     fn allow_list_pins_the_redirect_target() {
-        let allowed = vec!["app.example.com".to_string()];
+        let allowed = RedirectHosts::new(&["app.example.com".to_string()], Default::default());
         assert!(redirect_location(Some("app.example.com"), "/", 443, &allowed).is_some());
         // Syntactically fine, but not a name we serve — so we do not lend our domain to it.
         assert_eq!(
@@ -423,12 +688,38 @@ mod tests {
         assert!(redirect_location(Some("APP.Example.com:80"), "/", 443, &allowed).is_some());
     }
 
+    #[test]
+    fn without_redirect_hosts_the_names_this_edge_serves_are_redirected() {
+        let served =
+            crate::hosts::AllowedHosts::parse(&["app.example.com".into(), "*.example.org".into()])
+                .unwrap();
+        let fallback = RedirectHosts::new(&[], served.clone());
+        assert!(redirect_location(Some("app.example.com"), "/", 443, &fallback).is_some());
+        assert!(redirect_location(Some("a.example.org:80"), "/", 443, &fallback).is_some());
+        assert_eq!(
+            redirect_location(Some("attacker.example"), "/", 443, &fallback),
+            None
+        );
+        // `tls.redirect_hosts`, when set, is the list.
+        let listed = RedirectHosts::new(&["other.example.com".into()], served);
+        assert_eq!(
+            redirect_location(Some("app.example.com"), "/", 443, &listed),
+            None
+        );
+        assert!(redirect_location(Some("other.example.com"), "/", 443, &listed).is_some());
+    }
+
     #[tokio::test]
     async fn redirect_router_answers_end_to_end() {
         use axum::body::Body;
         use tower::ServiceExt;
 
-        let app = redirect_router(8443, StatusCode::PERMANENT_REDIRECT, vec![], None);
+        let app = redirect_router(
+            8443,
+            StatusCode::PERMANENT_REDIRECT,
+            RedirectHosts::default(),
+            None,
+        );
 
         let res = app
             .clone()
@@ -500,7 +791,10 @@ mod tests {
         let app = redirect_router(
             8443,
             StatusCode::PERMANENT_REDIRECT,
-            vec!["app.test".into(), "other.test".into()],
+            RedirectHosts::new(
+                &["app.test".into(), "other.test".into()],
+                Default::default(),
+            ),
             None,
         );
         let res = app
@@ -531,7 +825,7 @@ mod tests {
         let app = redirect_router(
             443,
             StatusCode::PERMANENT_REDIRECT,
-            vec![],
+            RedirectHosts::default(),
             Some(challenges.clone()),
         );
         let get = |uri: &'static str| {
@@ -597,7 +891,7 @@ mod tests {
             listener,
             443,
             200,
-            vec![],
+            RedirectHosts::default(),
             None,
             crate::serve::ServeOpts::default(),
             rx

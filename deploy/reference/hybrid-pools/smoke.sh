@@ -1,6 +1,15 @@
 #!/usr/bin/env bash
 # Smoke test for the hybrid-pools reference: ACME through the egress proxy, upstream mTLS, and
 # every pool behaviour the config sets up. Docker or Podman. KEEP=1 leaves the stack up.
+#
+# The egress proxy is eggrd in egress mode (0.8, not released yet), so EGGRD_IMAGE is required:
+#   EGGRD_IMAGE=eggrd:dev ./smoke.sh      # an image built from this tree: docker build -t eggrd:dev .
+# (smoke-lib's default is 0.7.0, which has no egress mode.)
+if [ -z "${EGGRD_IMAGE:-}" ]; then
+  echo "smoke.sh: set EGGRD_IMAGE to an eggrd 0.8 image (in the crate root: docker build -t eggrd:dev .)" >&2
+  exit 2
+fi
+export EGGRD_IMAGE
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../tools/smoke-lib.sh"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$HERE"
@@ -46,7 +55,9 @@ echo "    served certificate: $ISS"
 check_has "the edge serves the certificate the CA issued" "Pebble Intermediate" "$ISS"
 PERMS="$("$E" run --rm -v "${COMPOSE_PROJECT_NAME}_edge-state:/s:ro" docker.io/library/busybox:1.36.1 sh -c 'stat -c "%a %n" /s/key.pem /s/acme/*.json' 2>/dev/null || true)"
 printf '%s\n' "$PERMS" | sed 's/^/    /'
-note "eggrd 0.7 writes these 0644 (0.8 writes 0600): chmod them, as compose-single-vm's sidecar does"
+# eggrd 0.8 writes these 0600 (0.7 wrote 0644: compose-single-vm's sidecar chmods them there).
+check "the edge's key.pem is 600" 600 "$(printf '%s\n' "$PERMS" | awk '$2 == "/s/key.pem" { print $1 }')"
+check "the ACME account file is 600" 600 "$(printf '%s\n' "$PERMS" | awk '$2 == "/s/acme/account.json" { print $1 }')"
 
 step "proxy-only egress, enforced by the topology"
 EDGE_NETS="$("$E" inspect "$(compose ps -q edge)" --format '{{range $n, $v := .NetworkSettings.Networks}}{{$n}} {{end}}')"
@@ -55,6 +66,23 @@ PROBE=("$E" run --rm --network "${COMPOSE_PROJECT_NAME}_site" docker.io/curlimag
 check "from the site network, the CA is unreachable without the proxy" 000 "$("${PROBE[@]}" -k https://pebble:14000/dir 2>/dev/null || true)"
 check "from the site network, a public address is unreachable without the proxy" 000 "$("${PROBE[@]}" http://1.1.1.1/ 2>/dev/null || true)"
 check "through the proxy, the CA answers" 200 "$("${PROBE[@]}" -k -x http://egress:3128 https://pebble:14000/dir 2>/dev/null || true)"
+# The proxy's answer head to a CONNECT (-D - prints it), from a container on a network.
+head_via() { # network url
+  "$E" run --rm --network "${COMPOSE_PROJECT_NAME}_$1" docker.io/curlimages/curl:8.11.1 \
+    -sS -o /dev/null -D - -m 5 -x http://egress:3128 "$2" 2>/dev/null || true
+}
+# Squid allowed this on 443. eggrd's 0.0.0.0/0 entry opens no private address (only a cidr entry
+# other than a /0 does), so a server on site, a listed name on a listed port, is refused.
+H="$(head_via site https://onprem-a.example.internal:443/)"
+check_has "a CONNECT to a server on site is refused: 403" "HTTP/1.1 403" "$H"
+check_has "…X-Eggrd-Egress: private-address" "x-eggrd-egress: private-address" "$H"
+# sources is the site subnet alone: a client on outside (where the CA is) may not use the proxy.
+H="$(head_via outside https://pebble:14000/dir)"
+check_has "a client on outside may not use the proxy: 403" "HTTP/1.1 403" "$H"
+check_has "…X-Eggrd-Egress: source" "x-eggrd-egress: source" "$H"
+# The proxy's public listener binds every address; its upstream is its own egress listener,
+# which answers a forwarded (origin-form) request 405 and never with an origin.
+check "the proxy's public listener (:8080) leads nowhere" 405 "$("${PROBE[@]}" --noproxy '*' -H 'Host: egress.example.internal' http://egress:8080/ 2>/dev/null || true)"
 
 step "pool \"/\": round robin 2:1, sticky cookie, cookie stripped"
 A=0; B=0

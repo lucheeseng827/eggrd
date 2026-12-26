@@ -50,6 +50,8 @@ enum Cmd {
     },
     /// `edgeguard doctor`: load + validate the config and print advisory warnings.
     Doctor { config: Option<String> },
+    /// `edgeguard check <url>`: look at a running site from outside and grade what it serves.
+    Check(CheckArgs),
     /// `edgeguard init`: scaffold a starter `edgeguard.toml` (+ a wrap-your-app Dockerfile).
     Init { force: bool },
     /// `edgeguard cert`: write a self-signed certificate + key. Standalone utility — it makes
@@ -62,6 +64,27 @@ enum Cmd {
         key_out: String,
         force: bool,
     },
+    /// `edgeguard connect`: a connector, next to an app that takes no inbound connections, that
+    /// dials out to an edge's `[connect]` port and serves the app through it (experimental).
+    Connect(edgeguard::connect::ConnectorOpts),
+    /// `edgeguard egress import <squid.conf>`: a Squid config as an `[egress]` section.
+    EgressImport {
+        path: String,
+        partial: bool,
+        out: Option<String>,
+    },
+}
+
+/// `edgeguard check`'s arguments.
+struct CheckArgs {
+    target: String,
+    json: bool,
+    /// Exit 1 when a failure is at or above this; `None` never fails the run.
+    fail_on: Option<edgeguard::frontdoor::Severity>,
+    timeout_secs: u64,
+    public_only: bool,
+    http_port: Option<u16>,
+    ca: Option<String>,
 }
 
 fn parse_args() -> Result<Cmd> {
@@ -124,6 +147,146 @@ fn parse_args() -> Result<Cmd> {
             }
         }
         return Ok(Cmd::Doctor { config });
+    }
+
+    // `check <url>`: the one subcommand that takes a positional argument, the URL.
+    if argv.first().map(String::as_str) == Some("check") {
+        let mut args = CheckArgs {
+            target: String::new(),
+            json: false,
+            fail_on: Some(edgeguard::frontdoor::Severity::High),
+            timeout_secs: 10,
+            public_only: false,
+            http_port: None,
+            ca: None,
+        };
+        let mut it = argv.iter().skip(1);
+        while let Some(arg) = it.next() {
+            match arg.as_str() {
+                "--json" => args.json = true,
+                "--fail-on" => {
+                    let v = require_value(&mut it, "--fail-on")?;
+                    args.fail_on = edgeguard::frontdoor::Severity::parse_threshold(&v)
+                        .map_err(|e| anyhow::anyhow!("--fail-on: {e}"))?;
+                }
+                "--timeout" => {
+                    let v = require_value(&mut it, "--timeout")?;
+                    args.timeout_secs =
+                        v.parse().ok().filter(|s| *s > 0).with_context(|| {
+                            format!("--timeout expects whole seconds, got {v:?}")
+                        })?;
+                }
+                "--public-only" => args.public_only = true,
+                "--http-port" => {
+                    let v = require_value(&mut it, "--http-port")?;
+                    args.http_port = Some(
+                        v.parse()
+                            .with_context(|| format!("--http-port expects a port, got {v:?}"))?,
+                    );
+                }
+                "--ca" => args.ca = Some(require_value(&mut it, "--ca")?),
+                "-h" | "--help" => {
+                    print_help();
+                    std::process::exit(0);
+                }
+                "-V" | "--version" => {
+                    print_version();
+                    std::process::exit(0);
+                }
+                other if other.starts_with('-') => {
+                    anyhow::bail!("unknown argument for `edgeguard check`: {other}")
+                }
+                url if args.target.is_empty() => args.target = url.to_string(),
+                extra => anyhow::bail!(
+                    "`edgeguard check` takes one URL; got {:?} and {extra:?}",
+                    args.target
+                ),
+            }
+        }
+        anyhow::ensure!(
+            !args.target.is_empty(),
+            "`edgeguard check` needs a URL, e.g. `edgeguard check https://app.example.com`"
+        );
+        return Ok(Cmd::Check(args));
+    }
+
+    // `connect`: run as a connector. Flag-only after the subcommand word, every flag required but
+    // --server-name.
+    if argv.first().map(String::as_str) == Some("connect") {
+        let (mut edge, mut upstream, mut cert, mut key, mut ca, mut server_name) =
+            (None, None, None, None, None, None);
+        let mut it = argv.iter().skip(1);
+        while let Some(arg) = it.next() {
+            match arg.as_str() {
+                "--edge" => edge = Some(require_value(&mut it, "--edge")?),
+                "--upstream" => upstream = Some(require_value(&mut it, "--upstream")?),
+                "--cert" => cert = Some(require_value(&mut it, "--cert")?),
+                "--key" => key = Some(require_value(&mut it, "--key")?),
+                "--ca" => ca = Some(require_value(&mut it, "--ca")?),
+                "--server-name" => server_name = Some(require_value(&mut it, "--server-name")?),
+                "-h" | "--help" => {
+                    print_help();
+                    std::process::exit(0);
+                }
+                "-V" | "--version" => {
+                    print_version();
+                    std::process::exit(0);
+                }
+                other => anyhow::bail!("unknown argument for `edgeguard connect`: {other}"),
+            }
+        }
+        let missing = |flag: &str| {
+            anyhow::anyhow!(
+                "`edgeguard connect` needs {flag} (and --edge, --upstream, --cert, --key and --ca)"
+            )
+        };
+        return Ok(Cmd::Connect(edgeguard::connect::ConnectorOpts {
+            edge: edge.ok_or_else(|| missing("--edge"))?,
+            upstream: upstream.ok_or_else(|| missing("--upstream"))?,
+            cert_path: cert.ok_or_else(|| missing("--cert"))?,
+            key_path: key.ok_or_else(|| missing("--key"))?,
+            ca_path: ca.ok_or_else(|| missing("--ca"))?,
+            server_name,
+        }));
+    }
+
+    // `egress import <squid.conf>`: the only `egress` subcommand so far.
+    if argv.first().map(String::as_str) == Some("egress") {
+        let mut it = argv.iter().skip(1);
+        match it.next().map(String::as_str) {
+            Some("import") => {}
+            Some("-h") | Some("--help") => {
+                print_help();
+                std::process::exit(0);
+            }
+            other => anyhow::bail!(
+                "`edgeguard egress` takes `import <squid.conf> [--partial] [-o <path>]`, not {}",
+                other.unwrap_or("nothing")
+            ),
+        }
+        let (mut path, mut partial, mut out) = (None, false, None);
+        while let Some(arg) = it.next() {
+            match arg.as_str() {
+                "--partial" => partial = true,
+                "--out" | "-o" => out = Some(require_value(&mut it, "--out")?),
+                "-h" | "--help" => {
+                    print_help();
+                    std::process::exit(0);
+                }
+                other if other.starts_with('-') => {
+                    anyhow::bail!("unknown argument for `edgeguard egress import`: {other}")
+                }
+                file if path.is_none() => path = Some(file.to_string()),
+                extra => {
+                    anyhow::bail!("`edgeguard egress import` takes one file; got {extra:?} too")
+                }
+            }
+        }
+        let path = path.context(
+            "`edgeguard egress import` needs a Squid config, e.g. `edgeguard egress import \
+             /etc/squid/squid.conf`",
+        )?;
+        return Ok(Cmd::EgressImport { path, partial, out });
     }
 
     // `cert`: emit a self-signed certificate/key pair. Flag-only after the subcommand word.
@@ -252,16 +415,63 @@ fn print_help() {
         "edgeguard [--wrap \"<start command>\"] [--config <path>]\n\
          edgeguard init [--force]               # scaffold edgeguard.toml + a wrap-your-app Dockerfile\n\
          edgeguard doctor [--config <path>]     # validate the config and warn on foot-guns\n\
+         edgeguard check <url> [--json] [--fail-on high|medium|low|info|never] [--timeout <s>]\n\
+         \x20        [--public-only] [--http-port <n>] [--ca <pem>]\n\
+         \x20                                    # grade what a running site serves (passive; exit 1 on --fail-on)\n\
          edgeguard cert [--host <h>]... [--days <n>] [--cert-out <p>] [--key-out <p>] [--force]\n\
          \x20                                    # write a self-signed certificate + key (dev/internal use)\n\
          edgeguard --hash                       # read a password on stdin, print an argon2 hash\n\
+         edgeguard connect --edge <host:port> --upstream <http://app> --cert <p> --key <p> --ca <p>\n\
+         \x20        [--server-name <name>]          # dial out to an edge's [connect] port and serve the app (experimental)\n\
+         edgeguard egress import <squid.conf> [--partial] [-o <path>]\n\
+         \x20                                    # a Squid config as an [egress] section (exit 1 on lines it cannot map)\n\
          edgeguard --version                    # print the version and exit\n\
          edgeguard generate [--target <t>] [--config <path>] [--out <path>]\n\
          \x20                                    # emit static-host / edge config from [headers]\n\
          \x20  targets: _headers (Netlify/CF Pages), vercel, vercel-middleware, netlify-edge\n\
          env: PORT, APP_PORT, ADMIN_PORT, REDIRECT_PORT, UPSTREAM, WRAP_CMD, EDGEGUARD_CONFIG,\n\
-         \x20    EDGEGUARD_JWT_SECRET, EDGEGUARD_API_KEYS"
+         \x20    EDGEGUARD_JWT_SECRET, EDGEGUARD_API_KEYS, EDGEGUARD_NAMED_API_KEYS"
     );
+}
+
+/// Look at a running site and grade it (the `check` subcommand). A standalone utility like
+/// `doctor`: no config, no logging, no listener.
+///
+/// Exit codes: `0` nothing failed at or above `--fail-on`; `1` something did; `2` the URL could
+/// not be checked at all (it is not a URL, it carries credentials, or `--ca` could not be read).
+async fn run_check(args: CheckArgs) -> Result<()> {
+    use edgeguard::frontdoor::{self, Options, SystemResolver};
+
+    let mut opts = Options::new(Arc::new(SystemResolver {
+        public_only: args.public_only,
+    }));
+    opts.timeout = Duration::from_secs(args.timeout_secs);
+    opts.http_port = args.http_port;
+    if let Some(ca) = &args.ca {
+        match frontdoor::load_extra_roots(ca) {
+            Ok(roots) => opts.extra_roots = roots,
+            Err(e) => {
+                eprintln!("edgeguard check: --ca: {e:#}");
+                std::process::exit(2);
+            }
+        }
+    }
+    let report = match frontdoor::check(&args.target, &opts).await {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("edgeguard check: {e}");
+            std::process::exit(2);
+        }
+    };
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print!("{}", report.render_text());
+    }
+    if args.fail_on.is_some_and(|t| report.fails_at(t)) {
+        std::process::exit(1);
+    }
+    Ok(())
 }
 
 /// Render and emit static-host / edge config for the `[headers]` policy (the `generate`
@@ -305,6 +515,50 @@ fn run_cert(hosts: &[String], days: u32, cert_out: &str, key_out: &str, force: b
          trusted certificate."
     );
     eprintln!("Point [tls] at it:\n  [tls]\n  enabled   = true\n  cert_path = \"{cert_out}\"\n  key_path  = \"{key_out}\"");
+    Ok(())
+}
+
+/// `edgeguard egress import`: a Squid config as an `[egress]` section, on stdout or in `out`.
+/// The notes and the lines not carried go to stderr (and into the file's opening comment).
+///
+/// Exit codes: `0` written; `1` a line could not be mapped (without `--partial`; nothing is
+/// written) or the rules do not reduce to an allow-list (never written); `2` a file could not be
+/// read, or an include cycled or went too deep.
+fn run_egress_import(path: &str, partial: bool, out: Option<&str>) -> Result<()> {
+    use edgeguard::egress::squid_import::{import, Refused};
+
+    let imported = match import(std::path::Path::new(path)) {
+        Ok(i) => i,
+        Err(e) => {
+            if let Some(refused) = e.downcast_ref::<Refused>() {
+                eprintln!("edgeguard egress import: {refused}");
+                std::process::exit(1);
+            }
+            eprintln!("edgeguard egress import: {e:#}");
+            std::process::exit(2);
+        }
+    };
+    for n in &imported.notes {
+        eprintln!("note: {n}");
+    }
+    for u in &imported.unmapped {
+        eprintln!("not carried: {u}");
+    }
+    if !imported.unmapped.is_empty() && !partial {
+        eprintln!(
+            "edgeguard egress import: {} line(s) above cannot be mapped to [egress], so nothing \
+             was written; --partial writes what maps",
+            imported.unmapped.len()
+        );
+        std::process::exit(1);
+    }
+    match out {
+        Some(file) => {
+            std::fs::write(file, &imported.toml).with_context(|| format!("writing {file}"))?;
+            eprintln!("wrote {file}");
+        }
+        None => print!("{}", imported.toml),
+    }
     Ok(())
 }
 
@@ -443,7 +697,13 @@ async fn main() -> Result<()> {
 async fn run() -> Result<()> {
     // `--hash` and `generate` are standalone utilities: no logging setup, no listener. `serve`
     // (the default) falls through to the proxy bootstrap below.
-    let (wrap, config) = match parse_args()? {
+    let cmd = parse_args()?;
+    // reqwest has no crypto provider of its own: it takes the process default, and panics with
+    // none installed. `serve` installs it from the config, below; every other command, here.
+    if !matches!(cmd, Cmd::Serve { .. }) {
+        tls::init_crypto();
+    }
+    let (wrap, config) = match cmd {
         Cmd::Hash => return run_hash(),
         Cmd::Generate {
             config,
@@ -451,6 +711,7 @@ async fn run() -> Result<()> {
             out,
         } => return run_generate(config, &target, out),
         Cmd::Doctor { config } => return run_doctor(config),
+        Cmd::Check(args) => return run_check(args).await,
         Cmd::Init { force } => return run_init(force),
         Cmd::Cert {
             hosts,
@@ -459,6 +720,10 @@ async fn run() -> Result<()> {
             key_out,
             force,
         } => return run_cert(&hosts, days, &cert_out, &key_out, force),
+        Cmd::Connect(opts) => return run_connect(opts).await,
+        Cmd::EgressImport { path, partial, out } => {
+            return run_egress_import(&path, partial, out.as_deref())
+        }
         Cmd::Serve { wrap, config } => (wrap, config),
     };
 
@@ -469,7 +734,22 @@ async fn run() -> Result<()> {
         )
         .init();
 
+    // The file as it is about to be read, for the hot-reload watcher's baseline (see reload::watch).
+    let loaded = config
+        .as_deref()
+        .map(|p| reload::Snapshot::of(std::path::Path::new(p)));
     let cfg = Arc::new(Config::load(config.as_deref())?);
+    // Before any client is built: every outbound client without a rustls config of its own
+    // (reqwest's, redis's) takes this default, so they all offer what `[upstream_tls]
+    // post_quantum` says. `Config::load` has checked the value.
+    let outbound_pq = cfg.upstream_tls.post_quantum_mode()?;
+    if !tls::init_crypto_for(outbound_pq) {
+        warn!(
+            post_quantum = outbound_pq.as_str(),
+            "a crypto provider was installed before the config was read: the outbound clients \
+             that use the process default do not follow upstream_tls.post_quantum"
+        );
+    }
     for key in &cfg.unknown_keys {
         warn!("{key}: it is ignored, so its setting keeps the default");
     }
@@ -479,17 +759,37 @@ async fn run() -> Result<()> {
     if serve_opts.proxy_protocol.is_some() {
         info!(trusted = ?cfg.server.proxy_protocol_trusted, "reading PROXY protocol headers on the public and redirect listeners, and as optional on the admin listener");
     }
+    // Managed mode: the CRLs the control plane last gave this edge, kept beside the policy cache,
+    // are restored before any client-certificate verifier is built from them, so a restart while
+    // the control plane is unreachable keeps its revocations.
+    let crl_cache = edgeguard::pushed_crls::Cache::from_cfg(&cfg.control_plane);
+    if let Some(cache) = &crl_cache {
+        match cache.load() {
+            Ok(Some(set)) => {
+                info!(path = %cache.path(), crls = set.crls.len(), "restored the control plane's CRLs from disk");
+                edgeguard::pushed_crls::PushedCrls::global().replace(set);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                warn!(error = format!("{e:#}"), path = %cache.path(), "ignoring the kept CRL set")
+            }
+        }
+    }
     // Likewise the client-certificate verifier: a CA bundle or CRL that does not load, or client
     // authentication asked for without TLS, fails here.
     let client_auth = client_auth::ClientAuth::from_cfg(&cfg.tls)?;
 
     // Shutdown runs in two phases. `shutdown` flips on the signal: the public listeners stop
     // taking new work and drain, and the background loops stop (flushing what they hold). `stop`
-    // flips once the public listener has drained: only then are the wrapped app and the admin
-    // listener stopped, so a request still in flight can reach the app, and `/ready` keeps
-    // answering `503` for the whole drain.
+    // flips once the public listener has drained: only then are the wrapped app, the admin
+    // listener and the usage reporter stopped, so a request still in flight can reach the app,
+    // `/ready` keeps answering `503` for the whole drain, and what the drain serves is reported.
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (stop_tx, stop_rx) = watch::channel(false);
+    // The access-log shipper stops later still, once the public and egress listeners have
+    // drained: the drain writes records too (an egress tunnel closed by it, `end: "shutdown"`),
+    // and a shipper gone by then would drop them, counted as queue-full.
+    let (ship_stop_tx, ship_stop_rx) = watch::channel(false);
 
     // Start the wrapped app (co-process mode) if requested.
     let supervisor_task = wrap.clone().map(|cmd| {
@@ -536,6 +836,13 @@ async fn run() -> Result<()> {
         );
     }
     let state = build_state(cfg.clone())?;
+    // Connectors (`[connect]`, experimental): bound here, so a port in use or a certificate that
+    // does not load stops startup rather than leaving every connector:// target unreachable.
+    if let Some(settings) = edgeguard::connect::Settings::from_cfg(&cfg.connect)? {
+        let listener = edgeguard::connect::Listener::bind(settings).await?;
+        // Until the public listener has drained, so a request in flight to a connector finishes.
+        tokio::spawn(listener.run(Arc::clone(&state.connectors), stop_rx.clone()));
+    }
     // This is the registry `/__edgeguard/metrics` and `/__edgeguard/tls` serve: it reports the
     // process's client certificates.
     state.metrics.report_client_certs();
@@ -547,6 +854,11 @@ async fn run() -> Result<()> {
             shutdown_rx.clone(),
         ));
     }
+    let header_verifies = state
+        .client_cert_header
+        .as_ref()
+        .and_then(|h| h.verifier())
+        .is_some();
     if let Some(header) = &state.client_cert_header {
         info!(header = %header.name(), trusted_proxies = ?header.trusted_proxies(), trusted_proxy_names = ?header.trusted_proxy_names(), verify = header.verifier().is_some(), "reading client certificates from a load balancer header");
     }
@@ -562,13 +874,16 @@ async fn run() -> Result<()> {
     // Done before the listener binds, so no request is served under the file's policy first.
     let cached_policy = policy.restore_cached();
     if let (Some(client), Some(cached)) = (&state.cp, &cached_policy) {
-        client.set_policy_etag(&cached.etag);
+        client.set_cached_policy_etag(&cached.etag);
     }
     if policy.pending() {
         warn!("control_plane.boot_without_policy = \"refuse\" and no cached policy: answering 503 until the control plane provides one");
     }
     if state.runtime.load().forwarders.trusts_any_peer() {
         warn!("{}", edgeguard::proxy::Forwarders::TRUSTS_ANY_PEER);
+    }
+    if let Some(open) = edgeguard::doctor::open_ops_endpoints(&cfg) {
+        warn!("{open}");
     }
     // Upstream pools: their active health checks, for whichever runtime is current.
     for pool in state.runtime.load().pools().filter(|p| p.is_pool()) {
@@ -611,6 +926,40 @@ async fn run() -> Result<()> {
         "control_plane.enforce_quota requires control_plane.enabled = true (with url/tenant_id/edge_token)"
     );
 
+    // Egress mode (`[egress]`, experimental): the forward proxy on a listener of its own, through
+    // the same accept loop, so the header-read timeout, the connection cap and PROXY protocol
+    // apply as on the public port, and it stops accepting with it on shutdown (joined after the
+    // public drain, below). An open tunnel is detached from the accept loop, and the accept loop
+    // stops waiting for a request at `drain_timeout` without stopping it, so `egress::serve`
+    // counts every request until its record is written, waits within the same `drain_timeout`,
+    // then cuts the rest and waits a short grace for their records (I4).
+    // Bound here, so a port in use stops startup.
+    let egress_task = if let Some(egress) = state.runtime.load().egress.clone() {
+        let listener = TcpListener::bind(egress.listen)
+            .await
+            .with_context(|| format!("binding the egress listener on {}", egress.listen))?;
+        let opts = serve_opts
+            .clone()
+            .with_stats(state.metrics.listener_stats("egress"));
+        let rx = shutdown_rx.clone();
+        warn!(
+            listen = %egress.listen,
+            public_only = egress.public_only,
+            parent = egress.parent.as_ref().map(|p| p.shown()),
+            "egress mode is on (experimental): CONNECT and absolute-form http:// to the \
+             destinations in [egress] allow"
+        );
+        let state = state.clone();
+        Some(tokio::spawn(async move {
+            let resolver = Arc::new(edgeguard::egress::SystemResolver);
+            if let Err(e) = edgeguard::egress::serve(listener, state, resolver, opts, rx).await {
+                warn!(error = %e, "egress listener stopped");
+            }
+        }))
+    } else {
+        None
+    };
+
     // Optional private admin listener: when `server.admin_port` is set, the internal ops
     // endpoints (health/readiness/metrics) move to a separate plain-HTTP listener so they
     // aren't exposed on the public port; the public port then serves only the proxy (plus the
@@ -647,10 +996,10 @@ async fn run() -> Result<()> {
     };
 
     // Config hot-reload: watch the config file (if one was given) and swap policy in place.
-    if let Some(path) = config.clone() {
+    if let (Some(path), Some(loaded)) = (config.clone(), loaded) {
         let policy = Arc::clone(&policy);
         tokio::spawn(async move {
-            if let Err(e) = reload::watch(PathBuf::from(path), policy).await {
+            if let Err(e) = reload::watch(PathBuf::from(path), policy, loaded).await {
                 warn!(
                     error = edgeguard::redact::display(&e),
                     "config watcher stopped"
@@ -664,6 +1013,7 @@ async fn run() -> Result<()> {
     // Started independently of managed mode on purpose. Centralized logs are useful to an operator
     // running one edge with no control plane at all, and coupling the two would mean a self-hosted
     // user could not have logs without also enrolling in a hosted control plane.
+    let mut ship_task = None;
     if cfg.log.ship.enabled {
         // The same identity the fleet registry uses, so a log line and a fleet row can be joined by
         // `edge_id`. Two different identifiers for one process would make that join impossible
@@ -677,9 +1027,10 @@ async fn run() -> Result<()> {
         } else {
             cfg.control_plane.edge_id.trim().to_string()
         };
-        match logship::spawn(&cfg.log.ship, edge_id, shutdown_rx.clone()).context("[log.ship]")? {
-            Some(shipper) => {
+        match logship::spawn_joinable(&cfg.log.ship, edge_id, ship_stop_rx).context("[log.ship]")? {
+            Some((shipper, task)) => {
                 log_metrics.set_log_shipper(shipper);
+                ship_task = Some(task);
             }
             None => warn!("[log.ship] is enabled but produced no shipper; check log.ship.url"),
         }
@@ -711,6 +1062,8 @@ async fn run() -> Result<()> {
     }
 
     // Managed mode: poll the control plane for policy (hot-reloading it) and report usage deltas.
+    // The usage reporter, awaited at exit: its last act is to keep or send the unsent usage.
+    let mut report_task = None;
     if let Some(cp_client) = cp_client {
         let poll = parse_duration(&cfg.control_plane.poll_interval).unwrap_or_else(|e| {
             warn!(error = %e, interval = %cfg.control_plane.poll_interval, "invalid poll_interval; using 30s");
@@ -725,6 +1078,17 @@ async fn run() -> Result<()> {
         let policy = Arc::clone(&policy);
         let etag = cached_policy.map(|c| c.etag);
         tokio::spawn(async move { cp::poll_loop(poller, policy, poll, etag, poll_rx).await });
+        // CRLs from the control plane, on the policy's interval, when this edge verifies client
+        // certificates at all: on its listener, or in a load balancer's header.
+        if client_auth.is_some() || header_verifies {
+            tokio::spawn(cp::crl_poll_loop(
+                cp_client.clone(),
+                edgeguard::pushed_crls::PushedCrls::global(),
+                crl_cache,
+                poll,
+                shutdown_rx.clone(),
+            ));
+        }
         // Quota enforcement poller (opt-in): publishes the edge's quota verdict to the shared
         // QuotaState the proxy hard-stops on.
         if cfg.control_plane.enforce_quota {
@@ -745,10 +1109,13 @@ async fn run() -> Result<()> {
         tokio::spawn(
             async move { cp::csp_flush_loop(csp_client, csp_sink, csp_metrics, csp_rx).await },
         );
-        let report_rx = shutdown_rx.clone();
-        tokio::spawn(
-            async move { cp::report_loop(cp_client, cp_metrics, report, report_rx).await },
-        );
+        // Stopped with the second phase, once the public listener has drained: a request
+        // answered during the drain is counted after the signal, and is in the last report (or
+        // on disk) like any other.
+        let report_rx = stop_rx.clone();
+        report_task = Some(tokio::spawn(async move {
+            cp::report_loop(cp_client, cp_metrics, report, report_rx).await
+        }));
     }
 
     // A single task starts the shutdown on Ctrl-C/SIGTERM: readiness fails first, then the public
@@ -763,7 +1130,6 @@ async fn run() -> Result<()> {
     let addr = SocketAddr::from((Ipv4Addr::UNSPECIFIED, cfg.server.port));
 
     if cfg.tls.enabled {
-        tls::init_crypto();
         // Fail on a bad `redirect_status` here, before anything binds. The check also lives in
         // `serve_redirect`, but that runs inside a spawned task whose error only warns — the
         // listener would then be closed with the proxy still serving HTTPS, so a bare hostname
@@ -825,6 +1191,21 @@ async fn run() -> Result<()> {
                     // there is also nothing to keep serving. Refusing to start is the honest
                     // outcome: it is loud, it names the bucket and the retry instant, and it leaves
                     // the previous replica serving in any rollout that has one.
+                    // Not a rate limit at all: the control plane answered and refused this edge.
+                    acme::Issuance::Deferred {
+                        source: acme::DeferSource::Refused,
+                        key,
+                        ..
+                    } => {
+                        anyhow::bail!(
+                            "the control plane refused this edge a fleet ACME lease ({key}) and no \
+                             certificate is on disk. Refusing to start rather than ordering one \
+                             outside the fleet's books, or serving a self-signed certificate on \
+                             {:?}. Check [control_plane] edge_token (revoked, or for another app) \
+                             and, if this edge's app requires one, its client certificate.",
+                            cfg.tls.acme.domains,
+                        );
+                    }
                     acme::Issuance::Deferred {
                         bucket,
                         key,
@@ -854,6 +1235,7 @@ async fn run() -> Result<()> {
                                      allowance; check GET /v3/acme/budget on the control plane.",
                                 acme::DeferSource::Local =>
                                     "Restore the certificate cache from a durable volume, or wait.",
+                                acme::DeferSource::Refused => unreachable!("handled above"),
                             }
                         );
                     }
@@ -913,7 +1295,12 @@ async fn run() -> Result<()> {
             tls_metrics.set_sni_certs(sni_certs.clone());
             Arc::new(resolver)
         };
-        let server_config = tls::server_config_with_client_auth(resolver, client_auth.clone())?;
+        let server_config = tls::server_config_with_options(
+            resolver,
+            client_auth.clone(),
+            cfg.tls.http2,
+            cfg.tls.post_quantum_mode()?,
+        )?;
         if let Some(auth) = &client_auth {
             info!(mode = ?auth.mode(), "verifying client certificates (mutual TLS)");
             tokio::spawn(client_auth::watch(Arc::clone(auth), shutdown_rx.clone()));
@@ -974,9 +1361,16 @@ async fn run() -> Result<()> {
                     "binding HTTP→HTTPS redirect listener on {redirect_addr}                      (ports below 1024 need privilege or CAP_NET_BIND_SERVICE)"
                 )
             })?;
-            let tls_port = cfg.server.port;
+            // The port visitors are sent to, which is not ours behind a balancer on another one.
+            let tls_port = cfg.redirect_to_port();
             let status = cfg.tls.redirect_status;
-            let hosts = cfg.tls.redirect_hosts.clone();
+            // `tls.redirect_hosts`, or the names this edge serves. Parsed when the state was
+            // built, so this cannot fail today; if it ever does, it stops the edge rather than
+            // redirect every name.
+            let hosts = tls::RedirectHosts::new(
+                &cfg.tls.redirect_hosts,
+                edgeguard::hosts::AllowedHosts::parse(&cfg.server.allowed_hosts)?,
+            );
             let redirect_opts = serve_opts
                 .clone()
                 .with_stats(listener_metrics.listener_stats("redirect"));
@@ -1043,6 +1437,15 @@ async fn run() -> Result<()> {
             .context("server error")?;
     }
 
+    // The egress listener got the same signal and drains as long at most: wait for it, so its
+    // last answers are written before the process exits.
+    if let Some(task) = egress_task {
+        let _ = task.await;
+    }
+    // Both listeners have drained, their last records written: the shipper may flush and stop.
+    // Waited for at the end, below, beside the wrapped app and the usage report.
+    let _ = ship_stop_tx.send(true);
+
     // The public listener has drained: stop the wrapped app and the admin listener. Wait for the
     // app to exit (the supervisor sends SIGTERM, then SIGKILL after 10s), since returning from
     // here drops it, and dropping it kills it outright.
@@ -1053,6 +1456,32 @@ async fn run() -> Result<()> {
             .is_err()
         {
             warn!("wrapped app still stopping after 15s; exiting anyway");
+        }
+    }
+
+    // Stopped with the wrapped app above, the reporter keeps the unsent usage on disk (a report
+    // already on its way gets 2 s to be answered; one still unanswered is abandoned and its usage
+    // kept with the rest), then tries a last report. Wait for that report, briefly: on a cut network it would wait out the client's
+    // timeout, and what it carries is on disk by then.
+    if let Some(task) = report_task {
+        if tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .is_err()
+        {
+            warn!("the last usage report is still waiting after 5s; exiting with the usage kept on disk (with control_plane.cache_path)");
+        }
+    }
+
+    // The shipper's last flush: a batch's POST is bounded (10 s, one retry), but a collector that
+    // is down could hold several batches for longer than a stop should take, so bounded here too.
+    if let Some(task) = ship_task {
+        if tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .is_err()
+        {
+            warn!(
+                "the access-log shipper is still flushing after 10s; exiting with the rest unsent"
+            );
         }
     }
 
@@ -1123,6 +1552,26 @@ async fn wait_for_upstream(port: u16, timeout: Duration) {
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
+}
+
+/// `edgeguard connect`: dial the edge, serve the app through it, dial again when the connection
+/// ends, until Ctrl-C or SIGTERM.
+async fn run_connect(opts: edgeguard::connect::ConnectorOpts) -> Result<()> {
+    tracing_subscriber::fmt()
+        .json()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .init();
+    let connector = edgeguard::connect::Connector::new(&opts)?;
+    warn!("edgeguard connect is experimental: the protocol may change before 1.0, so run the edge's release");
+    let (tx, rx) = watch::channel(false);
+    tokio::spawn(async move {
+        wait_for_signal().await;
+        let _ = tx.send(true);
+    });
+    connector.run(rx).await;
+    Ok(())
 }
 
 /// Resolve on Ctrl-C or SIGTERM.

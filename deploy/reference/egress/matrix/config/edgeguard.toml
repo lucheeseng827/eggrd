@@ -1,0 +1,40 @@
+# eggrd 0.8 egress client matrix (I2): the proxy every client in ../compose.yaml goes through.
+# One listed origin (listed.example, HTTPS on 443 and HTTP on 80) and nothing else, so a request
+# to unlisted.example is refused 403 not-listed before anything is resolved.
+#
+# The public listener is here because eggrd always runs one; its upstream is the egress listener
+# on loopback, which answers a forwarded (origin-form) request 405, so it leads nowhere. The admin
+# listener is on loopback only: no client reaches it.
+
+[server]
+port = 8080
+upstream = "http://127.0.0.1:3128"
+admin_port = 9090
+admin_addr = "127.0.0.1"
+allowed_hosts = ["edge.example.test"]
+drain_delay = "1s"
+drain_timeout = "10s"
+
+[egress]
+enabled = true
+listen = "0.0.0.0:3128"
+# The clients' network, and nothing else.
+sources = ["10.233.30.0/24"]
+connect_timeout = "5s"
+idle_timeout = "1m"
+max_tunnel_life = "1h"
+max_tunnels = 256
+public_only = true
+allow = [
+  # The origin every client must reach. It runs beside eggrd at a private address, so a cidr
+  # entry lists that address too; without it public_only refuses the name.
+  { host = "listed.example", ports = [443, 80] },
+  { cidr = "10.233.31.10/32", ports = [443, 80] },
+]
+# The proxy auto-config file, for the Chromium case that is configured by PAC
+# (--proxy-pac-url=http://edge:3128/proxy.pac). Every host goes to eggrd, the unlisted ones too,
+# so a refusal is eggrd's 403 with its reason rather than a direct connection that the network
+# drops.
+pac = true
+pac_proxy = "edge:3128"
+pac_otherwise = "PROXY edge:3128"

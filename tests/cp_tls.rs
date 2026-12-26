@@ -77,13 +77,12 @@ async fn control_plane(dir: &Dir, server_ca: &Ca, edge_ca: &Ca, mode: &str) -> C
             .unwrap();
     // rustls's defaults, session resumption included, as a control plane would run — not the
     // edge's own listener config, which turns resumption off whenever it verifies clients.
-    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_client_cert_verifier(client_auth)
-    .with_cert_resolver(store);
+    let mut config =
+        rustls::ServerConfig::builder_with_provider(Arc::new(edgeguard::tls::provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_client_cert_verifier(client_auth)
+            .with_cert_resolver(store);
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     let config = Arc::new(config);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

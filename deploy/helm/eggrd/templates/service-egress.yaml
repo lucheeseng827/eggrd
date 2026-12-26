@@ -1,0 +1,22 @@
+{{- if .Values.egress.enabled }}
+# The egress listener, for the cluster's workloads: HTTPS_PROXY=http://<this name>.<namespace>:<port>.
+# A Service of its own, always ClusterIP: the public Service is often a LoadBalancer or an Ingress's
+# backend, and a forward proxy must never be published to the world through it. With
+# networkPolicy.enabled the chart's policy admits this port from egress.networkPolicyFrom only.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "eggrd.fullname" . }}-egress
+  labels:
+    {{- include "eggrd.labels" . | nindent 4 }}
+  {{- with .Values.egress.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "eggrd.selectorLabels" . | nindent 4 }}
+  ports:
+    - { name: egress, port: {{ int .Values.egress.service.port }}, targetPort: egress, protocol: TCP }
+{{- end }}

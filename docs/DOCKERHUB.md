@@ -174,6 +174,7 @@ All config is optional — secure defaults ship in the baked-in `edgeguard.toml`
 | `EDGEGUARD_CONFIG` | config path (alternative to `--config`) | — |
 | `EDGEGUARD_JWT_SECRET` | HS* JWT secret (overrides config) | — |
 | `EDGEGUARD_API_KEYS` | API keys, comma-separated | — |
+| `EDGEGUARD_NAMED_API_KEYS` | named API keys, `name=key` comma-separated (each known as `apikey:<name>`) | — |
 | `EDGEGUARD_REDIS_URL` | shared-store rate-limiter URL | — |
 | `RUST_LOG` | log filter, e.g. `info`, `edgeguard=debug` | `info` |
 

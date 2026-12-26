@@ -549,3 +549,163 @@ fn a_rotated_upstream_client_certificate_is_picked_up_without_a_restart() {
         get(admin, "/__edgeguard/metrics").filter(|m| m.contains(&rotated))
     });
 }
+
+/// The status line and `Location` of `GET path` sent with `Host: host`, or `None` while nothing
+/// answers there.
+fn redirect_of(port: u16, host: &str, path: &str) -> Option<(String, Option<String>)> {
+    use std::io::{Read, Write};
+    let mut conn = std::net::TcpStream::connect(("127.0.0.1", port)).ok()?;
+    conn.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .ok()?;
+    write!(
+        conn,
+        "GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+    )
+    .ok()?;
+    let mut response = String::new();
+    conn.read_to_string(&mut response).ok()?;
+    let status = response.lines().next()?.to_string();
+    let location = response
+        .lines()
+        .find_map(|l| {
+            l.strip_prefix("location: ")
+                .or(l.strip_prefix("Location: "))
+        })
+        .map(str::to_owned);
+    Some((status, location))
+}
+
+/// C3: an edge listening on one port behind a balancer on another sends plaintext visitors to the
+/// balancer's port (`tls.redirect_to_port`), not its own, which nothing outside can reach.
+#[test]
+fn the_redirect_sends_visitors_to_redirect_to_port_not_the_edge_s_own() {
+    for (redirect_to_port, expected) in [
+        (Some(443), "https://app.example.com/orders?id=7".to_string()),
+        (None, String::new()),
+    ] {
+        let dir = TempDir::new("redirect-to-port");
+        let (port, redirect, admin) = (free_port(), free_port(), free_port());
+        let to = redirect_to_port.map_or(String::new(), |p| format!("redirect_to_port = {p}\n"));
+        // The paths as TOML literal strings ('…'), which take a backslash as it is. In a basic
+        // string ("…") Windows' C:\Users\… reads as a \U escape, the config fails to parse, and
+        // the edge exits before any listener binds.
+        let _edge = start(
+            &dir,
+            &format!(
+                "[server]\nport = {port}\nadmin_port = {admin}\nupstream = \"http://127.0.0.1:1\"\n\
+                 [tls]\nenabled = true\nself_signed = true\ncert_path = '{}'\nkey_path = '{}'\n\
+                 redirect_port = {redirect}\n{to}",
+                dir.path("cert.pem"),
+                dir.path("key.pem"),
+            ),
+        );
+        let (status, location) = within(15, "the redirect listener did not come up", || {
+            redirect_of(redirect, "app.example.com", "/orders?id=7")
+        });
+        assert!(status.contains(" 308 "), "{status}");
+        let expected = if expected.is_empty() {
+            // Unset: the edge's own port, as before.
+            format!("https://app.example.com:{port}/orders?id=7")
+        } else {
+            expected
+        };
+        assert_eq!(location.as_deref(), Some(expected.as_str()));
+    }
+}
+
+/// E4: the connect listener outlives the drain. A request that arrives during `drain_delay`, while
+/// the edge keeps accepting so endpoints and balancers can catch up, still reaches the app through
+/// its connector: the tunnels close only once the public listener has drained. With the listener
+/// stopped on the first signal instead, that request got `502`.
+#[cfg(unix)]
+#[test]
+fn a_connector_still_serves_requests_that_arrive_during_the_drain() {
+    use common::{uri, Ca};
+    let ca = Ca::new("connect-ca");
+    let edge_leaf = ca.server(&["edge.test"]);
+    let connector_leaf = ca.client_with(
+        vec![uri("spiffe://example.org/connector/orders")],
+        "orders",
+        1,
+    );
+    let dir = TempDir::new("connect-drain");
+    let write = |name: &str, body: &str| {
+        let path = dir.path(name);
+        std::fs::write(&path, body).unwrap();
+        path
+    };
+    let ca_pem = write("ca.pem", &ca.pem);
+    let (edge_cert, edge_key) = (
+        write("edge.pem", &edge_leaf.cert),
+        write("edge.key", &edge_leaf.key),
+    );
+    let (connector_cert, connector_key) = (
+        write("connector.pem", &connector_leaf.cert),
+        write("connector.key", &connector_leaf.key),
+    );
+    // The app, on a runtime of its own: the test blocks on its requests.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            tx.send(listener.local_addr().unwrap()).unwrap();
+            let app = axum::Router::new().fallback(|| async { "app" });
+            axum::serve(listener, app).await.unwrap();
+        });
+    });
+    let app = rx.recv().unwrap();
+    let (port, connect_port) = (free_port(), free_port());
+    let edge = start(
+        &dir,
+        &format!(
+            "[server]\nport = {port}\nupstream = \"connector://orders\"\n\
+             drain_delay = \"3s\"\ndrain_timeout = \"5s\"\n[ratelimit]\nenabled = false\n\
+             [connect]\nenabled = true\nlisten = \"127.0.0.1:{connect_port}\"\n\
+             cert_path = \"{edge_cert}\"\nkey_path = \"{edge_key}\"\nca_path = \"{ca_pem}\"\n\
+             [[connect.connectors]]\nname = \"orders\"\n\
+             allowed = [\"spiffe://example.org/connector/orders\"]\n"
+        ),
+    );
+    let _connector = Running(
+        bin()
+            .args(["connect", "--edge", &format!("127.0.0.1:{connect_port}")])
+            .args([
+                "--server-name",
+                "edge.test",
+                "--upstream",
+                &format!("http://{app}"),
+            ])
+            .args([
+                "--cert",
+                &connector_cert,
+                "--key",
+                &connector_key,
+                "--ca",
+                &ca_pem,
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("failed to run edgeguard connect"),
+    );
+    within(15, "the connector never connected", || {
+        (status_after(port, b"", "/__edgeguard/ready") == Some(200)).then_some(())
+    });
+    assert_eq!(status_after(port, b"", "/before"), Some(200));
+
+    let term = std::process::Command::new("kill")
+        .args(["-TERM", &edge.0.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(term.success());
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert_eq!(
+        status_after(port, b"", "/during-the-drain"),
+        Some(200),
+        "a request in drain_delay reaches the app through its connector"
+    );
+}

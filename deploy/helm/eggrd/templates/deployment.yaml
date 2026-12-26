@@ -1,0 +1,148 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "eggrd.fullname" . }}
+  labels:
+    {{- include "eggrd.labels" . | nindent 4 }}
+spec:
+  replicas: {{ int .Values.replicaCount }}
+  # One new pod before an old one goes: never fewer ready replicas than asked for.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: { maxSurge: 1, maxUnavailable: 0 }
+  selector:
+    matchLabels:
+      {{- include "eggrd.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "eggrd.selectorLabels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      annotations:
+        # Any change to edgeguard.toml rolls the pods.
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      automountServiceAccountToken: false
+      # drain.delaySeconds + drain.timeoutSeconds + drain.marginSeconds; with egress on, also
+      # egress.preStopSeconds, the tunnels' 2 s cut grace, the shipper's 10 s last flush and managed
+      # mode's 5 s last usage report (always added: the chart cannot tell managed mode from config).
+      terminationGracePeriodSeconds: {{ include "eggrd.grace" . }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile: { type: RuntimeDefault }
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.priorityClassName }}
+      priorityClassName: {{ . }}
+      {{- end }}
+      {{- if .Values.topologySpread }}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              {{- include "eggrd.selectorLabels" . | nindent 14 }}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: eggrd
+          image: {{ include "eggrd.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["--config", "/etc/eggrd/edgeguard.toml"]
+          {{- with .Values.env }}
+          env:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.envFrom }}
+          envFrom:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          ports:
+            - { name: https, containerPort: {{ int .Values.ports.https }}, protocol: TCP }
+            {{- if include "eggrd.redirect" . }}
+            - { name: http, containerPort: {{ int .Values.ports.http }}, protocol: TCP }
+            {{- end }}
+            - { name: admin, containerPort: {{ int .Values.ports.admin }}, protocol: TCP }
+            {{- if .Values.egress.enabled }}
+            - { name: egress, containerPort: {{ int .Values.egress.port }}, protocol: TCP }
+            {{- end }}
+          {{- if include "eggrd.preStop" . }}
+          # The kubelet sleeps before SIGTERM while the pod leaves the egress Service's endpoints,
+          # so new tunnels open on the other replicas and this one drains only what it holds.
+          lifecycle:
+            preStop:
+              sleep: { seconds: {{ int .Values.egress.preStopSeconds }} }
+          {{- end }}
+          # On the admin port: the public port answers 404 for /__edgeguard/*. /ready is 503 while
+          # the upstream is down and from the moment a drain starts; /health only says the
+          # process answers.
+          readinessProbe:
+            httpGet: { path: /__edgeguard/ready, port: admin }
+            periodSeconds: 2
+            failureThreshold: 1
+          livenessProbe:
+            httpGet: { path: /__edgeguard/health, port: admin }
+            periodSeconds: 10
+            failureThreshold: 3
+          startupProbe:
+            httpGet: { path: /__edgeguard/health, port: admin }
+            periodSeconds: 1
+            failureThreshold: 30
+          {{- with .Values.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+          volumeMounts:
+            - { name: config, mountPath: /etc/eggrd, readOnly: true }
+            {{- if eq .Values.tls.mode "secret" }}
+            - { name: tls, mountPath: /etc/eggrd-tls, readOnly: true }
+            {{- else if eq .Values.tls.mode "selfSigned" }}
+            # Written by eggrd at startup: a certificate of its own for each pod.
+            - { name: tls, mountPath: /etc/eggrd-tls }
+            {{- end }}
+            - { name: tmp, mountPath: /tmp }
+            {{- with .Values.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+      volumes:
+        - name: config
+          configMap: { name: {{ include "eggrd.fullname" . }} }
+        {{- if eq .Values.tls.mode "secret" }}
+        # A kubernetes.io/tls Secret; eggrd re-reads a renewed pair on its own.
+        - name: tls
+          secret: { secretName: {{ include "eggrd.tlsSecret" . }} }
+        {{- else if eq .Values.tls.mode "selfSigned" }}
+        - name: tls
+          emptyDir: { medium: Memory, sizeLimit: 1Mi }
+        {{- end }}
+        - name: tmp
+          emptyDir: { medium: Memory, sizeLimit: 16Mi }
+        {{- with .Values.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}

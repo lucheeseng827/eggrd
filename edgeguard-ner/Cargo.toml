@@ -1,8 +1,9 @@
 [package]
 name = "edgeguard-ner"
-# 0.1.0 was published without a README (crates.io versions are immutable); 0.1.1 adds README.md
-# so the crates.io page carries proper docs. eggrd's dep constraint is bumped to match.
-version = "0.1.1"
+# 0.1.0 was published without a README (crates.io versions are immutable); 0.1.1 added README.md
+# so the crates.io page carries proper docs. 0.2.0 reads long text in windows
+# (`NerConfig::max_windows`, `NerEngine::try_scan`). eggrd's dep constraint is bumped to match.
+version = "0.2.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "Optional pure-Rust ONNX NER layer for EdgeGuard edge DLP (tract runtime)."

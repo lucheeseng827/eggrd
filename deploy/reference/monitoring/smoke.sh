@@ -19,7 +19,7 @@ trap cleanup EXIT
 PT=("$E" run --rm --entrypoint promtool docker.io/prom/prometheus:v2.54.1)
 
 step "rules and config"
-check "monitoring bundle version" 1.6.2 "$(tr -d '\r\n' < "$BUNDLE/VERSION")"
+check "monitoring bundle version" 1.8.0 "$(tr -d '\r\n' < "$BUNDLE/VERSION")"
 DOCTOR_ARGS=(-e EDGEGUARD_API_KEYS=demo-key-alpha)   # the keys come from the environment, as in compose
 doctor "$HERE/config"
 "$E" run --rm --entrypoint promtool -v "$(hostpath "$HERE/prometheus"):/r:ro" -w /r docker.io/prom/prometheus:v2.54.1 test rules rules-0.7.test.yml >/dev/null 2>&1 \

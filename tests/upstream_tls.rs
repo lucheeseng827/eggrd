@@ -50,7 +50,7 @@ async fn tls_upstream_with(
     let store =
         edgeguard::certstore::CertStore::load(&cert, &key, edgeguard::certstore::CertSource::File)
             .unwrap();
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(edgeguard::tls::provider());
     let builder = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
         .with_safe_default_protocol_versions()
         .unwrap();
@@ -154,6 +154,76 @@ async fn an_https_upstream_signed_by_the_configured_ca_is_proxied() {
     ))
     .await;
     assert_eq!(get(proxy, "/").await, (StatusCode::OK, "over-tls".into()));
+}
+
+/// `edgeguard_upstream_tls_handshakes_total{upstream,kind}`'s value in a scrape.
+fn handshakes(metrics: &str, upstream: &str, kind: &str) -> u64 {
+    let prefix = format!(
+        "edgeguard_upstream_tls_handshakes_total{{upstream=\"{upstream}\",kind=\"{kind}\"}} "
+    );
+    metrics
+        .lines()
+        .find_map(|l| l.strip_prefix(&prefix))
+        .map_or(0, |v| v.trim().parse().unwrap())
+}
+
+/// One handshake per connection the pool opens: a pooled upstream is dialled once for three
+/// requests; one that closes every connection is dialled three times, the first a full
+/// handshake and the next two resuming its session.
+#[tokio::test]
+async fn each_connection_the_pool_opens_is_one_handshake_and_later_ones_resume() {
+    let dir = Dir::new();
+    let ca = Ca::new("private CA");
+    let leaf = ca.server(&["localhost"]);
+    let (pooled, _a) = tls_upstream(&dir, &leaf, None, "pooled").await;
+    let closing = Router::new()
+        .fallback(|| async { ([(axum::http::header::CONNECTION, "close")], "closing") });
+    let (closes, _b) = tls_upstream_with(&dir, &leaf, None, closing).await;
+    let tls = UpstreamTlsCfg {
+        ca_path: dir.write("ca.pem", &ca.pem),
+        ..Default::default()
+    };
+    let (via_pooled, _) = proxy(proxy_cfg(
+        format!("https://localhost:{}", pooled.port()),
+        tls.clone(),
+    ))
+    .await;
+    let (via_closing, _) = proxy(proxy_cfg(
+        format!("https://localhost:{}", closes.port()),
+        tls,
+    ))
+    .await;
+    for _ in 0..3 {
+        assert_eq!(
+            get(via_pooled, "/").await,
+            (StatusCode::OK, "pooled".into())
+        );
+        assert_eq!(
+            get(via_closing, "/").await,
+            (StatusCode::OK, "closing".into())
+        );
+    }
+
+    let (_, m) = get(via_pooled, "/__edgeguard/metrics").await;
+    let upstream = format!("https://localhost:{}", pooled.port());
+    assert_eq!(
+        (
+            handshakes(&m, &upstream, "full"),
+            handshakes(&m, &upstream, "resumed")
+        ),
+        (1, 0),
+        "{m}"
+    );
+    let (_, m) = get(via_closing, "/__edgeguard/metrics").await;
+    let upstream = format!("https://localhost:{}", closes.port());
+    assert_eq!(
+        (
+            handshakes(&m, &upstream, "full"),
+            handshakes(&m, &upstream, "resumed")
+        ),
+        (1, 2),
+        "{m}"
+    );
 }
 
 #[tokio::test]

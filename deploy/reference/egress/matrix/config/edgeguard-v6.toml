@@ -1,0 +1,28 @@
+# eggrd 0.8 egress client matrix, the IPv6 pass (compose.ipv6.yaml; matrix.sh runs it with
+# IPV6=1): curl asks this eggrd at its IPv6 address, and it reaches listed.example on an
+# IPv6-only network, so the connection out is IPv6 too (EGRESS-MODE.md's risk 4).
+
+[server]
+port = 8080
+upstream = "http://127.0.0.1:3128"
+admin_port = 9090
+admin_addr = "127.0.0.1"
+allowed_hosts = ["edge-v6.example.test"]
+drain_delay = "1s"
+drain_timeout = "10s"
+
+[egress]
+enabled = true
+listen = "[::]:3128"
+sources = ["fd0e:66:30::/64"]
+connect_timeout = "5s"
+idle_timeout = "1m"
+max_tunnel_life = "1h"
+max_tunnels = 256
+public_only = true
+allow = [
+  { host = "listed.example", ports = [443, 80] },
+  # The origin's address on "origins6": private (a ULA), so listed, as edgeguard.toml lists its
+  # IPv4 one.
+  { cidr = "fd0e:66:31::10/128", ports = [443, 80] },
+]

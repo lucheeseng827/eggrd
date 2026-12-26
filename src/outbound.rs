@@ -73,11 +73,15 @@ pub fn builder_trusting(
         None => None,
     };
     let store = identity.as_ref().map(|i| Arc::clone(i.store()));
-    let mut http = reqwest::Client::builder();
+    let mut http = crate::tls::reqwest_builder();
     // reqwest's own TLS config trusts the same bundled roots, and resumes sessions.
     if settings.trust != Trust::Public || identity.is_some() || public == PublicRoots::System {
         let verify = settings.trust.verify(what, public)?;
-        http = http.use_preconfigured_tls(client_config_verifying(verify, identity)?);
+        http = http.use_preconfigured_tls(client_config_verifying(
+            verify,
+            identity,
+            crate::tls::default_provider(),
+        )?);
     }
     if store.is_some() {
         // A pooled connection keeps the certificate it was opened with, and a client that pushes
@@ -94,8 +98,12 @@ pub fn builder_trusting(
     Ok((http, store))
 }
 
-fn is_https(url: &str) -> bool {
-    url.trim().starts_with("https://")
+/// Whether `url` is `https://`. A URL's scheme is case-insensitive (RFC 3986 §3.1) and the client
+/// lowercases it, so `HTTPS://` is dialled over TLS too: it must get the TLS settings as well.
+pub(crate) fn is_https(url: &str) -> bool {
+    url.trim()
+        .get(.."https://".len())
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
 }
 
 /// Where one key of a client's settings comes from.
@@ -110,7 +118,7 @@ pub enum Origin {
 impl Origin {
     /// The setting as an error names it: `log.ship.proxy`, or `outbound.proxy (inherited by
     /// log.ship)`.
-    fn key(self, what: &str, key: &str) -> String {
+    pub(crate) fn key(self, what: &str, key: &str) -> String {
         match self {
             Origin::Section => format!("{what}.{key}"),
             Origin::Outbound => format!("outbound.{key} (inherited by {what})"),
@@ -143,7 +151,7 @@ impl Trust<'_> {
         let system = |extra: Vec<rustls::pki_types::CertificateDer<'static>>| -> Result<Verify> {
             let verifier = rustls_platform_verifier::Verifier::new_with_extra_roots(
                 extra,
-                Arc::new(rustls::crypto::ring::default_provider()),
+                Arc::new(crate::tls::provider()),
             )
             .context("loading the operating system's trust store")?;
             Ok(Verify::Verifier(Arc::new(verifier)))
@@ -262,15 +270,40 @@ impl<'a> Settings<'a> {
     }
 }
 
+/// How the startup log and `doctor` name a JWKS client whose URL only the control plane's policy
+/// can set ([`crate::config::Config::pushed_jwks_outbound`]).
+pub const PUSHED_JWKS: &str = "auth.jwt if the control plane pushes a jwks_url";
+
 /// The sections `cfg` turns on that take something from `[outbound]`, with what they take, for
-/// the startup log and `doctor`.
+/// the startup log and `doctor`. An `https://` `egress.parent` is one: it takes the CA and the
+/// client certificate, never the proxy, as it is dialled directly. In managed mode, so is the
+/// JWKS client a pushed policy can turn on ([`PUSHED_JWKS`]).
 pub fn inheritors(cfg: &crate::config::Config) -> Vec<(&'static str, Vec<&'static str>)> {
-    cfg.outbound_clients()
+    let mut users: Vec<_> = cfg
+        .outbound_clients()
         .iter()
         .filter(|c| c.enabled)
         .map(|c| (c.section, Settings::of(c.outbound, c.url).inherited()))
         .filter(|(_, keys)| !keys.is_empty())
-        .collect()
+        .collect();
+    if crate::egress::parent::takes_outbound(cfg) {
+        let parent = crate::egress::parent::outbound_settings(&cfg.outbound);
+        let keys: Vec<&'static str> = Settings::of(&parent, "https://")
+            .inherited()
+            .into_iter()
+            .filter(|key| *key != "proxy")
+            .collect();
+        if !keys.is_empty() {
+            users.push(("egress.parent", keys));
+        }
+    }
+    if let Some(outbound) = cfg.pushed_jwks_outbound() {
+        let keys = Settings::of(outbound, "https://").inherited();
+        if !keys.is_empty() {
+            users.push((PUSHED_JWKS, keys));
+        }
+    }
+    users
 }
 
 /// Check `[outbound]` itself, used by a section or not, so a mistake in it fails at startup (and
@@ -330,24 +363,26 @@ fn add_cas(roots: &mut RootCertStore, ca_path: &str) -> Result<()> {
 
 /// A rustls client config over `roots`, presenting `identity` to a server that asks for a client
 /// certificate, offering HTTP/1.1 — the one protocol the outbound clients here speak. Built on
-/// the ring provider explicitly, like every rustls config in this crate. With an identity, it
-/// never resumes a session.
+/// `provider` explicitly, like every rustls config in this crate: the process default
+/// ([`crate::tls::default_provider`], `[upstream_tls] post_quantum`) for the outbound clients, an
+/// upstream's own for an upstream. With an identity, it never resumes a session.
 pub(crate) fn client_config(
     roots: RootCertStore,
     identity: Option<ClientIdentity>,
+    provider: Arc<rustls::crypto::CryptoProvider>,
 ) -> Result<ClientConfig> {
-    client_config_verifying(Verify::Roots(roots), identity)
+    client_config_verifying(Verify::Roots(roots), identity, provider)
 }
 
 /// [`client_config`], checking the server with `verify`.
 pub(crate) fn client_config_verifying(
     verify: Verify,
     identity: Option<ClientIdentity>,
+    provider: Arc<rustls::crypto::CryptoProvider>,
 ) -> Result<ClientConfig> {
-    let builder =
-        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .context("selecting TLS protocol versions")?;
+    let builder = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .context("selecting TLS protocol versions")?;
     let builder = match verify {
         Verify::Roots(roots) => builder.with_root_certificates(roots),
         Verify::Verifier(verifier) => builder
@@ -526,20 +561,40 @@ fn parse_proxy(raw: &str) -> Result<ProxyRoute> {
         "none" => return Ok(ProxyRoute::Direct),
         _ => {}
     }
-    let url =
-        reqwest::Url::parse(raw).map_err(|e| anyhow::anyhow!("{:?}: {e}", redact_proxy(raw)))?;
     // An `https://` proxy would be verified against `ca_path` — the endpoint's CA, not the
     // proxy's — and a SOCKS proxy is not built in. A plain-HTTP CONNECT proxy is what egress
     // proxies are, and the tunnel it carries is still TLS end to end.
-    anyhow::ensure!(
-        url.scheme() == "http",
-        "{:?}: expected an http:// proxy URL (a CONNECT proxy), or \"none\"",
-        redact_proxy(raw)
-    );
-    anyhow::ensure!(url.host().is_some(), "{:?} has no host", redact_proxy(raw));
+    let url = proxy_url(raw, &["http"]).map_err(|e| match reqwest::Url::parse(raw) {
+        Ok(url) if url.scheme() != "http" => anyhow::anyhow!(
+            "{:?}: expected an http:// proxy URL (a CONNECT proxy), or \"none\"",
+            redact_proxy(raw)
+        ),
+        _ => e,
+    })?;
     // A password in the URL becomes the `Proxy-Authorization` on the CONNECT.
     let proxy = reqwest::Proxy::all(url).map_err(|e| anyhow::anyhow!("{e}"))?;
     Ok(ProxyRoute::Via(Box::new(proxy)))
+}
+
+/// A proxy URL as every proxy setting reads it (`outbound.proxy`, a section's `proxy`,
+/// `egress.parent`): a URL, one of `schemes`, with a host. Errors name the URL with its
+/// credentials replaced ([`redact_proxy`]), never the password.
+pub(crate) fn proxy_url(raw: &str, schemes: &[&str]) -> Result<reqwest::Url> {
+    let raw = raw.trim();
+    let url =
+        reqwest::Url::parse(raw).map_err(|e| anyhow::anyhow!("{:?}: {e}", redact_proxy(raw)))?;
+    anyhow::ensure!(
+        schemes.contains(&url.scheme()),
+        "{:?}: the scheme must be {}",
+        redact_proxy(raw),
+        schemes
+            .iter()
+            .map(|s| format!("{s}://"))
+            .collect::<Vec<_>>()
+            .join(" or ")
+    );
+    anyhow::ensure!(url.host().is_some(), "{:?} has no host", redact_proxy(raw));
+    Ok(url)
 }
 
 /// `proxy` with its credentials replaced, for logs and errors ([`crate::redact::userinfo`]). A
@@ -588,6 +643,26 @@ mod tests {
     }
 
     #[test]
+    fn https_is_told_by_the_scheme_in_any_case() {
+        for yes in ["https://c", "HTTPS://c", "Https://c", "  hTTpS://c/x "] {
+            assert!(is_https(yes), "{yes}");
+        }
+        for no in [
+            "http://c",
+            "HTTP://c",
+            "",
+            "https:/c",
+            "https",
+            "httpsx://c",
+            "ftp://c",
+        ] {
+            assert!(!is_https(no), "{no}");
+        }
+        // Not a char boundary at the prefix's length: no panic, and not https.
+        assert!(!is_https("httpé://c"));
+    }
+
+    #[test]
     fn private_tls_settings_need_https_and_must_load() {
         let err = |cfg: OutboundCfg, url: &str| {
             format!("{:#}", builder(&cfg, "log.ship", url).err().unwrap())
@@ -614,7 +689,14 @@ mod tests {
             ..Default::default()
         };
         assert!(err(missing, "https://collector").contains("log.ship.client_cert_path"));
-        assert!(err(ca, "https://collector").contains("log.ship.ca_path"));
+        assert!(err(ca.clone(), "https://collector").contains("log.ship.ca_path"));
+        // The scheme is case-insensitive: `HTTPS://` is TLS, so its own CA is loaded (and this
+        // one is missing), not refused as plain http.
+        let e = err(ca, "HTTPS://collector");
+        assert!(
+            e.contains("log.ship.ca_path") && !e.contains("not https://"),
+            "{e}"
+        );
         let proxy = OutboundCfg {
             proxy: "ftp://x".into(),
             ..Default::default()
@@ -656,6 +738,12 @@ mod tests {
             ["extra_ca_path", "client_cert_path", "proxy"]
         );
         assert!(Settings::would_inherit_tls(&inherit));
+
+        // The scheme is case-insensitive: `HTTPS://` takes the TLS defaults as `https://` does.
+        assert_eq!(
+            Settings::of(&inherit, " HTTPS://collector"),
+            Settings::of(&inherit, "https://collector")
+        );
 
         // The TLS defaults mean nothing to plain http://; the proxy still applies.
         let s = Settings::of(&inherit, "http://collector");

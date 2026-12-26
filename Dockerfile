@@ -24,6 +24,11 @@ RUN case "${TARGETARCH}" in \
     cargo build --release --locked --bin edgeguard --target "${RUST_TARGET}" && \
     cp "/src/target/${RUST_TARGET}/release/edgeguard" /edgeguard
 
+# The binary on its own, for the release's prebuilt binaries: `--target binary --output type=local`
+# exports exactly the file the image below ships, from the same build. Not the last stage, so a
+# plain `docker build` still builds the image.
+FROM scratch AS binary
+COPY --from=build /edgeguard /edgeguard
 # distroless/static: ~2 MB, no shell, runs as nonroot, ships CA roots — ideal for a static binary.
 # Digest pinned for reproducibility; refresh with: docker buildx imagetools inspect gcr.io/distroless/static-debian12:nonroot
 FROM gcr.io/distroless/static-debian12:nonroot@sha256:cdf4daaf154e3e27cfffc799c16f343a384228f38646928a1513d925f473cb46

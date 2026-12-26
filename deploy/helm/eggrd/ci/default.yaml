@@ -1,0 +1,2 @@
+# The defaults, with the one required value.
+upstream: http://web.app.svc.cluster.local:8080

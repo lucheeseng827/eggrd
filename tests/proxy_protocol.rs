@@ -300,13 +300,11 @@ fn tls(dir: &Dir) -> (Arc<rustls::ServerConfig>, tokio_rustls::TlsConnector) {
     for c in rustls_pemfile::certs(&mut ca.pem.as_bytes()) {
         roots.add(c.unwrap()).unwrap();
     }
-    let client = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+    let client = rustls::ClientConfig::builder_with_provider(Arc::new(edgeguard::tls::provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
     (server, tokio_rustls::TlsConnector::from(Arc::new(client)))
 }
 
@@ -902,4 +900,166 @@ fn settings_that_would_let_a_client_choose_its_address_fail_startup() {
         .unwrap()
         .proxy_protocol
         .is_some_and(|pp: Arc<ProxyProtocol>| pp.trusts("10.1.2.3".parse().unwrap())));
+}
+
+type Records = Arc<std::sync::Mutex<Vec<serde_json::Value>>>;
+
+/// The edge on `serve` with a `[log.ship]` shipper to a stub collector, as `main` installs it,
+/// and the records the collector has been sent.
+async fn edge_logging(mut cfg: Config) -> (SocketAddr, Records, watch::Sender<bool>) {
+    async fn ingest(axum::extract::State(records): axum::extract::State<Records>, body: String) {
+        let mut all = records.lock().unwrap();
+        for line in body.lines().filter(|l| !l.is_empty()) {
+            all.push(serde_json::from_str(line).unwrap());
+        }
+    }
+    let records: Records = Arc::default();
+    let collector = Router::new()
+        .route("/", axum::routing::post(ingest))
+        .with_state(Arc::clone(&records));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, collector).await.unwrap() });
+    cfg.log.ship = edgeguard::config::LogShipCfg {
+        enabled: true,
+        url,
+        batch: 1,
+        interval_secs: 1,
+        ..Default::default()
+    };
+
+    let opts = ServeOpts::from_cfg(&cfg.server).unwrap();
+    let state = build_state(Arc::new(cfg.clone())).unwrap();
+    let (stop, rx) = watch::channel(false);
+    let shipper = edgeguard::logship::spawn(&cfg.log.ship, "edge-test".into(), rx.clone())
+        .unwrap()
+        .unwrap();
+    state.metrics.set_log_shipper(shipper);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(serve(listener, None, build_router(state), opts, rx));
+    (addr, records, stop)
+}
+
+/// `GET path` on a fresh connection that starts with `preamble`; its status.
+async fn get_path(addr: SocketAddr, preamble: &[u8], path: &str) -> u16 {
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    let mut bytes = preamble.to_vec();
+    bytes.extend_from_slice(
+        format!("GET {path} HTTP/1.1\r\nHost: edge\r\nConnection: close\r\n\r\n").as_bytes(),
+    );
+    s.write_all(&bytes).await.unwrap();
+    let mut out = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut out))
+        .await
+        .unwrap()
+        .unwrap();
+    String::from_utf8_lossy(&out)[9..12].parse().unwrap()
+}
+
+/// The record for `path`, once the collector has it.
+async fn record_of(records: &Records, path: &str) -> serde_json::Value {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(r) = records.lock().unwrap().iter().find(|r| r["target"] == path) {
+                return r.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("no record for {path}"))
+}
+
+/// One TLV.
+fn tlv(kind: u8, value: &[u8]) -> Vec<u8> {
+    let mut t = vec![kind];
+    t.extend_from_slice(&(value.len() as u16).to_be_bytes());
+    t.extend_from_slice(value);
+    t
+}
+
+/// A v2 `PROXY` over AF_INET for 198.51.100.9:4000, then `tlvs`.
+fn v2_with(tlvs: &[u8]) -> Vec<u8> {
+    let mut addrs = vec![198, 51, 100, 9, 10, 0, 0, 1];
+    addrs.extend_from_slice(&4000u16.to_be_bytes());
+    addrs.extend_from_slice(&443u16.to_be_bytes());
+    addrs.extend_from_slice(tlvs);
+    let mut h = V2_SIG.to_vec();
+    h.extend_from_slice(&[0x21, 0x11]);
+    h.extend_from_slice(&(addrs.len() as u16).to_be_bytes());
+    h.extend_from_slice(&addrs);
+    h
+}
+
+/// A TLS-terminating balancer's `PP2_TYPE_SSL`: the client over TLS with a certificate it
+/// verified, version `TLSv1.3`, common name `client-7`, then AWS's VPC endpoint id.
+fn balancer_tlvs() -> Vec<u8> {
+    let mut ssl = vec![0x01 | 0x02, 0, 0, 0, 0];
+    ssl.extend(tlv(0x21, b"TLSv1.3"));
+    ssl.extend(tlv(0x22, b"client-7"));
+    ssl.extend(tlv(0x23, b"TLS_AES_128_GCM_SHA256"));
+    let mut t = tlv(0x20, &ssl);
+    t.extend(tlv(0xea, b"\x01vpce-08d2bf15fac5001c9"));
+    t
+}
+
+#[tokio::test]
+async fn the_access_record_carries_what_the_balancers_tlvs_said() {
+    let up = upstream().await;
+    let (edge, records, _stop) = edge_logging(cfg(up, "127.0.0.1")).await;
+
+    assert_eq!(
+        get_path(edge, &v2_with(&balancer_tlvs()), "/tlvs").await,
+        200
+    );
+    let r = record_of(&records, "/tlvs").await;
+    assert_eq!(r["client_ip"], "198.51.100.9");
+    assert_eq!(
+        r["proxy"],
+        serde_json::json!({
+            "tls": true,
+            "tls_version": "TLSv1.3",
+            "cipher": "TLS_AES_128_GCM_SHA256",
+            "client_cert": true,
+            "client_cert_verified": true,
+            "client_cn": "client-7",
+            "aws_vpce_id": "vpce-08d2bf15fac5001c9",
+        })
+    );
+
+    // A header that says only where it came from fills that, the rest null.
+    let vpce = tlv(0xea, b"\x01vpce-0a");
+    assert_eq!(get_path(edge, &v2_with(&vpce), "/vpce").await, 200);
+    let r = record_of(&records, "/vpce").await;
+    assert_eq!(r["proxy"]["aws_vpce_id"], "vpce-0a");
+    assert!(r["proxy"]["tls"].is_null() && r["proxy"]["client_cn"].is_null());
+
+    // No TLVs it reads, a v1 header, or no header at all: `proxy` is null.
+    for (preamble, path) in [
+        (v2_with(&tlv(0x04, &[0; 2])), "/noop"),
+        (v1("203.0.113.7:51234"), "/v1"),
+        (Vec::new(), "/plain"),
+    ] {
+        assert_eq!(get_path(edge, &preamble, path).await, 200, "{path}");
+        assert!(record_of(&records, path).await["proxy"].is_null(), "{path}");
+    }
+}
+
+#[tokio::test]
+async fn the_balancers_common_name_is_logged_as_log_principal_says() {
+    let up = upstream().await;
+    let mut cfg = cfg(up, "127.0.0.1");
+    cfg.log.principal = edgeguard::accesslog::PrincipalLogMode::Hash;
+    let (edge, records, _stop) = edge_logging(cfg).await;
+    assert_eq!(
+        get_path(edge, &v2_with(&balancer_tlvs()), "/hashed").await,
+        200
+    );
+    let cn = record_of(&records, "/hashed").await["proxy"]["client_cn"].clone();
+    let cn = cn.as_str().unwrap();
+    assert!(
+        cn.starts_with("sha256:") && !cn.contains("client-7"),
+        "{cn}"
+    );
 }

@@ -1,0 +1,13 @@
+{{- include "eggrd.validate" . }}
+# edgeguard.toml. Mounted as a directory, so eggrd can reload an edit in place; the pods also roll
+# on any change, through the checksum on the Deployment's pod template, so they do not depend on
+# the kubelet's sync for it.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "eggrd.fullname" . }}
+  labels:
+    {{- include "eggrd.labels" . | nindent 4 }}
+data:
+  edgeguard.toml: |
+    {{- include "eggrd.toml" . | nindent 4 }}

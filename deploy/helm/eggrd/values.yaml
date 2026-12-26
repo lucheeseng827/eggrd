@@ -1,0 +1,239 @@
+# The eggrd edge. The chart writes edgeguard.toml's [server] and [tls] tables from the values
+# below, so the Deployment's ports, probes and drain and the config it runs can never disagree;
+# every other table comes from `config`. See README.md.
+
+image:
+  repository: docker.io/mancube/eggrd
+  # Default: the chart's appVersion.
+  tag: ""
+  # "sha256:...": pin the image by digest (recommended). The tag is then only a label.
+  digest: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+replicaCount: 2
+
+# Where requests go: the app's Service, e.g. "http://web.app.svc.cluster.local:8080". Required.
+upstream: ""
+
+# The names this edge serves (server.allowed_hosts): any other is answered 421 before the WAF, auth
+# and rate limits, and the :80 redirect names only these. Empty: every name (doctor notes it).
+allowedHosts: []
+
+# Ports inside the pod. All 1024 or above: the pod runs as a non-root user with every capability
+# dropped. The Service maps the world's 443 and 80 to them, and tls.redirect_to_port is set to the
+# Service's https port, so the redirect sends visitors to https://host/, not to :8443.
+ports:
+  https: 8443
+  # The HTTP -> HTTPS redirect listener. 0: none (a balancer that redirects itself, an ALB).
+  http: 8080
+  # Health, readiness, metrics, /tls and /upstreams. Never on the public Service.
+  admin: 9090
+
+tls:
+  # "secret": a kubernetes.io/tls Secret (cert-manager, or `kubectl create secret tls`), re-read
+  #   on its own when it is renewed.
+  # "selfSigned": a certificate each pod makes at startup, for trying the chart, or behind a
+  #   balancer that does not verify its targets' certificates. It proves no identity.
+  # "off": plain HTTP on the public port, behind a balancer that terminates TLS and sends HTTP.
+  mode: secret
+  # The Secret for mode "secret". Default: "<release fullname>-tls".
+  secretName: ""
+  # Offer h2 in ALPN (tls.http2).
+  http2: true
+
+service:
+  # ClusterIP for in-cluster callers or an Ingress; LoadBalancer for a cloud balancer made from it.
+  type: ClusterIP
+  annotations: {}
+  loadBalancerClass: ""
+  # "Local" keeps the client's address on a LoadBalancer or NodePort Service.
+  externalTrafficPolicy: ""
+  loadBalancerSourceRanges: []
+  ports:
+    https: 443
+    # Only when ports.http is not 0.
+    http: 80
+
+# A ClusterIP Service for the admin port, for Prometheus. It is never made a LoadBalancer: the
+# admin listener has no authentication.
+adminService:
+  enabled: true
+  annotations: {}
+
+# An Ingress in front of the public Service (an ALB through the AWS Load Balancer Controller, for
+# one). Its backend is the Service's https port.
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  hosts: []
+  #  - host: app.example.com
+  #    paths: ["/"]
+  tls: []
+
+# The client's address behind a balancer.
+forwarding:
+  # An L7 balancer in front (an ALB, Cloudflare, nginx): believe X-Forwarded-For, taking the entry
+  # `hops` from the right, and only from `trustedForwarders` or `trustedForwarderNames`.
+  trustForwardedFor: false
+  hops: 1
+  # The balancers' addresses or subnets ("10.0.0.0/20"). This or trustedForwarderNames is required
+  # with trustForwardedFor: without either the header would be believed from any peer that
+  # reaches the pod.
+  trustedForwarders: []
+  # Or the names in the TLS client certificate the balancer presents
+  # ("spiffe://prod.example/ns/ingress/*"), for one on a network whose addresses others share.
+  # Needs TLS on the pod and a [tls.client_auth] table in `config` that verifies it. With
+  # trustedForwarders too, a peer must match both.
+  trustedForwarderNames: []
+  # An L4 balancer with PROXY protocol v2 (an AWS NLB): read the client from the PROXY header,
+  # believed only from `proxyProtocolTrusted`, which is then required.
+  proxyProtocol: false
+  proxyProtocolTrusted: []
+
+# On SIGTERM eggrd turns /ready 503 at once, keeps accepting for `delaySeconds` while endpoints
+# and balancers stop sending to it, then finishes in-flight requests for up to `timeoutSeconds`.
+# The pod's terminationGracePeriodSeconds is their sum plus `marginSeconds`, so the kubelet never
+# kills it mid-drain. Behind an NLB: 25 and 25 (its deregistration takes longer).
+drain:
+  delaySeconds: 10
+  timeoutSeconds: 15
+  marginSeconds: 10
+
+# More [server] and [tls] keys, as scalars or lists, e.g. max_connections: 2048 or
+# redirect_status: 301. Not ones the chart writes (it refuses a clash).
+serverExtra:
+  header_read_timeout: "30s"
+  max_connections: 2048
+tlsExtra: {}
+
+# Every other table of edgeguard.toml, as TOML. Any table but [server] and [tls] themselves
+# (their sub-tables, such as [tls.acme] or [tls.client_auth], are fine). Start with a table header.
+# The default rolls the WAF out in report mode: read the "WAF rule matched (report-only)" lines,
+# then set mode = "block".
+config: |
+  [headers]
+  hsts = true
+  csp = "default-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+  csp_report_only = true
+  frame_options = "DENY"
+  force_secure_cookies = true
+  strip = ["Server", "X-Powered-By"]
+
+  [waf]
+  mode = "report"
+  sqli = true
+  xss = true
+  path_traversal = true
+  inspect_path = true
+  inspect_headers = true
+
+  [ratelimit]
+  enabled = true
+  # Per replica: two replicas admit twice this. store = "redis" for one limit across them.
+  rate = "120/min"
+  burst = 30
+
+  [validation]
+  max_body = "5MiB"
+  upstream_timeout = "30s"
+  allow_methods = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
+
+  [log]
+  query = "redact"
+
+# Environment for the edge: secrets belong here, from a Secret, not in `config`.
+#   - name: EDGEGUARD_OPS_TOKEN
+#     valueFrom: { secretKeyRef: { name: eggrd-ops, key: token } }
+env:
+  - name: RUST_LOG
+    value: info
+envFrom: []
+
+resources:
+  requests: { cpu: 100m, memory: 64Mi }
+  limits: { cpu: "1", memory: 256Mi }
+
+podAnnotations: {}
+podLabels: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
+priorityClassName: ""
+# Spread the replicas over nodes when the scheduler can.
+topologySpread: true
+extraVolumes: []
+extraVolumeMounts: []
+
+# At most this many replicas down at once for a node drain or a roll: a count, or a percentage of
+# the replicas such as "25%" (rounded up, so at least one). Only with 2 or more replicas.
+podDisruptionBudget:
+  enabled: true
+  maxUnavailable: 1
+
+# A NetworkPolicy for the edge's pods: the traffic ports from `ingressFrom` only, the admin port
+# from `adminFrom` only (Prometheus; behind an NLB its subnets too, for its health checks). Each is
+# a list of NetworkPolicy peers (podSelector, namespaceSelector, ipBlock). Egress is not limited.
+# With egress.enabled too, the egress port is admitted from egress.networkPolicyFrom only, which is
+# then required (the render fails without it: the policy would admit no one to the proxy).
+networkPolicy:
+  enabled: false
+  ingressFrom: []
+  adminFrom: []
+
+# Egress mode (experimental, eggrd 0.8): a forward proxy for the traffic the cluster's workloads
+# send out. They set HTTPS_PROXY=http://<fullname>-egress.<namespace>:3128, and a CONNECT is
+# tunnelled only to a destination `allow` lists. The chart writes edgeguard.toml's [egress] table
+# from these values (config must not open [egress]; [[egress.principal]] tables go in config), a
+# container port, a ClusterIP Service of its own, a preStop sleep, and a longer grace period. See
+# docs/CONFIG.md's [egress] for each key, and README.md.
+egress:
+  enabled: false
+  # The listener's port in the pod, 1024 or above (egress.listen is "0.0.0.0:<port>").
+  port: 3128
+  # The egress Service, <fullname>-egress. Always ClusterIP, never the public Service: a forward
+  # proxy is for the cluster's own workloads, and the public Service is often a LoadBalancer.
+  service:
+    port: 3128
+    annotations: {}
+  # Required: the client addresses that may connect (egress.sources), such as the cluster's pod
+  # CIDR ("10.42.0.0/16" on k3s) or the workloads' subnets. The chart cannot know the pod network,
+  # and a listener on the pod's address with no sources would admit no one. With auth "none" a
+  # prefix length of 0 however spelled ("0.0.0.0/0", "::/0", "0::/0") is refused (an open proxy),
+  # and so is any prefix shorter than /8 (IPv4) or /16 (IPv6), as near one: the chart cannot add
+  # up several wide ranges ("0.0.0.0/1" and "128.0.0.0/1"), so it refuses each wide one.
+  sources: []
+  # With networkPolicy.enabled: the NetworkPolicy peers (podSelector, namespaceSelector, ipBlock)
+  # that may reach the egress port, the workloads. Required then; unused without it.
+  #  - namespaceSelector: { matchLabels: { egress-proxy: allowed } }
+  networkPolicyFrom: []
+  # "none", or "basic": every request needs Proxy-Authorization, a user of [auth] (in config) or
+  # the user `key` with a key of EDGEGUARD_NAMED_API_KEYS (name=key, each apikey:<name>) or
+  # EDGEGUARD_API_KEYS (bare keys), in env from a Secret.
+  auth: none
+  # The destinations: { host: "example.com" }, { host: "*.example.com" }, { host: ".example.com" },
+  # { cidr: "203.0.113.0/24" }, each with optional ports: [443]. Empty: nothing.
+  allow: []
+  # The ports of entries without their own.
+  ports: [443, 80]
+  # Refuse destinations with any private address, unless a cidr entry lists it. true or false.
+  publicOnly: true
+  # A parent proxy, "http://host:port" or "https://host:port"; "" connects directly. Credentials in
+  # the URL (an @ in its authority) are refused here: the URL is written into the ConfigMap.
+  parent: ""
+  # Tunnels and forwarded http:// exchanges at once, per replica; 0: no limit.
+  maxTunnels: 4096
+  # Durations, as strings ("10s", "5m", "12h"): a bare number is refused.
+  connectTimeout: "10s"
+  idleTimeout: "5m"
+  maxTunnelLife: "12h"
+  # A preStop sleep before SIGTERM, while the endpoints controller takes the pod out of the egress
+  # Service, so new CONNECTs go to the other replicas before this one starts to drain. Uses the
+  # kubelet's own sleep action (the image has no shell): Kubernetes 1.30 or later. 0: none.
+  # With egress on, terminationGracePeriodSeconds is preStopSeconds + drain.delaySeconds +
+  # drain.timeoutSeconds + 2 (the cut's grace for the tunnels' records) + 10 (the access-log
+  # shipper's last flush) + 5 (managed mode's last usage report, added whatever config holds) +
+  # drain.marginSeconds: 57 s by default. A tunnel still open at drain.timeoutSeconds is
+  # closed: raise drain.timeoutSeconds for long downloads.
+  preStopSeconds: 5

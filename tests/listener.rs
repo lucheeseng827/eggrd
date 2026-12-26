@@ -574,13 +574,11 @@ fn tls() -> Tls {
     for c in rustls_pemfile::certs(&mut pem.as_slice()) {
         roots.add(c.unwrap()).unwrap();
     }
-    let client = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+    let client = rustls::ClientConfig::builder_with_provider(Arc::new(edgeguard::tls::provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
     Tls {
         server,
         client: tokio_rustls::TlsConnector::from(Arc::new(client)),
@@ -659,6 +657,63 @@ async fn tls_shutdown_does_not_wait_for_a_handshake_in_progress() {
     // It neither succeeded nor failed, so it is not counted as either.
     assert_eq!(srv.stats.tls_handshakes(), 0);
     assert_eq!(srv.stats.tls_failures(), [0, 0, 0]);
+}
+
+/// Successful handshakes by the version they negotiated: a client limited to TLS 1.2 and one
+/// that gets TLS 1.3. A failed handshake negotiated nothing, so it is in neither.
+#[tokio::test]
+async fn successful_handshakes_are_counted_by_the_version_they_negotiate() {
+    let t = tls();
+    let metrics = edgeguard::metrics::Metrics::new();
+    let srv = start(
+        ServeOpts {
+            stats: metrics.listener_stats("public"),
+            ..opts(Some(Duration::from_secs(10)))
+        },
+        Some(Arc::clone(&t.server)),
+    )
+    .await;
+    let mut modern = tls_connect(&t, srv.addr).await;
+    assert_eq!(get_on(&mut modern, "/").await, (200, "ok".into()));
+
+    let mut roots = rustls::RootCertStore::empty();
+    for c in rustls_pemfile::certs(&mut std::fs::read(t._dir.join("cert.pem")).unwrap().as_slice())
+    {
+        roots.add(c.unwrap()).unwrap();
+    }
+    let tls12 = rustls::ClientConfig::builder_with_provider(Arc::new(edgeguard::tls::provider()))
+        .with_protocol_versions(&[&rustls::version::TLS12])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let tcp = TcpStream::connect(srv.addr).await.unwrap();
+    let mut old = tokio_rustls::TlsConnector::from(Arc::new(tls12))
+        .connect(ServerName::try_from("localhost").unwrap(), tcp)
+        .await
+        .expect("a TLS 1.2 handshake");
+    assert_eq!(get_on(&mut old, "/").await, (200, "ok".into()));
+    // And one that fails: plain HTTP to the TLS port.
+    let mut plain = TcpStream::connect(srv.addr).await.unwrap();
+    plain
+        .write_all(b"GET / HTTP/1.1\r\nHost: test\r\n\r\n")
+        .await
+        .unwrap();
+    closed_within(&mut plain, Duration::from_secs(5))
+        .await
+        .expect("closed");
+    let stats = Arc::clone(&srv.stats);
+    until("all three handshakes counted", || {
+        stats.tls_handshakes() == 3
+    })
+    .await;
+    assert_eq!(srv.stats.tls_versions(), [1, 1], "TLS 1.2, TLS 1.3");
+    let text = metrics.render();
+    for line in [
+        "edgeguard_tls_handshake_versions_total{listener=\"public\",version=\"TLSv1.2\"} 1",
+        "edgeguard_tls_handshake_versions_total{listener=\"public\",version=\"TLSv1.3\"} 1",
+    ] {
+        assert!(text.contains(line), "{line}\n{text}");
+    }
 }
 
 #[tokio::test]

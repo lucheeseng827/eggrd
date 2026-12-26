@@ -51,6 +51,12 @@ pub struct Config {
     /// A client certificate a load balancer verified and forwarded in a header, trusted only from
     /// the load balancer's addresses. Off by default. See [`TrustedClientCertHeaderCfg`].
     pub trusted_client_cert_header: TrustedClientCertHeaderCfg,
+    /// Connectors that dial out to this edge from next to a private app (experimental, 0.8). Off
+    /// by default. See [`ConnectCfg`].
+    pub connect: ConnectCfg,
+    /// Egress mode: a forward proxy for traffic going out (experimental, 0.8). Off by default.
+    /// See [`EgressCfg`].
+    pub egress: EgressCfg,
     /// Defaults for every client the edge opens itself, where its section sets nothing: an egress
     /// proxy, the edge's client certificate, CAs to trust beside the public ones. See
     /// [`OutboundDefaultsCfg`].
@@ -322,6 +328,41 @@ pub struct LlmCfg {
     /// OTLP span emission (gateway L4) — SDK-free tracing to an OTel-native store. Off by default.
     /// See [`TelemetryCfg`].
     pub telemetry: TelemetryCfg,
+    /// Exact-match response cache (gateway L5). Off by default. See [`LlmCacheCfg`].
+    pub cache: LlmCacheCfg,
+}
+
+/// Exact-match response cache (`[llm.cache]`). When `enabled`, a buffered `200` answer to an LLM
+/// request is kept in this process's memory and given again to the same caller (the authenticated
+/// principal, or else the `[[llm.keys]]` virtual key) for the same method, path and JSON body (key
+/// order and whitespace aside), without asking the upstream. A hit spends no tokens and no budget;
+/// what it saved is counted in `edgeguard_llm_cache_saved_*`. Streams, non-`200` answers,
+/// anonymous requests and reversible DLP masking are never cached. Off by default.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct LlmCacheCfg {
+    /// Master switch. Default false.
+    pub enabled: bool,
+    /// How long an answer is kept after it is written, e.g. `"10m"`, `"1h"` (default). More than 0.
+    pub ttl: String,
+    /// Most answers kept (default 10000). The least recently used goes first.
+    pub max_entries: usize,
+    /// Most bytes of answers kept, in all (default 64 MiB, at most 1 GiB).
+    pub max_bytes: usize,
+    /// The largest single answer kept (default 1 MiB); a larger one is served and not kept.
+    pub max_entry_bytes: usize,
+}
+
+impl Default for LlmCacheCfg {
+    fn default() -> Self {
+        LlmCacheCfg {
+            enabled: false,
+            ttl: "1h".into(),
+            max_entries: 10_000,
+            max_bytes: 64 << 20,
+            max_entry_bytes: 1 << 20,
+        }
+    }
 }
 
 /// OTLP span emission (`[llm.telemetry]`). When `enabled`, the gateway emits one OpenInference/OTLP
@@ -413,6 +454,12 @@ pub struct DlpCfg {
     pub detect_phone: bool,
     /// IBAN account numbers. Off by default — false-positives on uppercase+digit tokens.
     pub detect_iban: bool,
+    /// Southeast Asian national ID numbers to detect, each reported under its own name: `my_mykad`
+    /// (Malaysia MyKad), `sg_nric` (Singapore NRIC/FIN), `id_nik` (Indonesia NIK). Each is checked
+    /// (birth date, place or province code, check letter); shapes too plain to flag alone (a bare
+    /// MyKad, a NIK, an M-series FIN) need a word such as `IC`, `NIK` or `FIN` in the 40 bytes before.
+    /// An unknown name fails at load, even with DLP off. Empty by default.
+    pub national_ids: Vec<String>,
     /// High-entropy token sweep (catch-all). Off by default — can false-positive.
     pub detect_high_entropy: bool,
     /// Prompt-injection / jailbreak heuristics for agent traffic (a small, high-precision built-in
@@ -450,6 +497,7 @@ impl Default for DlpCfg {
             detect_ssn: true,
             detect_phone: false,
             detect_iban: false,
+            national_ids: Vec::new(),
             detect_high_entropy: false,
             detect_prompt_injection: false,
             entropy_min_len: 24,
@@ -479,8 +527,24 @@ pub struct NerCfg {
     pub labels: Vec<String>,
     /// Confidence floor in `[0.0, 1.0]`; spans below it are dropped. Default 0.5.
     pub threshold: f32,
-    /// Max tokens fed to the model per scan (longer inputs are truncated). Default 256.
+    /// Tokens per model run, special tokens included: the window size. Longer text is read in
+    /// overlapping windows of this size. Default 256; most BERT-class models allow up to 512.
     pub max_seq_len: usize,
+    /// Most windows (model runs) one scan takes. Past it the last windows are read (the newest
+    /// message of a chat request is last) and the scan counts as truncated. `0` = no limit.
+    /// Default 8.
+    pub max_windows: usize,
+    /// How long a buffered scan waits for the model, a free slot included, before it goes on
+    /// without NER findings (or blocks, per `on_unavailable`). Milliseconds, > 0. Default 1000.
+    /// It stops the wait, not a run already started: that run keeps its slot until it ends.
+    pub timeout_ms: u64,
+    /// Model runs at once, across all requests; they run on the blocking pool, never on the
+    /// request threads. `0` = one per CPU. Default 0.
+    pub max_concurrent: usize,
+    /// When the model times out or fails: `skip` (default) carries on with the deterministic
+    /// findings; `block` answers as block mode does for a finding (request `403`, response
+    /// withheld), whatever `mode` is.
+    pub on_unavailable: String,
 }
 
 impl Default for NerCfg {
@@ -492,6 +556,10 @@ impl Default for NerCfg {
             labels: Vec::new(),
             threshold: 0.5,
             max_seq_len: 256,
+            max_windows: 8,
+            timeout_ms: 1000,
+            max_concurrent: 0,
+            on_unavailable: "skip".into(),
         }
     }
 }
@@ -513,6 +581,7 @@ impl Default for LlmCfg {
             keys: Vec::new(),
             dlp: DlpCfg::default(),
             telemetry: TelemetryCfg::default(),
+            cache: LlmCacheCfg::default(),
         }
     }
 }
@@ -796,6 +865,25 @@ pub struct ServerCfg {
     /// believed on every connection, as in 0.7; from 0.9, `trust_forwarded_for` without a list
     /// fails startup.
     pub trusted_forwarders: Vec<String>,
+    /// The proxies `X-Forwarded-For` is believed from, by the TLS client certificate they present,
+    /// verified by `[tls.client_auth]` (which must be on): a connection whose certificate has one
+    /// of these names. (`X-Forwarded-Proto` is `https` on the TLS listener whoever sends it.) Exact names or prefixes ending in `*`, as
+    /// `[auth.mtls] allowed` and `trusted_client_cert_header.trusted_proxy_names`
+    /// (`spiffe://prod.example/ns/ingress/*`). For a balancer on a shared network, whose
+    /// addresses others share. With `trusted_forwarders` too, both must match. A bare `*` (any
+    /// certificate) is refused, and so is a list without `trust_forwarded_for`.
+    pub trusted_forwarder_names: Vec<String>,
+    /// The names this edge serves: `["app.example.com", "*.example.com"]`. A request for any
+    /// other is answered `421 Misdirected Request` (outcome `misdirected`) before the WAF,
+    /// authentication and the rate limiters. The name checked is the one the upstream gets as
+    /// `X-Forwarded-Host`: an HTTP/2 `:authority` or an absolute-form target, else `Host`; its
+    /// port, one trailing dot and case are ignored. `*.example.com` covers exactly one more label,
+    /// not `example.com`. An address is served only when listed (`"203.0.113.9"`, `"2001:db8::1"`).
+    /// `/__edgeguard/*` and the admin listener are not checked. The redirect listener uses the
+    /// list when `tls.redirect_hosts` is empty, as it was at startup: a reload changes what the
+    /// proxy serves, not what the redirect listener redirects. An entry with a scheme, a path or a
+    /// port is refused. Empty (default): every name is served.
+    pub allowed_hosts: Vec<String>,
     /// Private listener port for the internal `/__edgeguard/*` ops endpoints (health,
     /// readiness, metrics). `0` (default) keeps them on the public port. When non-zero,
     /// EdgeGuard binds a second, plain-HTTP listener on `admin_addr:admin_port` that serves
@@ -807,6 +895,12 @@ pub struct ServerCfg {
     /// `127.0.0.1` (same-host only — e.g. a sidecar scraper); set to `0.0.0.0` to expose it on
     /// a private network interface (rely on your network policy to keep it off the internet).
     pub admin_addr: String,
+    /// A bearer token the ops data endpoints (`/__edgeguard/metrics`, `/tls`, `/upstreams`)
+    /// require, wherever they are served: `Authorization: Bearer <token>`, else `401`. Health,
+    /// readiness and the CSP report sink stay open, for probes and browsers. Empty (default):
+    /// no token. For a deployment that keeps the ops endpoints on the public port; prefer the
+    /// `EDGEGUARD_OPS_TOKEN` env var (or `EDGEGUARD_OPS_TOKEN_FILE`) to the config file.
+    pub ops_token: String,
     /// Close a connection that has not sent a complete request head within this long: a new
     /// connection that sends nothing, one that sends its headers a byte at a time, and a
     /// keep-alive connection idle between requests. It runs before auth and rate limiting, so
@@ -869,8 +963,14 @@ pub struct TracingCfg {
     pub endpoint: String,
     /// Fraction of traces to record, `0.0`–`1.0`. Deterministic per trace id, so a trace is wholly
     /// sampled or wholly not — a half-recorded trace is worse than none, because the gap looks like
-    /// a missing service.
+    /// a missing service. With `follow_parent`, only for the traces this edge starts.
     pub sample_rate: f64,
+    /// A request whose `traceparent` says sampled is recorded, and one that says not sampled is
+    /// not, whatever `sample_rate` says: the caller's trace is recorded whole or not at all (the
+    /// OpenTelemetry default, parent-based sampling). `sample_rate` decides for requests that
+    /// arrive without a valid `traceparent`. `false`: `sample_rate` decides for every request, as
+    /// before 0.8; callers that sample more than the edge then send more spans with this on.
+    pub follow_parent: bool,
     /// `service.name` on emitted spans.
     pub service_name: String,
     /// Spans per POST.
@@ -893,6 +993,7 @@ impl Default for TracingCfg {
             enabled: false,
             endpoint: String::new(),
             sample_rate: 1.0,
+            follow_parent: true,
             service_name: "edgeguard".into(),
             batch: 200,
             interval_secs: 5,
@@ -901,6 +1002,190 @@ impl Default for TracingCfg {
             outbound: OutboundCfg::default(),
         }
     }
+}
+
+/// `[connect]` — connectors that dial out to this edge (experimental, 0.8).
+///
+/// A connector (`edgeguard connect`) runs next to an app that takes no inbound connections. It
+/// dials this edge's `listen` address over TLS with a client certificate from `ca_path` and holds
+/// the connection open; the edge sends the app's requests back down it as HTTP/2. An upstream
+/// target `connector://<name>` (`server.upstream`, or a `[[upstreams]]` target) is the connector
+/// that `[[connect.connectors]]` names `<name>`. Read at startup; a reload keeps it.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct ConnectCfg {
+    /// Accept connectors. Experimental: the protocol between the edge and a connector may change
+    /// before 1.0, and the two must run the same release.
+    pub enabled: bool,
+    /// Where connectors dial in, `"0.0.0.0:7443"`.
+    pub listen: String,
+    /// This edge's certificate for the connectors' TLS: what they verify the edge by.
+    pub cert_path: String,
+    /// The key for `cert_path`.
+    pub key_path: String,
+    /// The CA that issues connectors' certificates. A connector whose certificate it did not issue
+    /// is refused in the TLS handshake.
+    pub ca_path: String,
+    /// The connectors this edge accepts.
+    pub connectors: Vec<ConnectorCfg>,
+}
+
+impl Default for ConnectCfg {
+    fn default() -> Self {
+        ConnectCfg {
+            enabled: false,
+            listen: "0.0.0.0:7443".into(),
+            cert_path: String::new(),
+            key_path: String::new(),
+            ca_path: String::new(),
+            connectors: Vec::new(),
+        }
+    }
+}
+
+/// `[[connect.connectors]]` — one connector.
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[serde(default)]
+pub struct ConnectorCfg {
+    /// What an upstream calls it: `connector://<name>`. Lowercase letters, digits and `-`.
+    pub name: String,
+    /// The certificate names that may serve as it: an exact name, or a prefix ending in `*`
+    /// (`spiffe://example.org/connector/orders`, `orders.connect.internal`), matched against
+    /// the URI, DNS and email names and the common name, as `[auth.mtls] allowed` is. Required:
+    /// the CA alone does not say which connector a certificate is. One connection at a time per
+    /// connector; a new one replaces the last (a connector restarted before the edge noticed).
+    pub allowed: Vec<String>,
+}
+
+/// `[egress]` — egress mode: a forward proxy for traffic going out (experimental, 0.8).
+///
+/// Workloads set `HTTPS_PROXY=http://<listen>`; a `CONNECT host:port` is tunnelled only to a
+/// destination `allow` lists, on a listed port, and (with `public_only`) only to a public
+/// address unless a `cidr` entry lists it. The name is resolved once and the connection goes to
+/// the address that was checked. A tunnel is bytes: no TLS interception. Everything but `listen`
+/// reloads; `listen` and turning the mode on need a restart. See `docs/EGRESS-MODE.md`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct EgressCfg {
+    /// Run the forward proxy. Off by default. Experimental: refusal reasons and the access-log
+    /// fields may change before 1.0.
+    pub enabled: bool,
+    /// Where workloads reach it, `address:port`: its own port, never `server.port`,
+    /// `server.admin_port` or (with TLS) `tls.redirect_port`. Read at startup. Without `sources`,
+    /// only loopback clients may use it, so a non-loopback address also needs `sources`
+    /// (`doctor` says so).
+    pub listen: String,
+    /// Time to connect to the destination, resolving included. A failure answers `502`.
+    pub connect_timeout: String,
+    /// A tunnel with no bytes either way for this long is closed. `0` = never.
+    pub idle_timeout: String,
+    /// A tunnel open this long is closed, busy or not. `0` = no limit.
+    pub max_tunnel_life: String,
+    /// Tunnels open at once; one more is answered `503` with `Retry-After`. `0` = no limit.
+    pub max_tunnels: usize,
+    /// Refuse a destination with any address that is not publicly routable (private, loopback,
+    /// link-local such as `169.254.169.254`, carrier-grade NAT, ...), unless a `cidr` entry other
+    /// than a `/0` lists the address. Reason `private-address`.
+    pub public_only: bool,
+    /// The client addresses (IPs and CIDRs) that may use the proxy. Empty: loopback only, with
+    /// `auth` or without: credentials never widen it. A client outside a list is refused with
+    /// reason `source`.
+    pub sources: Vec<String>,
+    /// Who must say who they are: `"none"` (the default) or `"basic"`, a
+    /// `Proxy-Authorization: Basic` checked against `[auth]`'s users (`auth.users`), or an API
+    /// key (`auth.api_keys`) as the password of the user `key`. Missing or wrong: `407` with
+    /// `Proxy-Authenticate: Basic realm="eggrd"`. Checked after `sources`.
+    pub auth: String,
+    /// `[[egress.principal]]`: a destination list of a caller's own, which replaces `allow` for
+    /// that caller. Needs `auth = "basic"`.
+    pub principal: Vec<EgressPrincipalCfg>,
+    /// The destinations: each `{ host = "..." }` or `{ cidr = "..." }`, with optional `ports`.
+    /// A host is `example.com` (exactly), `*.example.com` (one more label), `.example.com` (the
+    /// name and every name under it) or `*` (any name). A `cidr` lists addresses (an IP literal
+    /// target, or a name's resolved address). Anything else is refused with reason `not-listed`.
+    pub allow: Vec<EgressEntryCfg>,
+    /// The ports an `allow` entry without its own `ports` admits. Another port is refused with
+    /// reason `port`.
+    pub ports: Vec<u16>,
+    /// A parent proxy to chain to (I4): `http://[user:password@]host:port` or
+    /// `https://[user:password@]host:port`. Empty (default) or `"none"`: connect to destinations
+    /// directly. eggrd decides first, every step as without a parent; only then does it dial the
+    /// parent instead of the destination: `CONNECT host:port` with the authority the client gave,
+    /// or the absolute-form `http://` request. The credentials become the parent's
+    /// `Proxy-Authorization`, never the client's. An `https://` parent is verified with
+    /// `[outbound]`'s CAs (`extra_ca_path` beside the public roots) and is shown its
+    /// `client_cert_path`. A parent's refusal is `403` with reason `parent-refused`; a parent that
+    /// cannot be reached is `502` (`parent-unreachable`).
+    pub parent: String,
+    /// The egress listener's access line on stdout (I5): `"json"` (the default, as every other
+    /// listener's), `"squid"` (Squid's native `access.log` line instead), or `"both"`. The
+    /// shipped record (`[log.ship]`) and the reverse proxy's lines are JSON whatever it says.
+    pub log_format: crate::accesslog::EgressLogFormat,
+    /// Serve a proxy auto-config file (I5) at `GET /proxy.pac` (and `/wpad.dat`) on the egress
+    /// listener, to the clients `sources` admits, generated from `allow`. Off by default: it
+    /// publishes the list.
+    pub pac: bool,
+    /// The proxy the PAC file sends listed hosts to, `host:port`, as clients reach it (not
+    /// `listen`'s bind address). Required with `pac`.
+    pub pac_proxy: String,
+    /// What the PAC file returns for a host `allow` does not list: `"DIRECT"` (the default), or
+    /// a PAC result list such as `"PROXY corp-proxy:8080; DIRECT"`.
+    pub pac_otherwise: String,
+}
+
+impl Default for EgressCfg {
+    fn default() -> Self {
+        EgressCfg {
+            enabled: false,
+            listen: "127.0.0.1:3128".into(),
+            connect_timeout: "10s".into(),
+            idle_timeout: "5m".into(),
+            max_tunnel_life: "12h".into(),
+            max_tunnels: 4096,
+            public_only: true,
+            sources: Vec::new(),
+            auth: "none".into(),
+            principal: Vec::new(),
+            allow: Vec::new(),
+            ports: vec![443, 80],
+            parent: String::new(),
+            log_format: crate::accesslog::EgressLogFormat::Json,
+            pac: false,
+            pac_proxy: String::new(),
+            pac_otherwise: "DIRECT".into(),
+        }
+    }
+}
+
+/// `[[egress.principal]]` — one caller's own destinations.
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[serde(default)]
+pub struct EgressPrincipalCfg {
+    /// Who: the principal the caller signs in as, exactly (no spaces around it): a user's name
+    /// in `auth.users`, or a key's `apikey:<name>` (`apikey:<id>` for a bare key; the raw
+    /// principal, not `log.principal`'s form).
+    pub name: String,
+    /// The destinations this caller may reach, as `egress.allow`'s entries. It replaces
+    /// `egress.allow` for this caller, never adds to it; empty: none.
+    pub allow: Vec<EgressEntryCfg>,
+}
+
+/// `[[egress.allow]]` — one destination. Exactly one of `host` and `cidr`.
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[serde(default)]
+pub struct EgressEntryCfg {
+    /// A host name: `example.com`, `*.example.com`, `.example.com` or `*`. No scheme, path or
+    /// port; an address goes in `cidr`.
+    pub host: String,
+    /// An address or range, `203.0.113.0/24` or `2001:db8::1`. An address a `cidr` entry lists is
+    /// allowed even when it is private, except through a `/0`.
+    pub cidr: String,
+    /// The ports this entry admits. Empty: `egress.ports`.
+    pub ports: Vec<u16>,
+    /// `CONNECT` only: a forwarded absolute-form `http://` request to it is refused (`403`,
+    /// `method`). For a destination a tunnel may reach but plain HTTP may not, as a Squid config
+    /// that allowed `CONNECT` only says.
+    pub connect_only: bool,
 }
 
 /// `[log]` — what the access log records.
@@ -1013,11 +1298,14 @@ pub struct AuthCfg {
     /// while every slot is taken is answered `503` with `Retry-After: 1`. 0 (default): the CPUs
     /// this process may use, at most 4. At most 1024.
     pub max_concurrent_hashes: usize,
-    /// Accepted API keys (compared in constant time). Used when `mode = "apikey"`. A request
-    /// may present a key either as `Authorization: Bearer <key>` or in `api_key_header`.
-    /// Overridable from the env via `EDGEGUARD_API_KEYS` (comma-separated) so keys need not
-    /// live in the config file.
-    pub api_keys: Vec<String>,
+    /// Accepted API keys (compared in constant time). Used when `mode = "apikey"`, and by the
+    /// egress listener's user `key`. A request may present a key either as
+    /// `Authorization: Bearer <key>` or in `api_key_header`. Each entry is a key with a name,
+    /// `{ name = "ci-runner", key = "sk_..." }` (principal `apikey:ci-runner`), or a bare key
+    /// (principal `apikey:<id>`, the id derived from the key: [`ApiKey`]). Overridable from the
+    /// env via `EDGEGUARD_API_KEYS` (bare, comma-separated) and `EDGEGUARD_NAMED_API_KEYS`
+    /// (`name=key`, comma-separated) so keys need not live in the config file.
+    pub api_keys: Vec<ApiKey>,
     /// Header carrying the API key (in addition to `Authorization: Bearer`), default
     /// `X-API-Key`. Used when `mode = "apikey"`.
     pub api_key_header: String,
@@ -1025,6 +1313,203 @@ pub struct AuthCfg {
     pub jwt: JwtCfg,
     /// Client-certificate policy. Used when `mode = "mtls"`.
     pub mtls: MtlsAuthCfg,
+    /// Tell the app who called: the header (`"X-EdgeGuard-Principal"`) that carries the principal
+    /// the access log records (an API key's `apikey:<name>` or `apikey:<id>`, never the key; the
+    /// Basic user; the JWT
+    /// `sub`; the client certificate's name) on each authenticated request. A client's own copy
+    /// of it never reaches the app, and neither does one of `X-EdgeGuard-Principal`, set or not.
+    /// Bytes a header cannot carry (and `%`) are percent-encoded. Empty (default): not sent.
+    pub forward_principal: String,
+    /// Whether this `[auth]` (its users and keys) came from the control plane's policy rather
+    /// than this edge's file and environment. Set by [`Config::with_policy_from`] only; never
+    /// read from TOML, so a policy cannot claim to be local. A local `[[egress.principal]]`
+    /// list never binds a pushed key: see `egress::who::check_key_lists`.
+    #[serde(skip)]
+    pub from_control_plane: bool,
+}
+
+/// One `auth.api_keys` entry: a key, and the name its caller is known by.
+///
+/// The principal (`apikey:<...>`) is what the access log, the metrics' and the usage reports'
+/// consumer, the per-key rate limit and an `[[egress.principal]]` list know the caller by:
+///
+/// - Named (`{ name = "ci-runner", key = "sk_..." }`): `apikey:ci-runner`. It stays the same when
+///   the key is rotated, and across eggrd versions.
+/// - Bare (`"sk_..."`): `apikey:<id>`, the id the first 8 bytes of the key's SHA-256, in hex. The
+///   same for the same key on every version, but a rotated key has a new one.
+///
+/// Not `Debug`-printed with the key.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ApiKey {
+    /// The name, when the entry gives one. [`check_api_key_name`]'s rules, checked at load.
+    pub name: Option<String>,
+    pub key: String,
+}
+
+/// The most characters an API key's name may have.
+pub const API_KEY_NAME_MAX: usize = 64;
+
+impl ApiKey {
+    /// A key with no name.
+    pub fn bare(key: impl Into<String>) -> ApiKey {
+        ApiKey {
+            name: None,
+            key: key.into(),
+        }
+    }
+
+    /// A key with a name.
+    pub fn named(name: impl Into<String>, key: impl Into<String>) -> ApiKey {
+        ApiKey {
+            name: Some(name.into()),
+            key: key.into(),
+        }
+    }
+
+    /// The id a bare key is known by: the first 8 bytes of SHA-256 of the key, as 16 lowercase
+    /// hex digits. Stable across versions and platforms; never reversible to a key worth having.
+    pub fn derived_id(&self) -> String {
+        let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, self.key.as_bytes());
+        digest.as_ref()[..8]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    /// What follows `apikey:` in the principal: the name, or else [`ApiKey::derived_id`].
+    pub fn id(&self) -> String {
+        match &self.name {
+            Some(name) => name.clone(),
+            None => self.derived_id(),
+        }
+    }
+
+    /// `apikey:<name>`, or `apikey:<id>` for a bare key.
+    pub fn principal(&self) -> String {
+        format!("apikey:{}", self.id())
+    }
+}
+
+/// Whether `name` may name an API key: 1 to [`API_KEY_NAME_MAX`] of `A-Z a-z 0-9 . _ -`, and not
+/// 16 lowercase hex digits (the shape of a bare key's id). The error says why not, and never
+/// quotes the name or any character of it: a name read from `EDGEGUARD_NAMED_API_KEYS` may be a
+/// key pasted there by mistake.
+pub fn check_api_key_name(name: &str) -> std::result::Result<(), String> {
+    if name.is_empty() {
+        return Err("it is empty".into());
+    }
+    if name.len() > API_KEY_NAME_MAX {
+        return Err(format!("it is longer than {API_KEY_NAME_MAX} characters"));
+    }
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return Err("it has a character other than letters, digits, '.', '_' and '-'".into());
+    }
+    // A bare key's id is 16 lowercase hex digits: a name of that shape could be another key's
+    // id, now or once a key is added, and the two callers would share one principal.
+    if name.len() == 16 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(
+            "it is 16 lowercase hex digits, the shape of a bare key's derived id, which is \
+             reserved for those; choose another name"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+impl std::fmt::Debug for ApiKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Never the key.
+        f.debug_struct("ApiKey")
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
+}
+
+impl From<&str> for ApiKey {
+    fn from(key: &str) -> ApiKey {
+        ApiKey::bare(key)
+    }
+}
+
+impl From<String> for ApiKey {
+    fn from(key: String) -> ApiKey {
+        ApiKey::bare(key)
+    }
+}
+
+impl<'de> Deserialize<'de> for ApiKey {
+    /// A string (a bare key) or a table `{ name, key }`, nothing else in it.
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<ApiKey, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Named {
+            name: String,
+            key: String,
+        }
+        struct Entry;
+        impl<'de> serde::de::Visitor<'de> for Entry {
+            type Value = ApiKey;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a key, or a table { name = \"...\", key = \"...\" }")
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> std::result::Result<ApiKey, E> {
+                Ok(ApiKey::bare(v))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> std::result::Result<ApiKey, A::Error> {
+                let n = Named::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+                Ok(ApiKey::named(n.name, n.key))
+            }
+        }
+        d.deserialize_any(Entry)
+    }
+}
+
+/// The entries of `EDGEGUARD_API_KEYS` (`bare`: keys, comma-separated) and
+/// `EDGEGUARD_NAMED_API_KEYS` (`named`: `name=key`, comma-separated), in that order. A named entry
+/// is split at its first `=`; the left side must be a valid name ([`check_api_key_name`]) and the
+/// right side a key, which may itself hold `=` but not `,`. Blank entries are skipped, as before.
+/// A named entry that is not `name=key` is an error that names its place, never its text: the
+/// text holds a key.
+fn env_api_keys(bare: Option<&str>, named: Option<&str>) -> Result<Vec<ApiKey>> {
+    let entries = |s: Option<&str>| -> Vec<String> {
+        s.unwrap_or("")
+            .split(',')
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty())
+            .collect()
+    };
+    let mut keys: Vec<ApiKey> = entries(bare).into_iter().map(ApiKey::bare).collect();
+    for (i, entry) in entries(named).into_iter().enumerate() {
+        let Some((name, key)) = entry.split_once('=') else {
+            anyhow::bail!(
+                "EDGEGUARD_NAMED_API_KEYS entry {} has no '=': each entry is name=key",
+                i + 1
+            );
+        };
+        let (name, key) = (name.trim(), key.trim());
+        // Neither error quotes the entry: `abc123=` (a bare key pasted here) has the key's text
+        // as its name. `why` holds none of it either.
+        if let Err(why) = check_api_key_name(name) {
+            anyhow::bail!(
+                "EDGEGUARD_NAMED_API_KEYS entry {}: the name before the first '=' is not a \
+                 valid key name (1-64 of A-Z a-z 0-9 . _ -): {why}",
+                i + 1
+            );
+        }
+        anyhow::ensure!(
+            !key.is_empty(),
+            "EDGEGUARD_NAMED_API_KEYS entry {} has an empty key",
+            i + 1
+        );
+        keys.push(ApiKey::named(name, key));
+    }
+    Ok(keys)
 }
 
 /// `[auth.mtls]` — which client certificates `auth.mode = "mtls"` lets through.
@@ -1069,6 +1554,14 @@ pub struct JwtCfg {
     pub audience: String,
     /// Clock-skew leeway (seconds) applied to `exp`/`nbf` validation. Default 60.
     pub leeway_secs: u64,
+    /// Claims a verified token must also carry, or the request is refused `403` with
+    /// `WWW-Authenticate: Bearer error="insufficient_scope"` (outcome `insufficient_scope`):
+    /// `{ scope = "api:write" }`, `{ scope = ["api:read", "api:write"], "realm_access.roles" =
+    /// "admin" }`. Every value listed must be in its claim: equal to a string claim, or an element
+    /// of an array claim; a top-level `scope` or `scp` string is read as the space-separated list
+    /// OAuth 2.0 makes it. A name is a top-level claim, or else a dotted path into nested ones.
+    /// Checked after the signature, issuer, audience and expiry. Only with `mode = "jwt"`.
+    pub require: BTreeMap<String, ClaimValues>,
     /// How the edge reaches `jwks_url`. See [`OutboundCfg`]. Edge-local: kept from this file
     /// when a control-plane policy replaces the rest of `[auth]`.
     #[serde(flatten)]
@@ -1189,6 +1682,12 @@ pub struct ValidationCfg {
     /// upstream the edge is already connected to. "0" keeps idle connections with no limit.
     /// Read at startup.
     pub upstream_pool_idle_timeout: String,
+    /// How often a connection to an HTTP/2 pool's target (`protocol = "http2"`) is pinged while
+    /// a call is open on it, e.g. "5m"; one that goes 20 s without an answer is closed. "0" (the
+    /// default) sends no pings. gRPC servers refuse pings sent more often than they allow
+    /// (grpc-go: once in 5 minutes) by closing the connection with every call on it, so set it at
+    /// or above the upstream's own minimum. Idle connections are never pinged. Read at startup.
+    pub upstream_http2_keepalive: String,
     /// Cap on the total size of incoming request headers (sum of name + value bytes), e.g.
     /// "32KiB". "0" disables the cap (default). Requests over the limit get `431`. This is a
     /// policy limit enforced by EdgeGuard on top of hyper's own transport-level header cap.
@@ -1301,8 +1800,11 @@ impl Default for ServerCfg {
             trust_forwarded_for: false,
             forwarded_hops: ForwardedHops::Count(1),
             trusted_forwarders: Vec::new(),
+            trusted_forwarder_names: Vec::new(),
+            allowed_hosts: Vec::new(),
             admin_port: 0,
             admin_addr: "127.0.0.1".into(),
+            ops_token: String::new(),
             header_read_timeout: "30s".into(),
             max_connections: 0,
             drain_delay: "0s".into(),
@@ -1324,6 +1826,8 @@ impl Default for AuthCfg {
             api_key_header: "X-API-Key".into(),
             jwt: JwtCfg::default(),
             mtls: MtlsAuthCfg::default(),
+            forward_principal: String::new(),
+            from_control_plane: false,
         }
     }
 }
@@ -1339,7 +1843,25 @@ impl Default for JwtCfg {
             issuer: String::new(),
             audience: String::new(),
             leeway_secs: 60,
+            require: BTreeMap::new(),
             outbound: OutboundCfg::default(),
+        }
+    }
+}
+
+/// One required value, or several, all required: `auth.jwt.require`'s values.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(untagged)]
+pub enum ClaimValues {
+    One(String),
+    All(Vec<String>),
+}
+
+impl ClaimValues {
+    pub fn values(&self) -> &[String] {
+        match self {
+            ClaimValues::One(v) => std::slice::from_ref(v),
+            ClaimValues::All(v) => v,
         }
     }
 }
@@ -1399,6 +1921,7 @@ impl Default for ValidationCfg {
             upstream_timeout: "30s".into(),
             upstream_connect_timeout: "5s".into(),
             upstream_pool_idle_timeout: "4s".into(),
+            upstream_http2_keepalive: "0".into(),
             max_header_bytes: "0".into(),
             allow_methods: vec![],
             stream_passthrough: false,
@@ -1444,6 +1967,10 @@ pub struct TlsCfg {
     pub cert_path: String,
     /// PEM private key (PKCS#8/PKCS#1/SEC1).
     pub key_path: String,
+    /// Offer HTTP/2 to TLS clients: ALPN `h2`, then `http/1.1`. A WebSocket stays on HTTP/1.1
+    /// (there is no extended CONNECT), which is what a browser asks for when it opens one. `false`
+    /// offers `http/1.1` only, as before 0.8. On by default. Read at startup.
+    pub http2: bool,
     /// Generate a self-signed certificate at `cert_path`/`key_path` when none is there yet,
     /// instead of requiring one to exist before TLS can be enabled at all. It encrypts the
     /// connection — which is what makes HSTS, `Secure` cookies and the hardening headers mean
@@ -1479,6 +2006,12 @@ pub struct TlsCfg {
     /// still plaintext. Set to `80` alongside a `[server] port = 443`. Overridden by
     /// `REDIRECT_PORT`.
     pub redirect_port: u16,
+    /// The HTTPS port the redirect listener sends visitors to: written into `Location` unless it
+    /// is 443. `0` (default) is `server.port`. Set it when the edge listens on one port behind a
+    /// Service or load balancer that the world reaches on another: an edge on 8443 behind a
+    /// balancer on 443 sets `443`, so `http://host/` goes to `https://host/`, not to `:8443`, which
+    /// nothing outside can reach.
+    pub redirect_to_port: u16,
     /// Status the redirect listener answers with. `308` (default) preserves the method and body,
     /// so a `POST` arriving on the plaintext port is replayed over TLS rather than silently
     /// downgraded to a `GET`; `301` is the older browser-facing convention. Must be 3xx.
@@ -1499,6 +2032,12 @@ pub struct TlsCfg {
     pub certs: Vec<SniCertCfg>,
     /// Verify client certificates on this listener (mutual TLS). See `[tls.client_auth]`.
     pub client_auth: ClientAuthCfg,
+    /// Key exchange the listener accepts. `"prefer"` (default): the hybrid post-quantum group
+    /// `X25519MLKEM768` first, then X25519, P-256 and P-384, so a client that offers it (current
+    /// browsers, curl and OpenSSL 3.5+) gets a key exchange that recorded traffic cannot be
+    /// decrypted from later, by a quantum computer, and any other client negotiates X25519 as
+    /// before. `"off"`: the classical groups only, as eggrd 0.7. Read at startup.
+    pub post_quantum: String,
 }
 
 /// `[tls.client_auth]` — client certificates on the TLS listener (mutual TLS).
@@ -1571,6 +2110,11 @@ impl TlsCfg {
             self.self_signed_hosts.clone()
         }
     }
+
+    /// `post_quantum`, parsed.
+    pub fn post_quantum_mode(&self) -> Result<crate::tls::PostQuantum> {
+        crate::tls::PostQuantum::parse(&self.post_quantum, "tls.post_quantum")
+    }
 }
 
 impl Default for TlsCfg {
@@ -1579,6 +2123,7 @@ impl Default for TlsCfg {
             enabled: false,
             cert_path: String::new(),
             key_path: String::new(),
+            http2: true,
             self_signed: false,
             self_signed_hosts: Vec::new(),
             // 90 days, matching what a public CA issues — long enough not to be a nuisance in
@@ -1589,6 +2134,7 @@ impl Default for TlsCfg {
             self_signed_rotate_key: false,
             watch: true,
             redirect_port: 0,
+            redirect_to_port: 0,
             // 308 over 301: it preserves method and body, so an API client's POST is not turned
             // into a GET by the upgrade.
             redirect_status: 308,
@@ -1596,6 +2142,7 @@ impl Default for TlsCfg {
             acme: AcmeCfg::default(),
             certs: Vec::new(),
             client_auth: ClientAuthCfg::default(),
+            post_quantum: "prefer".into(),
         }
     }
 }
@@ -1671,15 +2218,21 @@ pub struct AcmeCfg {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct AcmeDnsCfg {
-    /// `"cloudflare"`, or `"challtestsrv"` (Pebble's test DNS server, for testing only).
+    /// `"cloudflare"`, `"route53"`, or `"challtestsrv"` (Pebble's test DNS server, for testing
+    /// only).
     pub provider: String,
-    /// Cloudflare: the zone the records go in (Zone ID, from the zone's Overview page).
+    /// The zone the records go in. Cloudflare: the Zone ID, from the zone's Overview page. Route 53:
+    /// the hosted zone ID (`Z0123456789ABCDEFGHIJ`), from the hosted zone's details.
     pub zone_id: String,
     /// Name of the environment variable holding the provider's API token (Cloudflare: a token with
     /// `Zone.DNS:Edit` on that zone only). The token itself is never read from this file, never
     /// logged, and `doctor` errors if the variable is unset. Default `CLOUDFLARE_API_TOKEN`.
+    /// Route 53 finds AWS credentials where the AWS SDKs do instead: `AWS_ACCESS_KEY_ID` and
+    /// `AWS_SECRET_ACCESS_KEY` (with `AWS_SESSION_TOKEN`), an EKS service account's role (IRSA),
+    /// or the container endpoint (EKS Pod Identity, ECS).
     pub api_token_env: String,
-    /// Cloudflare API base URL. Only for testing against a stub.
+    /// The provider's API base URL. Empty (default): its own, `https://api.cloudflare.com/client/v4`
+    /// or `https://route53.amazonaws.com`. Only for testing against a stub.
     pub api_base: String,
     /// `challtestsrv`: its management URL, e.g. `http://localhost:8055`.
     pub url: String,
@@ -1691,13 +2244,26 @@ pub struct AcmeDnsCfg {
     pub outbound: OutboundCfg,
 }
 
+impl AcmeDnsCfg {
+    /// The URL the provider's client calls: `api_base`, or the provider's own API when it is
+    /// empty; challtestsrv's `url`.
+    pub fn api_url(&self) -> &str {
+        match self.provider.as_str() {
+            "challtestsrv" => &self.url,
+            _ if !self.api_base.is_empty() => &self.api_base,
+            "route53" => crate::acme_dns::ROUTE53_API,
+            _ => crate::acme_dns::CLOUDFLARE_API,
+        }
+    }
+}
+
 impl Default for AcmeDnsCfg {
     fn default() -> Self {
         Self {
             provider: String::new(),
             zone_id: String::new(),
             api_token_env: "CLOUDFLARE_API_TOKEN".into(),
-            api_base: "https://api.cloudflare.com/client/v4".into(),
+            api_base: String::new(),
             url: String::new(),
             propagation_secs: 30,
             outbound: OutboundCfg::default(),
@@ -1866,6 +2432,13 @@ pub struct UpstreamRoute {
     /// Never the last target in rotation: when every one answers `5xx`, rotation cannot help.
     /// `0` (default) turns it off, since a `500` may be one endpoint's bug rather than the server's.
     pub eject_after_5xx: u32,
+    /// What the edge speaks to this route's targets: `"http1"` (default), HTTP/1.1, or
+    /// `"http2"`, HTTP/2, which gRPC needs. Over HTTP/2 an `http://` target is spoken to with
+    /// prior knowledge (h2c) and an `https://` one must agree to `h2` in ALPN. Requests are
+    /// multiplexed on one connection per target, `te: trailers` is passed on and the answer's
+    /// trailers come back. A WebSocket upgrade still goes in HTTP/1.1, which has `Upgrade`.
+    /// Clients may still use HTTP/1.1 or HTTP/2 to the edge, whichever this is.
+    pub protocol: String,
 }
 
 impl Default for UpstreamRoute {
@@ -1886,6 +2459,7 @@ impl Default for UpstreamRoute {
             eject_for: "30s".into(),
             eject_after_5xx: 0,
             eject_for_max: String::new(),
+            protocol: "http1".into(),
         }
     }
 }
@@ -1979,7 +2553,9 @@ impl<'de> Deserialize<'de> for TargetCfg {
 pub struct HealthCheckCfg {
     /// `"http"` (default): `GET path`, judged by `expect_status` and `expect_body`. `"tcp"`: a
     /// connection to the target's host and port, and nothing more, for a target that speaks no
-    /// HTTP worth asking or has no health endpoint.
+    /// HTTP worth asking or has no health endpoint. `"grpc"`: the gRPC health protocol's
+    /// `grpc.health.v1.Health/Check` for `service`, passing only on `SERVING`; it needs
+    /// `protocol = "http2"`.
     #[serde(rename = "type")]
     pub kind: String,
     /// The path to check, relative to each target as a request's is, e.g. `/healthz`. Empty
@@ -2020,6 +2596,9 @@ pub struct HealthCheckCfg {
     /// port that does not speak what requests do: plain HTTP beside a TLS request port, or the
     /// reverse. Usually with `port`. Empty (default): the target's scheme.
     pub scheme: String,
+    /// With `type = "grpc"`, the service whose health is asked, e.g. `"orders.v1.Orders"`.
+    /// Empty (default) asks for the server as a whole.
+    pub service: String,
 }
 
 impl Default for HealthCheckCfg {
@@ -2038,6 +2617,7 @@ impl Default for HealthCheckCfg {
             headers: Vec::new(),
             port: 0,
             scheme: String::new(),
+            service: String::new(),
         }
     }
 }
@@ -2053,7 +2633,7 @@ impl Default for HealthCheckCfg {
 ///
 /// Edge-local, like `[server]` and `[tls]`: a control-plane policy never changes it. Read at
 /// startup; the client certificate and key are reloaded when they change on disk.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct UpstreamTlsCfg {
     /// PEM bundle of the CAs allowed to sign an upstream's certificate. Empty (default) trusts the
@@ -2071,8 +2651,54 @@ pub struct UpstreamTlsCfg {
     /// in the upstream URL. For an upstream addressed by IP, or through a name its certificate
     /// does not carry. Empty (default) uses the URL's host.
     pub server_name: String,
+    /// Key exchange offered to upstreams, and to every other server this edge calls (the control
+    /// plane, collectors, a JWKS endpoint, ACME, an alert webhook, Redis over `rediss://`).
+    /// `"prefer"` (default): the hybrid post-quantum group `X25519MLKEM768` first, with an X25519
+    /// key share beside it, so a server that does not know it answers X25519 with no extra round
+    /// trip. `"off"`: X25519, P-256 and P-384 only, as eggrd 0.7: a ClientHello of about 250 bytes
+    /// instead of about 1,500, for a middlebox or server that mishandles a large one. Read at
+    /// startup. Not followed by `[connect]` tunnels or `edgeguard check`, which always prefer.
+    pub post_quantum: String,
     /// Settings for one upstream at a time. See [`UpstreamTlsTarget`].
     pub targets: Vec<UpstreamTlsTarget>,
+}
+
+impl UpstreamTlsCfg {
+    /// `post_quantum`, parsed.
+    pub fn post_quantum_mode(&self) -> Result<crate::tls::PostQuantum> {
+        crate::tls::PostQuantum::parse(&self.post_quantum, "upstream_tls.post_quantum")
+    }
+
+    /// What `target` offers: its own `post_quantum`, or when it leaves it empty this section's.
+    pub fn target_post_quantum(
+        &self,
+        target: &UpstreamTlsTarget,
+    ) -> Result<crate::tls::PostQuantum> {
+        if target.post_quantum.is_empty() {
+            self.post_quantum_mode()
+        } else {
+            crate::tls::PostQuantum::parse(
+                &target.post_quantum,
+                &format!(
+                    "[[upstream_tls.targets]] target = {:?}: post_quantum",
+                    target.target
+                ),
+            )
+        }
+    }
+}
+
+impl Default for UpstreamTlsCfg {
+    fn default() -> Self {
+        UpstreamTlsCfg {
+            ca_path: String::new(),
+            cert_path: String::new(),
+            key_path: String::new(),
+            server_name: String::new(),
+            post_quantum: "prefer".into(),
+            targets: Vec::new(),
+        }
+    }
 }
 
 /// One `[[upstream_tls.targets]]` entry: TLS settings for a single upstream, overriding the ones
@@ -2092,6 +2718,9 @@ pub struct UpstreamTlsTarget {
     pub key_path: String,
     /// See [`UpstreamTlsCfg::server_name`]. Empty inherits it.
     pub server_name: String,
+    /// See [`UpstreamTlsCfg::post_quantum`]: this upstream only (the other outbound clients keep
+    /// `[upstream_tls]`'s). Empty inherits it.
+    pub post_quantum: String,
 }
 
 /// IP allow/deny lists, matched against the resolved client IP (the same IP rate limiting keys
@@ -2208,18 +2837,21 @@ impl Config {
         if let Some(u) = env_or_file("EDGEGUARD_REDIS_URL")? {
             cfg.ratelimit.redis_url = u;
         }
-        if let Some(keys) = env_or_file("EDGEGUARD_API_KEYS")? {
-            let keys: Vec<String> = keys
-                .split(',')
-                .map(|k| k.trim().to_string())
-                .filter(|k| !k.is_empty())
-                .collect();
-            if !keys.is_empty() {
-                cfg.auth.api_keys = keys;
-            }
+        // Bare keys, and `name=key` ones in a variable of their own: a bare key may hold '=' (a
+        // base64 key's padding), so `name=key` in EDGEGUARD_API_KEYS could not be told from one.
+        // Keys from either replace the file's.
+        let keys = env_api_keys(
+            env_or_file("EDGEGUARD_API_KEYS")?.as_deref(),
+            env_or_file("EDGEGUARD_NAMED_API_KEYS")?.as_deref(),
+        )?;
+        if !keys.is_empty() {
+            cfg.auth.api_keys = keys;
         }
         if let Some(t) = env_or_file("EDGEGUARD_CP_EDGE_TOKEN")? {
             cfg.control_plane.edge_token = t;
+        }
+        if let Some(t) = env_or_file("EDGEGUARD_OPS_TOKEN")? {
+            cfg.server.ops_token = t;
         }
         if let Some(u) = env_or_file("EDGEGUARD_CP_URL")? {
             cfg.control_plane.url = u;
@@ -2236,8 +2868,25 @@ impl Config {
                 ),
             }
         }
+        // Read at startup, but a typo fails here, by name, in `doctor` and on a reload too.
+        cfg.tls.post_quantum_mode()?;
+        cfg.upstream_tls.post_quantum_mode()?;
+        for t in &cfg.upstream_tls.targets {
+            cfg.upstream_tls.target_post_quantum(t)?;
+        }
         cfg.inherit_outbound();
         Ok(cfg)
+    }
+
+    /// The settings of a JWKS client this file cannot see: in managed mode the control plane's
+    /// policy replaces `[auth]`, and with it `auth.jwt.jwks_url`, but keeps how the edge reaches
+    /// that URL (`[auth.jwt]`'s outbound keys, and so `[outbound]`'s) from this file. `None` when
+    /// unmanaged, or when this file sets an `https://` `jwks_url` ([`Self::outbound_clients`]
+    /// counts that one with the same keys). The pushed URL is assumed `https://`, as a JWKS
+    /// endpoint is.
+    pub fn pushed_jwks_outbound(&self) -> Option<&OutboundCfg> {
+        (self.control_plane.enabled && !crate::outbound::is_https(&self.auth.jwt.jwks_url))
+            .then_some(&self.auth.jwt.outbound)
     }
 
     /// Every section that opens a client of its own, whether this config opens it, and where to.
@@ -2308,11 +2957,7 @@ impl Config {
             client(
                 "tls.acme.dns",
                 self.tls.acme.enabled && self.tls.acme.challenge == "dns-01",
-                if dns.provider == "challtestsrv" {
-                    &dns.url
-                } else {
-                    &dns.api_base
-                },
+                dns.api_url(),
                 &dns.outbound,
             ),
         ]
@@ -2360,11 +3005,16 @@ impl Config {
             upstream_tls: self.upstream_tls.clone(),
             // The policy decides who may call; how this edge reaches the JWKS endpoint (its CA,
             // its client certificate, its proxy) is edge-local, like `upstream_tls`.
+            // Its users and keys replace the file's and the environment's whole, and are marked
+            // as the control plane's: a key it names `ci-runner` is not the local `ci-runner`,
+            // so a local `[[egress.principal]]` list never applies to it (it would otherwise
+            // claim that list by name, without the local key's secret).
             auth: AuthCfg {
                 jwt: JwtCfg {
                     outbound: self.auth.jwt.outbound.clone(),
                     ..p.auth.jwt
                 },
+                from_control_plane: true,
                 ..p.auth
             },
             ratelimit: p.ratelimit,
@@ -2400,6 +3050,13 @@ impl Config {
             // Which addresses may assert a client certificate in a header is network trust, not
             // policy: a control plane that could widen it could mint any identity.
             trusted_client_cert_header: self.trusted_client_cert_header.clone(),
+            // A listener, and which certificates may serve an upstream through it: network trust
+            // and plumbing, like `server` and `tls`. Never pushed.
+            connect: self.connect.clone(),
+            // Where this edge's workloads may connect out to is network trust, like `connect`: a
+            // control plane that could push `allow` could open the network from inside. Fleet
+            // distribution of destination lists is a later, reviewed feature, not a policy key.
+            egress: self.egress.clone(),
             // How this edge reaches the network — its proxy, its identity, the CAs it adds — is
             // edge-local like each section's own settings, and for the same reason: a pushed
             // proxy plus a pushed CA would let a control plane read every connection the edge
@@ -2407,6 +3064,15 @@ impl Config {
             // too, defaults already copied in.
             outbound: self.outbound.clone(),
         })
+    }
+
+    /// The HTTPS port the redirect listener sends visitors to: `tls.redirect_to_port`, or
+    /// `server.port` when that is `0`.
+    pub fn redirect_to_port(&self) -> u16 {
+        match self.tls.redirect_to_port {
+            0 => self.server.port,
+            port => port,
+        }
     }
 
     /// The upstream base URL EdgeGuard forwards to, e.g. "http://127.0.0.1:3000".
@@ -2436,9 +3102,15 @@ impl Config {
 /// bracketed IPv6 literals (`http://[::1]:3000`). This is deliberately small rather than a
 /// full URL parser; the proxy itself is HTTP-only in v0.
 fn parse_host_port(url: &str) -> Option<(String, u16)> {
-    let (default_port, rest) = if let Some(r) = url.strip_prefix("http://") {
+    // The scheme is case-insensitive: `HTTPS://` is https (the client and `check_url` agree).
+    let scheme = |prefix: &str| {
+        url.get(..prefix.len())
+            .filter(|s| s.eq_ignore_ascii_case(prefix))
+            .map(|_| &url[prefix.len()..])
+    };
+    let (default_port, rest) = if let Some(r) = scheme("http://") {
         (80u16, r)
-    } else if let Some(r) = url.strip_prefix("https://") {
+    } else if let Some(r) = scheme("https://") {
         (443u16, r)
     } else {
         (80u16, url)
@@ -2648,6 +3320,19 @@ mod tests {
 
     #[test]
     fn parse_host_port_handles_schemes_paths_and_ipv6() {
+        // In any case: a URL's scheme is case-insensitive, and the proxy dials these as written.
+        assert_eq!(
+            parse_host_port("HTTPS://app.internal:8443"),
+            Some(("app.internal".to_string(), 8443))
+        );
+        assert_eq!(
+            parse_host_port("HTTPS://example.com"),
+            Some(("example.com".to_string(), 443))
+        );
+        assert_eq!(
+            parse_host_port("Http://example.com"),
+            Some(("example.com".to_string(), 80))
+        );
         assert_eq!(
             parse_host_port("http://127.0.0.1:3000"),
             Some(("127.0.0.1".to_string(), 3000))
@@ -2962,5 +3647,225 @@ mod tests {
         std::env::remove_var(&file_var);
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn api_keys_are_bare_strings_or_named_tables() {
+        let cfg: Config = toml::from_str(
+            "[auth]\nmode = \"apikey\"\napi_keys = [\"sk_bare\", \
+             { name = \"ci-runner\", key = \"sk_named\" }]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.auth.api_keys,
+            vec![
+                ApiKey::bare("sk_bare"),
+                ApiKey::named("ci-runner", "sk_named")
+            ]
+        );
+        assert_eq!(cfg.auth.api_keys[1].principal(), "apikey:ci-runner");
+        // Never the key in Debug.
+        assert!(!format!("{:?}", cfg.auth).contains("sk_named"));
+        assert!(!format!("{:?}", cfg.auth).contains("sk_bare"));
+
+        for bad in [
+            "api_keys = [{ name = \"a\" }]",
+            "api_keys = [{ key = \"k\" }]",
+            "api_keys = [{ name = \"a\", key = \"k\", nmae = \"b\" }]",
+            "api_keys = [7]",
+        ] {
+            let e = toml::from_str::<Config>(&format!("[auth]\n{bad}\n")).unwrap_err();
+            assert!(e.to_string().contains("api_keys"), "{bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn a_bare_keys_id_is_the_sha256_prefix_and_never_changes() {
+        // Pinned: a change here moves every unnamed key's consumer id and principal list.
+        let k = ApiKey::bare("sk_live_abc");
+        // `printf %s sk_live_abc | sha256sum | cut -c1-16`.
+        assert_eq!(k.derived_id(), "b2817799acd7f333");
+        assert_eq!(k.principal(), "apikey:b2817799acd7f333");
+        // A name wins, and the key behind it does not show.
+        assert_eq!(
+            ApiKey::named("ci-runner", "sk_live_abc").principal(),
+            "apikey:ci-runner"
+        );
+    }
+
+    #[test]
+    fn api_key_names_are_a_safe_charset() {
+        for ok in [
+            "ci-runner",
+            "a",
+            "svc.batch_2",
+            &"x".repeat(API_KEY_NAME_MAX),
+        ] {
+            assert!(check_api_key_name(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "",
+            " ci",
+            "ci runner",
+            "a:b",
+            "a=b",
+            "a,b",
+            "ü",
+            &"x".repeat(API_KEY_NAME_MAX + 1),
+        ] {
+            assert!(check_api_key_name(bad).is_err(), "{bad:?}");
+        }
+        // The shape of a bare key's id is reserved: a name of it could be another key's id.
+        let id = ApiKey::bare("k-1").derived_id();
+        for reserved in [id.as_str(), "0123456789abcdef", "ffffffffffffffff"] {
+            let e = check_api_key_name(reserved).unwrap_err();
+            assert!(e.contains("16 lowercase hex digits"), "{reserved}: {e}");
+        }
+        // Not that shape: one digit more or less, or upper case.
+        for ok in ["0123456789abcde", "0123456789abcdef0", "0123456789ABCDEF"] {
+            assert!(check_api_key_name(ok).is_ok(), "{ok}");
+        }
+        // The reason never quotes the name or a character of it.
+        for bad in ["sk/live+x", "a b", "ü"] {
+            let e = check_api_key_name(bad).unwrap_err();
+            assert!(
+                !e.contains(bad) && !e.contains('/') && !e.contains('ü'),
+                "{e}"
+            );
+        }
+    }
+
+    #[test]
+    fn env_api_keys_bare_and_named() {
+        assert!(env_api_keys(None, None).unwrap().is_empty());
+        // A bare key keeps its '=' (base64 padding) and ':' whole.
+        assert_eq!(
+            env_api_keys(Some(" abc123== , a:b=c ,,"), None).unwrap(),
+            vec![ApiKey::bare("abc123=="), ApiKey::bare("a:b=c")]
+        );
+        // Named: split at the first '=' only.
+        assert_eq!(
+            env_api_keys(Some("k0"), Some("ci-runner=sk_1==, deploy = a=b:c")).unwrap(),
+            vec![
+                ApiKey::bare("k0"),
+                ApiKey::named("ci-runner", "sk_1=="),
+                ApiKey::named("deploy", "a=b:c"),
+            ]
+        );
+        for (bad, says) in [
+            ("SECRET", "entry 1 has no '='"),
+            ("ok=SECRET,bad name=SECRET", "entry 2"),
+            ("=SECRET", "entry 1"),
+            ("ci=", "empty key"),
+        ] {
+            let e = env_api_keys(None, Some(bad)).unwrap_err().to_string();
+            assert!(e.contains(says), "{bad}: {e}");
+            // The error never carries the entry's text: it may be a key.
+            assert!(!e.contains("SECRET"), "{e}");
+        }
+        // A bare key pasted here: its text is the "name" before the '='. Neither the empty-key
+        // error nor the invalid-name one shows any of it, nor a character of it.
+        for (pasted, text, says) in [
+            (
+                "abc123XYZsecret=",
+                "abc123XYZsecret",
+                "entry 1 has an empty key",
+            ),
+            (
+                "sk/live+Q9secret==",
+                "sk/live+Q9secret",
+                "entry 1: the name",
+            ),
+            (
+                "ok=k,Zm9vYmFysecret=",
+                "Zm9vYmFysecret",
+                "entry 2 has an empty key",
+            ),
+        ] {
+            let e = format!("{:#}", env_api_keys(None, Some(pasted)).unwrap_err());
+            assert!(e.contains(says), "{e}");
+            assert!(!e.contains(text), "{e}");
+            assert!(!e.contains('/') && !e.contains('+'), "{e}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod post_quantum_tests {
+    use super::*;
+    use crate::tls::PostQuantum;
+
+    fn load(toml: &str) -> Result<Config> {
+        let path = std::env::temp_dir().join(format!("eg-pq-{}.toml", uuid::Uuid::new_v4()));
+        std::fs::write(&path, toml).unwrap();
+        let cfg = Config::load(path.to_str());
+        let _ = std::fs::remove_file(&path);
+        cfg
+    }
+
+    #[test]
+    fn both_sides_prefer_post_quantum_by_default() {
+        let cfg = load("").unwrap();
+        assert_eq!(cfg.tls.post_quantum, "prefer");
+        assert_eq!(cfg.upstream_tls.post_quantum, "prefer");
+        assert_eq!(cfg.tls.post_quantum_mode().unwrap(), PostQuantum::Prefer);
+        assert_eq!(
+            cfg.upstream_tls.post_quantum_mode().unwrap(),
+            PostQuantum::Prefer
+        );
+        assert_eq!(Config::default().upstream_tls.post_quantum, "prefer");
+    }
+
+    #[test]
+    fn off_is_read_per_side_and_a_target_inherits_or_overrides_it() {
+        let cfg = load(
+            "[tls]\npost_quantum = \"off\"\n\n[upstream_tls]\npost_quantum = \"off\"\n\n\
+             [[upstream_tls.targets]]\ntarget = \"https://a.internal\"\n\n\
+             [[upstream_tls.targets]]\ntarget = \"https://b.internal\"\npost_quantum = \"prefer\"\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.tls.post_quantum_mode().unwrap(), PostQuantum::Off);
+        let up = &cfg.upstream_tls;
+        assert_eq!(up.post_quantum_mode().unwrap(), PostQuantum::Off);
+        assert_eq!(
+            up.target_post_quantum(&up.targets[0]).unwrap(),
+            PostQuantum::Off
+        );
+        assert_eq!(
+            up.target_post_quantum(&up.targets[1]).unwrap(),
+            PostQuantum::Prefer
+        );
+
+        // And the other way: the section prefers, one target is classical.
+        let cfg = load(
+            "[[upstream_tls.targets]]\ntarget = \"https://old.internal\"\npost_quantum = \"off\"\n",
+        )
+        .unwrap();
+        let up = &cfg.upstream_tls;
+        assert_eq!(up.post_quantum_mode().unwrap(), PostQuantum::Prefer);
+        assert_eq!(
+            up.target_post_quantum(&up.targets[0]).unwrap(),
+            PostQuantum::Off
+        );
+    }
+
+    /// A typo is a config error naming the key, not a silent fallback to either list.
+    #[test]
+    fn an_unknown_value_fails_the_load_naming_the_key() {
+        for (toml, key) in [
+            ("[tls]\npost_quantum = \"on\"\n", "tls.post_quantum"),
+            (
+                "[upstream_tls]\npost_quantum = \"require\"\n",
+                "upstream_tls.post_quantum",
+            ),
+            (
+                "[[upstream_tls.targets]]\ntarget = \"https://a.internal\"\npost_quantum = \"no\"\n",
+                "target = \"https://a.internal\": post_quantum",
+            ),
+        ] {
+            let e = format!("{:#}", load(toml).unwrap_err());
+            assert!(e.contains(key), "{key} not in {e}");
+            assert!(e.contains("prefer|off"), "{e}");
+        }
     }
 }

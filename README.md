@@ -5,9 +5,13 @@
 [![crates.io](https://img.shields.io/crates/v/eggrd?logo=rust&color=%23f0796a)](https://crates.io/crates/eggrd)
 [![docs](https://img.shields.io/badge/docs-eggrd.dev-8fb5d8)](https://eggrd.dev/docs/index.html)
 [![CI](https://github.com/lucheeseng827/eggrd/actions/workflows/ci.yml/badge.svg)](https://github.com/lucheeseng827/eggrd/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/lucheeseng827/eggrd?sort=semver&label=release&color=%23f0796a)](https://github.com/lucheeseng827/eggrd/releases)
 [![Docker](https://img.shields.io/docker/v/mancube/eggrd?logo=docker&label=image&color=%238fb5d8)](https://hub.docker.com/r/mancube/eggrd)
+[![Docker pulls](https://img.shields.io/docker/pulls/mancube/eggrd?color=%238fb5d8)](https://hub.docker.com/r/mancube/eggrd)
+[![Image size](https://img.shields.io/docker/image-size/mancube/eggrd?sort=semver&label=image%20size&color=%238fb5d8)](https://hub.docker.com/r/mancube/eggrd)
 [![Downloads](https://img.shields.io/crates/d/eggrd?color=%23a9c6e0)](https://crates.io/crates/eggrd)
 [![License](https://img.shields.io/badge/license-Apache--2.0-8fb5d8)](#license)
+[![Platforms](https://img.shields.io/badge/platform-linux%2Famd64%20%7C%20arm64-informational)](https://hub.docker.com/r/mancube/eggrd)
 
 **[Documentation](https://eggrd.dev/docs/index.html)** ·
 [Configuration reference](https://eggrd.dev/docs/config.html) ·
@@ -29,6 +33,15 @@ It is the missing front door for apps that were generated (vibe-coded) without o
 the request path (auth, rate-limit, validation) and the response path (CSP/HSTS/cookie
 hardening) in a single static binary.
 
+**Status: released.** The current release is **0.7.3**. Each tagged release publishes:
+- the multi-arch image `mancube/eggrd` (`linux/amd64`, `linux/arm64`), tagged `X.Y.Z`, `X.Y` and
+  `latest`;
+- the `eggrd` crate on [crates.io](https://crates.io/crates/eggrd), with its `edgeguard-ner`
+  companion crate.
+
+What the [changelog](CHANGELOG.md) lists under *Unreleased* is not in any published image or
+crate yet.
+
 > The crate is **`eggrd`**; the binary it installs is **`edgeguard`**, an earlier working title
 > kept so existing deployments keep working. Both names appear below and mean the same thing.
 
@@ -36,6 +49,23 @@ hardening) in a single static binary.
 cargo install eggrd && edgeguard init && edgeguard doctor
 # or
 docker run -p 8080:8080 mancube/eggrd:0.7.3
+```
+
+From 0.8.0, not yet released, each release will also carry static Linux binaries (x86_64 and
+aarch64, musl): the same file the image ships, each with a `.sha256` and a Sigstore bundle signed
+by the release workflow.
+
+```bash
+v=0.8.0 t=x86_64-unknown-linux-musl   # or aarch64-unknown-linux-musl
+f=eggrd-$v-$t.tar.gz
+for x in "$f" "$f.sha256" "$f.sigstore.json"; do
+  curl -fsSLO "https://github.com/lucheeseng827/eggrd/releases/download/v$v/$x"
+done
+sha256sum -c "$f.sha256"
+cosign verify-blob --bundle "$f.sigstore.json" "$f" \
+  --certificate-identity "https://github.com/lucheeseng827/eggrd/.github/workflows/release.yml@refs/tags/v$v" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+tar -xzf "$f" && "./eggrd-$v-$t/edgeguard" --version
 ```
 
 ## Status
@@ -55,7 +85,7 @@ section used to overstate it.
 | Certificate rotation | **proven** | A live TLS listener swapped certificates under concurrent traffic with zero failed requests, and new handshakes presented the new certificate. The file watcher picked up an atomic replace and a Kubernetes-style `..data` symlink flip; a certificate written without its key was refused while the old pair kept serving. The binary, started on an expired self-signed certificate, renewed it at boot with the same key. |
 | ACME renewal | **proven against Pebble** | Issued against Pebble, then renewed while the redirect listener held `:80` and answered the challenge from the shared token map; the live listener swapped to the renewed certificate with no restart. Runs in CI on every change (`scripts/acme-pebble-test.sh`), which fails if a test skipped instead of running. Not yet run against Let's Encrypt itself. |
 | ACME issuance | **proven, and it was broken** | Not "untested and probably fine" — a two-year-old client could no longer read the CA's replies. Found by running it, fixed, and it now issues in about five seconds against Let's Encrypt staging. |
-| WASM edge worker | **runs, not deployed** | Builds a deployable bundle and serves requests on **workerd**, the runtime Cloudflare runs in production: 401 unauthenticated, 200 from the origin with all six hardening headers. CI rebuilds and re-checks it on every change to `worker/`. It has *not* been deployed to a Cloudflare account, so routes, custom domains and secret bindings remain untested. |
+| WASM edge worker | **deployed and run** | CI builds the bundle and runs it on **workerd** on every change to `worker/`. It was also deployed to a real Cloudflare account on 2026-11-14 (Free plan) behind both a custom domain and a zone route, with the credentials as Worker secrets: 401 without or with wrong credentials, 200 from the origin with all six hardening headers, `X-Powered-By` stripped and the origin's cookie hardened, POST bodies and the query passed through; then API-key mode from a secret, also as a Bearer token. Not load-tested against the plan's quotas. |
 
 The [revision block on the site](https://eggrd.dev/#revisions) carries the same list with the
 evidence attached. A row goes green there only after something has been run; nothing is marked
@@ -166,7 +196,7 @@ EdgeGuard is a focused security front door, not a platform. It does **not** repl
     `X-API-Key`);
   - **JWT** (HS/RS/ES/PS/EdDSA) with a static key or a fetched, cached **JWKS** (keys
     selected by `kid`; the configured algorithm is pinned to block `alg` substitution).
-- **Rate limiting** (GCRA), returns `429`: a global **per-IP** limit, optional **per-route**
+- **Rate limiting** (GCRA), returns `429` with a `Retry-After` saying when the limit admits again: a global **per-IP** limit, optional **per-route**
   overrides (longest-prefix match), and an optional **per-key** limit keyed by the authenticated
   principal — backed by the in-process `governor` limiter or, for multi-replica deployments, a
   shared **Redis** store so N instances enforce one global limit.
@@ -186,8 +216,8 @@ EdgeGuard is a focused security front door, not a platform. It does **not** repl
   auth — preflights carry no credentials) and decorate responses with the matching
   `Access-Control-*` headers, so a separate-origin frontend can call the app. A credentialed
   wildcard is rejected at startup.
-- **TLS termination** via `rustls`, with optional **ACME / Let's Encrypt** (HTTP-01)
-  automatic certificates.
+- **TLS termination** via `rustls`, HTTP/2 and HTTP/1.1 (negotiated by ALPN; `tls.http2 = false`
+  for HTTP/1.1 only), with optional **ACME / Let's Encrypt** (HTTP-01) automatic certificates.
 - **Prometheus metrics** at `/__edgeguard/metrics` (request rate by outcome, rate-limit
   hits, WAF hits, DLP findings by category + blocks, latency histogram, CSP reports).
 - **Public/private split** (optional): serve the internal `/__edgeguard/*` ops endpoints
@@ -243,11 +273,13 @@ EdgeGuard is a focused security front door, not a platform. It does **not** repl
   allowance is not one box's to spend. A control plane that cannot be reached falls back to the
   local ledger rather than blocking renewals.
 - **Distributed request tracing** (`[tracing]`, off by default): one OpenTelemetry **SERVER** span
-  per proxied request, batched to any OTLP/HTTP `/v1/traces` receiver. Current stable HTTP semantic
-  conventions, W3C trace context in **and out** — an inbound `traceparent` makes the edge's span a
-  child of the caller's, and the edge rewrites it so the upstream app's spans nest under the edge's
-  rather than starting a disconnected trace. Deterministic per-trace sampling, so a trace is wholly
-  recorded or wholly not.
+  per proxied request, and a **CLIENT** span for each upstream attempt, batched to any OTLP/HTTP
+  `/v1/traces` receiver. Current stable HTTP semantic conventions, W3C trace context in **and out**
+  — an inbound `traceparent` makes the edge's span a child of the caller's, and the edge rewrites it
+  per attempt so the upstream app's spans nest under the attempt that reached it rather than
+  starting a disconnected trace; the caller's `tracestate` goes on with it. The caller's sampled
+  flag decides whether the edge records its trace, and a deterministic per-trace rate decides for
+  the traces the edge starts, so a trace is wholly recorded or wholly not.
 
   No OpenTelemetry SDK and no protobuf: the OTLP-JSON is built by hand and posted with the client
   the crate already has, so it stays one static binary. The query string in `url.query` is redacted
@@ -419,6 +451,30 @@ curl -u admin:your-password http://localhost:8080/
 That's the whole loop: **`init` → `--hash` → `doctor` → run**. Editing `edgeguard.toml` while
 EdgeGuard is running hot-reloads the policy in place (see [Configuration](#configuration)).
 
+### 5. Check it from outside — `edgeguard check`
+
+`doctor` reads the config; `check` looks at what the running site actually serves, as a visitor
+sees it. It works on any URL, behind eggrd or not, so it is also the first thing to run on a site
+you have not put eggrd in front of yet.
+
+```bash
+$ edgeguard check https://app.example.com
+  grade    A (100/100)
+  ✓ EG-EXT-001  HTTPS answers
+  ✓ EG-EXT-002  The certificate is publicly trusted and names this host
+  ...
+```
+
+Each result has a stable ID (`EG-EXT-NNN`) and names the
+[hardening item](docs/security/HARDENING-CHECKLIST.md) that fixes it. It is passive: the requests
+one browser visit makes and nothing more, no path guessing, no payloads, and cookie values never
+reach the report. `--json` prints a report a pipeline can read, and the exit code is `1` when a
+failure reaches `--fail-on` (default `high`), so it can gate a deploy:
+
+```yaml
+- run: edgeguard check https://staging.example.com --fail-on medium
+```
+
 ## Project layout
 
 ```text
@@ -475,14 +531,16 @@ sections. Environment overrides:
 | `EDGEGUARD_CONFIG` | config path (alternative to `--config`) | — |
 | `EDGEGUARD_JWT_SECRET` | HS* JWT secret (overrides `auth.jwt.secret`) | — |
 | `EDGEGUARD_API_KEYS` | API keys, comma-separated (overrides `auth.api_keys`) | — |
+| `EDGEGUARD_NAMED_API_KEYS` | named API keys, `name=key` comma-separated, each known as `apikey:<name>` (overrides `auth.api_keys`, with `EDGEGUARD_API_KEYS`) | — |
 | `EDGEGUARD_REDIS_URL` | shared-store limiter URL (overrides `ratelimit.redis_url`) | — |
 | `EDGEGUARD_CP_URL` | managed-mode control-plane URL (overrides `control_plane.url`) | — |
 | `EDGEGUARD_CP_EDGE_TOKEN` | managed-mode per-tenant edge token (overrides `control_plane.edge_token`) | — |
+| `EDGEGUARD_OPS_TOKEN` | bearer token for `/__edgeguard/metrics`, `/tls`, `/upstreams` (overrides `server.ops_token`) | — |
 | `RUST_LOG` | log filter, e.g. `info`, `edgeguard=debug` | `info` |
 
 **Secrets from files (`*_FILE`).** Every secret env var above also accepts a `*_FILE` variant
-(`EDGEGUARD_JWT_SECRET_FILE`, `EDGEGUARD_API_KEYS_FILE`, `EDGEGUARD_REDIS_URL_FILE`,
-`EDGEGUARD_CP_EDGE_TOKEN_FILE`) pointing at a file whose contents are the value — the convention
+(`EDGEGUARD_JWT_SECRET_FILE`, `EDGEGUARD_API_KEYS_FILE`, `EDGEGUARD_NAMED_API_KEYS_FILE`, `EDGEGUARD_REDIS_URL_FILE`,
+`EDGEGUARD_CP_EDGE_TOKEN_FILE`, `EDGEGUARD_OPS_TOKEN_FILE`) pointing at a file whose contents are the value — the convention
 Docker / Kubernetes secret mounts and systemd `LoadCredential` use, so the secret never lands in
 the config file or a `ps`-visible environment. The direct variable wins when both are set; a
 `*_FILE` that can't be read is a hard startup error (a misconfigured mount fails loudly rather
@@ -529,6 +587,11 @@ front of your app):
   `CAP_NET_BIND_SERVICE`, loads secrets via `LoadCredential` + `*_FILE`), or use
   [`examples/docker-compose.yml`](./examples/docker-compose.yml) with EdgeGuard as the front
   container and the app only reachable through it.
+- **Kubernetes** — the Helm chart in [`deploy/helm/eggrd`](deploy/helm/eggrd/README.md) (from
+  0.8), or the kustomize setups in [`deploy/reference/`](deploy/reference/README.md).
+- **An app that takes no inbound connections** (experimental, 0.8) — run
+  `edgeguard connect` next to it: it dials out to the edge over mTLS, and the edge serves the app
+  through that connection as `connector://<name>`. See [docs/CONNECT.md](docs/CONNECT.md).
 
 The hands-on runbook — upgrade/rollback, what state to back up, monitoring/alerting, and
 symptom-first troubleshooting for every status code EdgeGuard can generate — is
@@ -803,8 +866,12 @@ replaced early. Its window can only bring renewal forward, never push it past tw
 publishing a `_acme-challenge` TXT record instead of answering on port 80, which is the only way to
 get a wildcard (`*.example.com`) and works for hosts the CA cannot reach. Records are published
 through `[tls.acme.dns]` (**Cloudflare**: a zone id and an API token scoped to `Zone.DNS:Edit` on
-that zone, read from `$CLOUDFLARE_API_TOKEN` and never from the config file), and removed after the
-order whatever its outcome. `propagation_secs` (default 30) is the wait before the CA looks.
+that zone, read from `$CLOUDFLARE_API_TOKEN` and never from the config file; **Route 53**: a hosted
+zone ID and AWS credentials from the `AWS_*` keys, an EKS service account's role (IRSA), or EKS
+Pod Identity and ECS task roles, allowed `route53:ChangeResourceRecordSets` and
+`route53:ListResourceRecordSets` on the zone and `route53:GetChange`), and removed after the
+order whatever its outcome. `propagation_secs` (default 30) is the wait before the CA looks; with
+Route 53 it comes after Route 53 reports the record `INSYNC`.
 Renewal uses the same challenge. `edgeguard doctor` reports a wildcard over HTTP-01, a missing
 provider or zone, and an unset token variable before any order is sent.
 
@@ -1018,6 +1085,7 @@ detect_secrets = true              # AWS keys, provider sk-/pk- keys, PRIVATE KE
 detect_ssn = true                  # US SSN (NNN-NN-NNNN)
 detect_phone = false               # opt-in (false-positives on ordinary numeric runs)
 detect_iban = false                # opt-in
+national_ids = ["my_mykad", "sg_nric", "id_nik"]   # Malaysia, Singapore, Indonesia ID numbers (opt-in)
 detect_high_entropy = false        # catch-all entropy sweep (opt-in)
 gazetteer_terms = ["Project Apollo", "Acme Corp"]   # dictionary deny-list (Aho-Corasick, case-insensitive)
 # custom_patterns = ["INTERNAL-\\d{4}"]             # extra ReDoS-safe regexes → `custom` category
@@ -1029,6 +1097,10 @@ gazetteer_terms = ["Project Apollo", "Acme Corp"]   # dictionary deny-list (Aho-
 # tokenizer_path = "/models/tokenizer.json"
 # labels = ["O", "B-PER", "I-PER", "B-LOC", "I-LOC", "B-ORG", "I-ORG"]
 # threshold = 0.5
+# max_seq_len = 256        # window size; longer text is read in overlapping windows
+# max_windows = 8          # past it, the last windows are read (counted as truncated)
+# timeout_ms = 1000        # off the request threads, at most max_concurrent at once
+# on_unavailable = "skip"  # or "block": fail closed when the model does not finish
 ```
 
 - **Three deterministic families, fastest-first.** Linear-time `regex` **signatures** (emails, cards,
@@ -1067,9 +1139,10 @@ DLP is **gateway L3** — it runs on the proxy hot path inside `proxy.rs`, at tw
   falling back to buffering so it can still fail closed).
 
 The engine itself (`DlpEngine` in `src/dlp.rs`) is pure — no I/O on the deterministic path — so the
-same `scan` / `redact` calls serve both directions. Two entry points exist: **`scan`** (buffered;
-runs every detector family including ML NER when built) and **`scan_stream`** (streaming;
-deterministic families only — NER never runs on partial mid-token frames). Both return findings
+same `scan` / `redact` calls serve both directions. The proxy uses two entry points:
+**`scan_buffered`** (buffered bodies; the deterministic families inline, then ML NER when built, on
+the blocking pool within `timeout_ms`) and **`scan_stream`** (streaming; deterministic families
+only — NER never runs on partial mid-token frames). Both return findings
 **sorted by offset with overlaps merged** by `merge_findings`, which keeps the higher-confidence
 finding's `category` and `score` as a unit. The optional NER family lives in the sibling
 `edgeguard-ner` crate and is composed in behind `#[cfg(feature = "ner")]`.
@@ -1084,16 +1157,19 @@ sequenceDiagram
     participant Det as Detector families
     participant NER as NerEngine (edgeguard-ner)
 
-    Proxy->>Engine: scan(text)
+    Proxy->>Engine: scan_buffered(text)
     Engine->>Det: regex signatures · Luhn · Aho-Corasick gazetteer · entropy
     Det-->>Engine: raw findings (+ per-finding score)
     opt built with --features ner
-        Engine->>NER: scan(text)
-        NER-->>Engine: person / address / org spans
+        Engine->>Engine: JSON body → its string values, joined
+        Engine->>NER: try_scan(text) on the blocking pool, windowed, within timeout_ms
+        NER-->>Engine: person / address / org spans, mapped back to body offsets
     end
     Engine->>Engine: merge_findings() — sort, overlap-merge, strongest category+score
-    Engine-->>Proxy: Vec<Finding>
-    alt mode = block
+    Engine-->>Proxy: BufferedScan { findings, ner, ner_unavailable_blocks }
+    alt NER did not finish and on_unavailable = "block" (whatever mode is)
+        Proxy->>Proxy: 403 — drop prompt / withhold response, record_dlp_blocked()
+    else mode = block
         Proxy->>Proxy: 403 — drop prompt / withhold response, record_dlp_blocked()
     else mode = redact
         Proxy->>Engine: redact(text, findings) → render_redaction() per span
@@ -1136,9 +1212,9 @@ increments `edgeguard_llm_dlp_blocked_total`.
 ### Optional ML NER (`--features ner`)
 
 The deterministic path can't catch free-form **names, addresses, and organizations**. Build with the
-`ner` feature to add a small **ONNX token-classification NER model** (DeBERTa / BERT-NER class; a
-GLiNER export works too) run through the **pure-Rust [`tract`](https://github.com/sonos/tract)**
-engine — **no `libonnxruntime`, no Python, no C++**, so the air-gap / static story holds:
+`ner` feature to add a small **ONNX token-classification (BIO) NER model** (DeBERTa / BERT / XLM-R
+NER class; span-based GLiNER exports are not supported) run through the **pure-Rust
+[`tract`](https://github.com/sonos/tract)** engine — **no `libonnxruntime`, no Python, no C++**, so the air-gap / static story holds:
 
 ```bash
 cargo build -p eggrd --release --features ner
@@ -1146,7 +1222,11 @@ cargo build -p eggrd --release --features ner
 
 The model + `tokenizer.json` are loaded from the paths in `[llm.dlp.ner]`; spans below `threshold`
 are dropped, and the NER engine **degrades to the deterministic path** on any model fault (it never
-fails a request). The default build pulls **none** of the ONNX dependency graph — `--features ner`
+fails a request, unless `on_unavailable = "block"` asks it to). A JSON body is read as its string
+values, so the model reads the messages rather than keys and punctuation; text longer than
+`max_seq_len` tokens is read in overlapping windows, up to `max_windows`. The model runs on the
+blocking pool, at most `max_concurrent` at once and within `timeout_ms`, never on a request
+thread; `edgeguard_llm_dlp_ner_*` metrics count its runs, time, windows and truncated scans. The default build pulls **none** of the ONNX dependency graph — `--features ner`
 is the only way to opt into it, so the standard `cargo install eggrd` and the distroless image stay
 byte-for-byte the lean proxy. The NER layer lives in the sibling `edgeguard-ner` crate.
 
@@ -1485,7 +1565,15 @@ When `admin_port` is set, EdgeGuard binds a second, plain-HTTP listener serving
 serves only the proxy plus the browser-facing CSP report sink, and any other `/__edgeguard/*`
 request to the public port returns `404` (never forwarded upstream). **Point your platform's
 health check at the admin port** when you enable this, and keep the admin listener on a trusted
-network (loopback, a private subnet, or a service-mesh interface) — it is plain HTTP with no auth.
+network (loopback, a private subnet, or a service-mesh interface) — it is plain HTTP, with no auth
+unless `server.ops_token` is set (then its metrics, `/tls` and `/upstreams` want the bearer token
+too, so give the scraper it; health and readiness stay open).
+
+Where a second port is not an option, require a token instead: with `server.ops_token` (from
+`EDGEGUARD_OPS_TOKEN`) set, `/__edgeguard/metrics`, `/tls` and `/upstreams` answer `401` without
+`Authorization: Bearer <token>`, while health, readiness and the CSP sink stay open. With neither,
+an edge that authenticates its callers says so at startup and in `doctor`, since its metrics name
+them.
 
 ## Static & edge hosts
 
@@ -1512,10 +1600,9 @@ edge, use the worker.
 response-hardening **and** edge-auth subset (HTTP Basic / static API key). It authenticates the
 request, forwards to your origin, and hardens the response — the same security-header set and
 cookie hardening as the proxy. Build and deploy with `worker-build` + `wrangler`; configure the
-origin, auth, and hardening via `wrangler.toml` vars / secrets. It has been **run on workerd**,
-the runtime Cloudflare uses in production — 401 unauthenticated, 401 on a wrong password, 200 from
-the origin with all six hardening headers — but has not been deployed to a Cloudflare account, so
-routes, custom domains and secret bindings are still untested. Rate limiting and JWT are out of
+origin, auth, and hardening via `wrangler.toml` vars / secrets. It has been **deployed** to a real Cloudflare account on 2026-11-14 (Free plan) behind both a custom domain and a zone route, with the credentials as Worker secrets:
+401 unauthenticated, 401 on a wrong password, 200 from the origin with all six hardening headers,
+and API-key mode from a secret. CI also runs it on workerd on every change. Rate limiting and JWT are out of
 scope for the edge subset.
 
 ## Managed mode (optional)
@@ -1532,7 +1619,8 @@ report to — a central **control plane**:
   keeps the pushed policy on top.
 - **Last-known-good policy** (`cache_path`). Each applied policy is also written to disk (`0600`),
   and read back at startup, so an edge restarted while the control plane is unreachable comes up
-  on the policy it last had rather than on its local file. `boot_without_policy = "refuse"`
+  on the policy it last had rather than on its local file. Usage the control plane has not
+  accepted is kept beside it and reported by the next run. `boot_without_policy = "refuse"`
   answers `503` instead until a policy is available, for edges that must never serve on local
   config.
 - **Private CA, client certificate, egress proxy** (`ca_path`, `client_cert_path`/`client_key_path`,

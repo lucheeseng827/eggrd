@@ -1,0 +1,32 @@
+# eggrd 0.8 egress client matrix, the chained pass (I4): edgeguard.toml's list, decided here,
+# then everything it allows sent on through Squid (squid.conf) as `egress.parent`, as eggrd goes
+# in front of an estate's existing proxy. This eggrd is on "workloads" and "parent" only: it has
+# no route to the origins but through Squid, and matrix.sh checks that Squid's access log names
+# listed.example alone (eggrd refused the rest before Squid heard of them).
+
+[server]
+port = 8080
+upstream = "http://127.0.0.1:3128"
+admin_port = 9090
+admin_addr = "127.0.0.1"
+allowed_hosts = ["edge-chained.example.test"]
+drain_delay = "1s"
+drain_timeout = "10s"
+
+[egress]
+enabled = true
+listen = "0.0.0.0:3128"
+sources = ["10.233.30.0/24"]
+parent = "http://10.233.32.10:3128"
+connect_timeout = "5s"
+idle_timeout = "1m"
+max_tunnel_life = "1h"
+max_tunnels = 256
+# Off: this eggrd has no DNS for the origins' names; they are Squid's to resolve, on its own
+# network, as where eggrd goes in front of an estate's proxy that holds the DNS. With a parent
+# and without public_only eggrd resolves nothing and sends Squid the name; in an estate the
+# parent's resolver and policy are then what keep it off internal addresses (CONFIG.md's
+# `parent`). This Squid allows them, as the origins are private (squid.conf). The list is still
+# eggrd's.
+public_only = false
+allow = [{ host = "listed.example", ports = [443, 80] }]

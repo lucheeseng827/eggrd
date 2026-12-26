@@ -13,6 +13,7 @@
 #   bash scripts/acme-pebble-test.sh     # needs docker; see the acme-pebble job
 #   bash scripts/redis-live-test.sh      # needs docker or EDGEGUARD_TEST_REDIS_URL
 #   bash scripts/worker-check.sh         # needs node; builds worker/ and runs it on workerd
+#   bash scripts/helm-chart-check.sh     # needs helm and go; the chart in deploy/helm/eggrd
 name: CI
 
 on:
@@ -43,12 +44,12 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: Test
         run: cargo test --all-targets
-      # ring must stay the ONLY linked crypto provider. A second one puts the aws-lc-sys C build
-      # back on the critical path and makes `rustls::ClientConfig::builder()` panic in any crate
-      # that resolves its provider from crate features (the `rediss://` limiter path). Neither
-      # shows up as a test failure, and this crate ships without a lock of its own, so the cut
-      # resolves fresh every time.
-      - name: Crypto provider (no aws-lc in the graph)
+      # aws-lc-rs must stay the ONLY linked crypto provider (ring has no ML-KEM, which the
+      # post-quantum key exchange needs). A second one makes `rustls::ClientConfig::builder()`
+      # panic in any crate that resolves its provider from crate features (the `rediss://` limiter
+      # path), and ring back in is a second C build for nothing. Neither shows up as a test
+      # failure, and this crate ships without a lock of its own, so the cut resolves fresh.
+      - name: Crypto provider (aws-lc-rs only, no ring)
         shell: bash
         run: bash scripts/check-crypto-provider.sh
       - name: Build (release)
@@ -106,3 +107,24 @@ jobs:
           node-version: 22
       - name: Build the bundle and run it on workerd
         run: bash scripts/worker-check.sh
+
+  # The Helm chart (deploy/helm/eggrd): helm lint, a render matrix with its refusals, every
+  # document through kubeconform, and every rendered edgeguard.toml through this tree's
+  # `edgeguard doctor`.
+  helm:
+    name: helm chart
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.16.3
+      - name: Lint, render and check the chart
+        run: |
+          python3 -c 'import yaml' 2>/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q python3-yaml; }
+          bash scripts/helm-chart-check.sh

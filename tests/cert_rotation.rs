@@ -49,7 +49,7 @@ async fn serve(store: Arc<CertStore>) -> (SocketAddr, watch::Sender<bool>) {
 /// A client that opens a new connection (so a new handshake) for every request and reports the
 /// leaf certificate the server presented.
 fn new_client() -> reqwest::Client {
-    reqwest::Client::builder()
+    edgeguard::tls::reqwest_builder()
         .danger_accept_invalid_certs(true)
         .tls_info(true)
         .pool_max_idle_per_host(0)
@@ -346,7 +346,7 @@ async fn sni_serves_each_hostname_its_own_certificate_and_swaps_them_independent
 
     // A fresh client per request (full handshake), sending `host` as SNI.
     let leaf_for = |host: &'static str| async move {
-        let client = reqwest::Client::builder()
+        let client = edgeguard::tls::reqwest_builder()
             .danger_accept_invalid_certs(true)
             .tls_info(true)
             .pool_max_idle_per_host(0)

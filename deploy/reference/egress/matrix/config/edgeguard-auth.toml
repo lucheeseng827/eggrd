@@ -1,0 +1,35 @@
+# eggrd 0.8 egress client matrix, the credentials pass (I3): edgeguard.toml's list behind
+# `auth = "basic"`. curl, git and pip give the credentials in the proxy URL, Chromium in
+# Playwright's proxy settings (it takes none from --proxy-server's URL); each is also run
+# without them and with a wrong password, and gets 407 with `Proxy-Authenticate: Basic
+# realm="eggrd"`. The credentials cross the clients' network in the clear: `doctor` says so,
+# which is what it should say.
+
+[server]
+port = 8080
+upstream = "http://127.0.0.1:3128"
+admin_port = 9090
+admin_addr = "127.0.0.1"
+allowed_hosts = ["edge-auth.example.test"]
+drain_delay = "1s"
+drain_timeout = "10s"
+
+[egress]
+enabled = true
+listen = "0.0.0.0:3128"
+sources = ["10.233.30.0/24"]
+auth = "basic"
+connect_timeout = "5s"
+idle_timeout = "1m"
+max_tunnel_life = "1h"
+max_tunnels = 256
+public_only = true
+allow = [
+  { host = "listed.example", ports = [443, 80] },
+  { cidr = "10.233.31.10/32", ports = [443, 80] },
+]
+
+# The one user, `matrix`, password `matrix-secret` (TEST ONLY: it is in this file and in
+# matrix.sh). An argon2id hash, as a real config would hold it.
+[auth]
+users = { matrix = "$argon2id$v=19$m=19456,t=2,p=1$ivI4s2ZYwKyqVz3+8Zf48w$oGJYrgufPnnR8RnCnknazuhgvDbvsjXAk2RDefE5Jus" }

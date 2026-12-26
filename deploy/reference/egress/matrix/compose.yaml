@@ -1,0 +1,249 @@
+# eggrd 0.8 egress client matrix (I2): real clients, each in its own container, through eggrd's
+# [egress] listener. Each must reach the listed origin and be refused, fast, on the unlisted one.
+# ./matrix.sh builds what it needs, runs every client, prints the table and takes it all down.
+#
+# Everything is local: three internal networks and no route off the machine. "workloads" holds
+# the clients and the eggrds; "origins" holds the eggrds that dial out themselves, Squid and the
+# two origins; "parent" holds edge-chained and Squid. A client is on "workloads" only, so it has
+# no route to an origin except through an eggrd, as in ../compose.yaml.
+#
+# Three eggrds, one per pass of matrix.sh: edge (config/edgeguard.toml), edge-auth (the same list
+# behind `auth = "basic"`, I3) and edge-chained (the same list with Squid as `egress.parent`,
+# I4). compose.ipv6.yaml adds a fourth, edge-v6, for the IPv6 pass (IPV6=1).
+#
+# Services by profile:
+#   (none)   edge, edge-auth, edge-chained, squid, listed, unlisted: up for the whole run
+#   setup    pki, gitrepo, packages: one-shot, fill the "fixtures" volume (a fresh CA every run)
+#   clients  one per client; matrix.sh runs each with `compose run --rm`
+#
+# eggrd 0.8 is not released yet: EGGRD_IMAGE names an image built from this tree. Images are
+# pinned by tag (Squid's also by digest); the three built ones (images/) pin their base and the
+# package they add.
+# Unlike ../compose.yaml, no memory, CPU or PID limits: this is a test bench, and rootless
+# Podman without cgroup controllers delegated refuses them.
+name: ${COMPOSE_PROJECT_NAME:-eggrd-egress-matrix}
+
+x-hardened: &hardened
+  read_only: true
+  cap_drop: ["ALL"]
+  security_opt: ["no-new-privileges:true"]
+
+# A client: on "workloads" only, unprivileged, its scripts and the fixtures read-only, a /tmp to
+# work in. Each has an address of its own (below the pool's .128/25), so matrix.sh ties each
+# access record to the client that made it.
+x-client: &client
+  <<: *hardened
+  user: "65532:65532"
+  tmpfs: ["/tmp:size=512m"]
+  profiles: [clients]
+  volumes: ["fixtures:/fixtures:ro", "./clients:/clients:ro"]
+
+# A one-shot fixture maker: no network at all.
+x-setup: &setup
+  profiles: [setup]
+  network_mode: none
+  tmpfs: ["/tmp:size=16m"]
+  volumes: ["fixtures:/fixtures", "./setup:/setup:ro"]
+
+services:
+  edge:
+    <<: *hardened
+    image: ${EGGRD_IMAGE:-eggrd:dev}
+    command: ["--config", "/etc/edgeguard/edgeguard.toml"]
+    user: "65532:65532"
+    tmpfs: ["/tmp:size=16m"]
+    environment: { RUST_LOG: info }
+    volumes: ["./config:/etc/edgeguard:ro"]
+    networks:
+      workloads: { ipv4_address: 10.233.30.2 }
+      origins: { ipv4_address: 10.233.31.2 }
+
+  # The origin every client must reach (origin/server.py: HTTPS on 443, HTTP on 80).
+  listed:
+    <<: *hardened
+    image: docker.io/library/python:3.12.8-alpine3.21
+    command: ["python", "/origin/server.py"]
+    # Root in the container for port 443, with no capability but that one.
+    cap_add: ["NET_BIND_SERVICE"]
+    environment: { ORIGIN_NAME: listed, PYTHONDONTWRITEBYTECODE: "1" }
+    volumes: ["fixtures:/fixtures:ro", "./origin:/origin:ro"]
+    networks:
+      origins:
+        ipv4_address: 10.233.31.10
+        aliases: [listed.example]
+
+  # The same server under a name no list holds: eggrd refuses it before resolving it.
+  unlisted:
+    <<: *hardened
+    image: docker.io/library/python:3.12.8-alpine3.21
+    command: ["python", "/origin/server.py"]
+    cap_add: ["NET_BIND_SERVICE"]
+    environment: { ORIGIN_NAME: unlisted, PYTHONDONTWRITEBYTECODE: "1" }
+    volumes: ["fixtures:/fixtures:ro", "./origin:/origin:ro"]
+    networks:
+      origins:
+        ipv4_address: 10.233.31.11
+        aliases: [unlisted.example]
+
+  # --- the other passes' eggrds (matrix.sh's PASSES) ---
+  # edgeguard.toml's list behind `auth = "basic"` (I3): the user `matrix` and its password.
+  edge-auth:
+    <<: *hardened
+    image: ${EGGRD_IMAGE:-eggrd:dev}
+    command: ["--config", "/etc/edgeguard/edgeguard-auth.toml"]
+    user: "65532:65532"
+    tmpfs: ["/tmp:size=16m"]
+    environment: { RUST_LOG: info }
+    volumes: ["./config:/etc/edgeguard:ro"]
+    networks:
+      workloads: { ipv4_address: 10.233.30.3 }
+      origins: { ipv4_address: 10.233.31.3 }
+
+  # The same list with Squid as `egress.parent` (I4). On "workloads" and "parent" only: its one
+  # way to an origin is through Squid, which resolves the names.
+  edge-chained:
+    <<: *hardened
+    image: ${EGGRD_IMAGE:-eggrd:dev}
+    command: ["--config", "/etc/edgeguard/edgeguard-chained.toml"]
+    user: "65532:65532"
+    tmpfs: ["/tmp:size=16m"]
+    environment: { RUST_LOG: info }
+    volumes: ["./config:/etc/edgeguard:ro"]
+    networks:
+      workloads: { ipv4_address: 10.233.30.4 }
+      parent: { ipv4_address: 10.233.32.4 }
+
+  # edge-chained's parent: Squid 6.13 (`squid -v`; the tag's 6.6 is Ubuntu's track, whose
+  # package is updated under it), pinned to the image tests/egress_compat.rs recorded Squid's
+  # answers with (its amd64 manifest is that file's sha256:8fafd41d…). Started as its image
+  # starts it (root, then its own `proxy` user, uid 13), its log, spool and run directories in
+  # memory; matrix.sh reads the access log from here.
+  squid:
+    image: docker.io/ubuntu/squid:6.6-24.04_beta@sha256:6a097f68bae708cedbabd6188d68c7e2e7a38cedd05a176e1cc0ba29e3bbe029
+    entrypoint: ["squid", "-N", "-f", "/etc/squid/matrix.conf"]
+    volumes: ["./config/squid.conf:/etc/squid/matrix.conf:ro"]
+    tmpfs: ["/var/log/squid:uid=13,gid=13", "/var/spool/squid:uid=13,gid=13", "/run:uid=13,gid=13"]
+    networks:
+      parent: { ipv4_address: 10.233.32.10 }
+      origins: { ipv4_address: 10.233.31.4 }
+
+  # --- setup: a CA and the origins' certificate, a git repository, pip/npm/go packages ---
+  pki:
+    <<: *setup
+    image: docker.io/alpine/openssl:3.3.2
+    entrypoint: ["sh", "/setup/pki.sh"]
+  gitrepo:
+    <<: *setup
+    image: docker.io/alpine/git:v2.47.2
+    entrypoint: ["sh", "/setup/git.sh"]
+  packages:
+    <<: *setup
+    image: docker.io/library/python:3.12.8-alpine3.21
+    entrypoint: ["python", "/setup/packages.py"]
+
+  # --- clients: how each is pointed at the proxy and told to trust the CA is in its script ---
+  curl:
+    <<: *client
+    image: docker.io/curlimages/curl:8.11.1
+    entrypoint: ["sh", "/clients/curl.sh"]
+    networks: { workloads: { ipv4_address: 10.233.30.11 } }
+    environment:
+      CLIENT: curl
+      HTTPS_PROXY: http://edge:3128
+      http_proxy: http://edge:3128
+      NO_PROXY: ""
+      CURL_CA_BUNDLE: /fixtures/pki/ca.pem
+
+  git:
+    <<: *client
+    image: docker.io/alpine/git:v2.47.2
+    entrypoint: ["sh", "/clients/git.sh"]
+    networks: { workloads: { ipv4_address: 10.233.30.12 } }
+    environment: { CLIENT: git }
+
+  pip:
+    <<: *client
+    image: docker.io/library/python:3.12.8-alpine3.21
+    entrypoint: ["sh", "/clients/pip.sh"]
+    networks: { workloads: { ipv4_address: 10.233.30.13 } }
+    environment: { CLIENT: pip }
+
+  npm:
+    <<: *client
+    image: docker.io/library/node:22.12.0-alpine3.21
+    entrypoint: ["sh", "/clients/npm.sh"]
+    networks: { workloads: { ipv4_address: 10.233.30.14 } }
+    environment: { CLIENT: npm }
+
+  go:
+    <<: *client
+    image: docker.io/library/golang:1.23.4-alpine3.21
+    entrypoint: ["sh", "/clients/go.sh"]
+    networks: { workloads: { ipv4_address: 10.233.30.15 } }
+    environment:
+      CLIENT: go
+      HTTPS_PROXY: http://edge:3128
+      NO_PROXY: ""
+      SSL_CERT_FILE: /fixtures/pki/ca.pem
+      GOSUMDB: "off"
+      GOTOOLCHAIN: local
+      GOTELEMETRY: "off"
+      GOFLAGS: -modcacherw
+      GOPATH: /tmp/go
+      GOMODCACHE: /tmp/gomod
+      GOCACHE: /tmp/gocache
+      HOME: /tmp
+
+  java:
+    <<: *client
+    image: docker.io/library/eclipse-temurin:21.0.5_11-jdk-alpine
+    entrypoint: ["sh", "/clients/java.sh"]
+    networks: { workloads: { ipv4_address: 10.233.30.16 } }
+    environment: { CLIENT: java, HOME: /tmp }
+
+  requests:
+    <<: *client
+    image: eggrd-matrix-requests:local
+    pull_policy: never
+    entrypoint: ["sh", "/clients/requests.sh"]
+    networks: { workloads: { ipv4_address: 10.233.30.17 } }
+    environment:
+      CLIENT: requests
+      HTTPS_PROXY: http://edge:3128
+      NO_PROXY: ""
+      REQUESTS_CA_BUNDLE: /fixtures/pki/ca.pem
+
+  undici:
+    <<: *client
+    image: eggrd-matrix-undici:local
+    pull_policy: never
+    entrypoint: ["sh", "/clients/undici.sh"]
+    networks: { workloads: { ipv4_address: 10.233.30.18 } }
+    environment:
+      CLIENT: undici
+      HTTPS_PROXY: http://edge:3128
+      NODE_EXTRA_CA_CERTS: /fixtures/pki/ca.pem
+
+  chromium:
+    <<: *client
+    image: eggrd-matrix-playwright:local
+    pull_policy: never
+    entrypoint: ["sh", "/clients/chromium.sh"]
+    networks: { workloads: { ipv4_address: 10.233.30.19 } }
+    shm_size: 256m
+    environment: { CLIENT: chromium, HOME: /tmp }
+
+volumes:
+  fixtures: {}
+
+networks:
+  workloads:
+    internal: true
+    ipam: { config: [{ subnet: 10.233.30.0/24, ip_range: 10.233.30.128/25 }] }
+  origins:
+    internal: true
+    ipam: { config: [{ subnet: 10.233.31.0/24, ip_range: 10.233.31.128/25 }] }
+  # edge-chained and its parent, Squid.
+  parent:
+    internal: true
+    ipam: { config: [{ subnet: 10.233.32.0/24, ip_range: 10.233.32.128/25 }] }

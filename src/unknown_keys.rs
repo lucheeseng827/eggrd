@@ -643,6 +643,19 @@ mod tests {
     }
 
     #[test]
+    fn named_and_bare_api_keys_are_read_again_with_nothing_unknown() {
+        // A key entry is a string or a `{ name, key }` table: the check reads both.
+        let raw = "[auth]\nmode = \"apikey\"\nmdoe = \"x\"\n\
+                   api_keys = [\"k-1\", { name = \"ci\", key = \"k-2\" }]\n";
+        assert_eq!(
+            check(raw).map(|k| k.iter().map(ToString::to_string).collect::<Vec<_>>()),
+            Some(vec![
+                "unknown key auth.mdoe (did you mean auth.mode?)".to_string()
+            ])
+        );
+    }
+
+    #[test]
     fn a_misspelt_key_is_reported_with_the_key_it_is_closest_to() {
         assert_eq!(
             keys("[auth]\nmdoe = \"jwt\"\n"),

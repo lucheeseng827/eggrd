@@ -74,7 +74,7 @@ async fn proxy(cfg: Config) -> (SocketAddr, Arc<edgeguard::metrics::Metrics>) {
 }
 
 async fn get(addr: SocketAddr, values: &[String]) -> (u16, String) {
-    let mut req = reqwest::Client::new().get(format!("http://{addr}/orders"));
+    let mut req = edgeguard::tls::reqwest_client().get(format!("http://{addr}/orders"));
     for v in values {
         req = req.header(HEADER, v);
     }

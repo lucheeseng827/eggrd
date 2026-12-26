@@ -17,15 +17,20 @@ pub mod certstore;
 pub mod client_auth;
 pub mod client_cert_header;
 pub mod config;
+pub mod connect;
 pub mod cors;
 pub mod cp;
 pub mod csp_sink;
 pub mod dlp;
 pub mod doctor;
+pub mod egress;
+pub mod frontdoor;
 pub mod generate;
+pub mod hosts;
 pub mod keyvault;
 pub mod limiter;
 pub mod llm;
+pub mod llm_cache;
 pub mod logship;
 pub mod metrics;
 pub mod otlp_metrics;
@@ -35,6 +40,7 @@ pub mod policy;
 pub mod pool;
 pub mod proxy;
 pub mod proxy_protocol;
+pub mod pushed_crls;
 pub mod redact;
 pub mod reload;
 pub mod scaffold;
@@ -46,6 +52,7 @@ pub mod telemetry;
 pub mod tls;
 pub mod unknown_keys;
 pub mod upstream;
+pub mod usage_spool;
 pub mod waf;
 
 use std::num::NonZeroU32;
@@ -96,6 +103,7 @@ pub fn build_runtime(cfg: Arc<Config>) -> Result<Runtime> {
     // the reload that first turns on a client using it.
     crate::outbound::check_defaults(&cfg.outbound)?;
     let forwarders = crate::proxy::Forwarders::from_cfg(&cfg.server)?;
+    let allowed_hosts = crate::hosts::AllowedHosts::parse(&cfg.server.allowed_hosts)?;
     let rl = &cfg.ratelimit;
 
     // Pick the limiter backend. `local` keeps the in-process `governor` limiters below; a
@@ -173,8 +181,13 @@ pub fn build_runtime(cfg: Arc<Config>) -> Result<Runtime> {
         .context("validation.upstream_connect_timeout")?;
     parse_duration(&cfg.validation.upstream_pool_idle_timeout)
         .context("validation.upstream_pool_idle_timeout")?;
+    parse_duration(&cfg.validation.upstream_http2_keepalive)
+        .context("validation.upstream_http2_keepalive")?;
 
     let auth = AuthEngine::build(&cfg.auth)?;
+    // A `connector://` target names a connector `[connect]` provides, or nothing could serve it.
+    crate::connect::check_targets(&cfg)?;
+    crate::connect::Settings::from_cfg(&cfg.connect)?;
     // `[tls]` is edge-local and fixed for the process, but `auth.mode` can arrive in a pushed
     // policy: refuse one that authenticates by a client certificate this listener never asks for.
     let from_header = !cfg.trusted_client_cert_header.name.trim().is_empty();
@@ -194,6 +207,14 @@ pub fn build_runtime(cfg: Arc<Config>) -> Result<Runtime> {
          \"optional\" or \"required\": the names are read from the certificate the balancer \
          presents in its TLS handshake, and the listener asks for one only with client \
          authentication on"
+    );
+    // The same for the proxies' names: `X-Forwarded-For` believed by a certificate the listener
+    // never asks for would be believed from nobody, silently.
+    anyhow::ensure!(
+        cfg.server.trusted_forwarder_names.is_empty() || cfg.tls.client_auth.mode != "off",
+        "server.trusted_forwarder_names needs [tls.client_auth] mode = \"optional\" or \
+         \"required\": the names are read from the certificate the proxy presents in its TLS \
+         handshake, and the listener asks for one only with client authentication on"
     );
     // Compile the WAF here too, so a bad custom pattern fails fast at startup/reload rather
     // than per-request (and a broken hot-reload keeps the previous policy).
@@ -229,7 +250,17 @@ pub fn build_runtime(cfg: Arc<Config>) -> Result<Runtime> {
 
     Ok(Runtime {
         forwarders,
+        allowed_hosts,
+        egress: crate::egress::Policy::build(&cfg)?,
         client_cert_header,
+        forward_principal: crate::proxy::principal_header(
+            &cfg.auth.forward_principal,
+            &[
+                &cfg.auth.api_key_header,
+                &cfg.trusted_client_cert_header.name,
+            ],
+        )
+        .context("auth.forward_principal")?,
         route_labels,
         default_upstream: crate::pool::Pool::single(&cfg.upstream_base()),
         upstream_routes,
@@ -264,6 +295,7 @@ pub fn build_runtime(cfg: Arc<Config>) -> Result<Runtime> {
             crate::keyvault::KeyVault::build(&cfg.llm)?.map(Arc::new)
         },
         dlp: crate::dlp::DlpEngine::build(&cfg.llm.dlp)?.map(Arc::new),
+        llm_cache: crate::llm_cache::LlmCache::build(&cfg.llm.cache)?.map(Arc::new),
         telemetry: Arc::new(crate::telemetry::TelemetryRuntime::build(
             &cfg.llm.telemetry,
         )?),
@@ -277,6 +309,17 @@ pub fn build_runtime(cfg: Arc<Config>) -> Result<Runtime> {
 /// Build the shared [`AppState`]: a fresh [`Runtime`] wrapped in an [`ArcSwap`] for
 /// hot-reload, the upstream HTTP client, and the metric registry.
 pub fn build_state(cfg: Arc<Config>) -> Result<AppState> {
+    // As `serve` does, before any client is built: the outbound clients that take the process
+    // default (the control plane's among them) offer what `[upstream_tls] post_quantum` says. A
+    // host that installed a provider first keeps it, and is told.
+    let outbound_pq = cfg.upstream_tls.post_quantum_mode()?;
+    if !crate::tls::init_crypto_for(outbound_pq) {
+        tracing::warn!(
+            post_quantum = outbound_pq.as_str(),
+            "a crypto provider was installed before the edge was built: the outbound clients \
+             that use the process default do not follow upstream_tls.post_quantum"
+        );
+    }
     // Build the managed-mode client (if `[control_plane]` is enabled) before `cfg` is consumed.
     let cp = crate::cp::CpClient::from_cfg(&cfg.control_plane)?;
     let metrics = Metrics::new();
@@ -289,6 +332,8 @@ pub fn build_state(cfg: Arc<Config>) -> Result<AppState> {
         .context("validation.upstream_connect_timeout")?;
     let idle_timeout = parse_duration(&cfg.validation.upstream_pool_idle_timeout)
         .context("validation.upstream_pool_idle_timeout")?;
+    let h2_keepalive = parse_duration(&cfg.validation.upstream_http2_keepalive)
+        .context("validation.upstream_http2_keepalive")?;
     let runtime = Arc::new(ArcSwap::from_pointee(build_runtime(cfg)?));
     // The pool series are read from whichever runtime is current.
     metrics.watch_runtime(Arc::clone(&runtime));
@@ -296,6 +341,7 @@ pub fn build_state(cfg: Arc<Config>) -> Result<AppState> {
         Arc::clone(&upstream_tls),
         (!connect_timeout.is_zero()).then_some(connect_timeout),
     );
+    metrics.set_upstream_handshakes(connector.handshakes());
     // The idle timeout is what keeps the edge from sending into a connection the upstream is
     // closing (hyper's default, 90 s, outlives most keep-alives). The pool checks it when it hands
     // a connection out; the timer also closes expired ones in the background, rather than
@@ -304,12 +350,31 @@ pub fn build_state(cfg: Arc<Config>) -> Result<AppState> {
         .pool_timer(hyper_util::rt::TokioTimer::new())
         .pool_idle_timeout((!idle_timeout.is_zero()).then_some(idle_timeout))
         .build(connector.clone());
+    // The pools that speak HTTP/2 to their targets (`protocol = "http2"`, for gRPC): h2c with
+    // prior knowledge to `http://`, h2 by ALPN to `https://`. One connection per target carries
+    // every request at once, so its pool holds one, idle as long as the HTTP/1.1 client's. With
+    // `upstream_http2_keepalive`, that connection is pinged while a call is open on it, so one
+    // that died silently (a NAT entry dropped, a peer gone) is closed rather than stalling every
+    // call to the target until its deadline. Off by default: a gRPC server closes a connection
+    // pinged more often than it allows (grpc-go: once in 5 minutes), calls and all, so only the
+    // operator, who knows the upstream's policy, can pick the interval. Idle ones are not pinged
+    // (grpc-go refuses those outright by default); the idle timeout closes them.
+    let h2_client = Client::builder(TokioExecutor::new())
+        .pool_timer(hyper_util::rt::TokioTimer::new())
+        .pool_idle_timeout((!idle_timeout.is_zero()).then_some(idle_timeout))
+        .http2_only(true)
+        .timer(hyper_util::rt::TokioTimer::new())
+        .http2_keep_alive_interval((!h2_keepalive.is_zero()).then_some(h2_keepalive))
+        .http2_keep_alive_timeout(std::time::Duration::from_secs(20))
+        .http2_keep_alive_while_idle(false)
+        .build(connector.http2());
     let client_cert_header = crate::client_cert_header::TrustedHeader::from_cfg(&cfg_header)?;
     if let Some(header) = &client_cert_header {
         metrics.set_trusted_header(Arc::clone(header));
     }
     Ok(AppState {
         client,
+        h2_client,
         connector,
         upstream_tls,
         client_cert_header,
@@ -320,6 +385,7 @@ pub fn build_state(cfg: Arc<Config>) -> Result<AppState> {
         quota: Arc::new(crate::cp::QuotaState::default()),
         draining: Arc::default(),
         policy_pending: Arc::default(),
+        connectors: Arc::default(),
     })
 }
 
@@ -331,7 +397,7 @@ pub fn build_state(cfg: Arc<Config>) -> Result<AppState> {
 /// since it parses the body.
 pub fn build_router(state: AppState) -> Router {
     let router = public_routes()
-        .merge(admin_routes())
+        .merge(admin_routes(&state))
         .layer(DefaultBodyLimit::disable());
     maybe_compress(router, &state).with_state(state)
 }
@@ -364,7 +430,7 @@ pub fn build_public_router(state: AppState) -> Router {
 /// rather than being forwarded upstream. Shares the same [`AppState`] as the public router, so
 /// `/__edgeguard/metrics` reports the live proxy counters.
 pub fn build_admin_router(state: AppState) -> Router {
-    admin_routes().with_state(state)
+    admin_routes(&state).with_state(state)
 }
 
 /// Public-surface routes: the proxy fallback and the CSP report sink (which browsers POST to
@@ -379,14 +445,62 @@ fn public_routes() -> Router<AppState> {
 }
 
 /// Internal ops routes: liveness, readiness, the Prometheus metrics scrape, and the served TLS
-/// certificate's status.
-fn admin_routes() -> Router<AppState> {
-    Router::new()
-        .route("/__edgeguard/health", get(|| async { "ok" }))
-        .route("/__edgeguard/ready", get(ready))
+/// certificate's and the pools' status. The last three say who calls (consumer principals) and
+/// what sits behind the edge, so `server.ops_token`, when set, guards them; liveness and
+/// readiness stay open for probes.
+fn admin_routes(state: &AppState) -> Router<AppState> {
+    let guarded = Router::new()
         .route("/__edgeguard/metrics", get(metrics_handler))
         .route("/__edgeguard/tls", get(proxy::tls_status))
         .route("/__edgeguard/upstreams", get(proxy::upstreams_status))
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            ops_token_guard,
+        ));
+    Router::new()
+        .route("/__edgeguard/health", get(|| async { "ok" }))
+        .route("/__edgeguard/ready", get(ready))
+        .merge(guarded)
+}
+
+/// `server.ops_token`: with one set, a request without `Authorization: Bearer <token>` gets `401`.
+/// Read from the live runtime, so a reload that sets or changes it applies at once.
+async fn ops_token_guard(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let runtime = state.runtime.load();
+    let token = runtime.cfg.server.ops_token.trim();
+    if token.is_empty() || ops_token_presented(req.headers(), token) {
+        return next.run(req).await;
+    }
+    (
+        axum::http::StatusCode::UNAUTHORIZED,
+        [
+            (
+                axum::http::header::WWW_AUTHENTICATE,
+                "Bearer realm=\"edgeguard-ops\"",
+            ),
+            (axum::http::header::CACHE_CONTROL, "no-store"),
+        ],
+        "server.ops_token: send Authorization: Bearer <token>\n",
+    )
+        .into_response()
+}
+
+/// Whether `headers` carry `Authorization: Bearer <token>` (the scheme in any case), compared in
+/// constant time.
+fn ops_token_presented(headers: &axum::http::HeaderMap, token: &str) -> bool {
+    headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split_once(' '))
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+        .is_some_and(|(_, presented)| {
+            crate::auth::constant_time_eq(presented.trim().as_bytes(), token.as_bytes())
+        })
 }
 
 #[cfg(test)]
@@ -457,6 +571,52 @@ mod tests {
         let mut cfg = Config::default();
         cfg.server.upstream = "https://app.example.com".into();
         assert!(build_runtime(Arc::new(cfg)).is_ok());
+    }
+
+    /// A prefix that is not ASCII digits (`/+8`, read as `/8` by Rust's integer parse) fails the
+    /// config on every key that takes a CIDR: each goes through `access::Cidr::parse`.
+    #[tokio::test]
+    async fn a_signed_cidr_prefix_fails_the_config_on_every_key_that_takes_a_cidr() {
+        let refused = |key: &str, err: anyhow::Error| {
+            let err = format!("{err:#}");
+            assert!(err.contains("CIDR prefix"), "{key}: {err}");
+        };
+        for (key, text) in [
+            ("access.allow", "[access]\nallow = [\"10.0.0.0/+8\"]\n"),
+            ("access.deny", "[access]\ndeny = [\"10.0.0.0/+8\"]\n"),
+            (
+                "egress.sources",
+                "[egress]\nenabled = true\nsources = [\"0.0.0.0/+0\"]\n",
+            ),
+            (
+                "egress.allow",
+                "[egress]\nenabled = true\n\n[[egress.allow]]\ncidr = \"10.0.0.0/+8\"\nports = [443]\n",
+            ),
+            (
+                "server.trusted_forwarders",
+                "[server]\ntrust_forwarded_for = true\ntrusted_forwarders = [\"10.0.0.0/+8\"]\n",
+            ),
+            (
+                "trusted_client_cert_header.trusted_proxies",
+                "[trusted_client_cert_header]\nname = \"X-Client-Cert\"\n\
+                 trusted_proxies = [\"10.0.0.0/+8\"]\n",
+            ),
+        ] {
+            let cfg: Config = toml::from_str(text).unwrap_or_else(|e| panic!("{key}: {e}"));
+            match build_state(Arc::new(cfg)) {
+                Ok(_) => panic!("{key}: /+8 was accepted"),
+                Err(err) => refused(key, err),
+            }
+        }
+        // Read by the listeners, not the runtime.
+        let cfg: Config = toml::from_str(
+            "[server]\nproxy_protocol = true\nproxy_protocol_trusted = [\"10.0.0.0/+8\"]\n",
+        )
+        .unwrap();
+        match crate::serve::ServeOpts::from_cfg(&cfg.server) {
+            Ok(_) => panic!("server.proxy_protocol_trusted: /+8 was accepted"),
+            Err(err) => refused("server.proxy_protocol_trusted", err),
+        }
     }
 
     #[test]

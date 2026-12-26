@@ -444,7 +444,7 @@ edgeguard_untyped 5
     #[test]
     fn every_family_the_registry_renders_is_exported() {
         let m = Metrics::new();
-        m.record_request("ok");
+        m.record_request(crate::metrics::Outcome::Ok);
         let text = m.render();
         let doc = to_otlp_json(&text, "edgeguard", 1, 2);
         let exported: std::collections::HashSet<String> = doc["resourceMetrics"][0]["scopeMetrics"]
@@ -491,7 +491,7 @@ edgeguard_untyped 5
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
         let metrics = Arc::new(Metrics::new());
-        metrics.record_request("ok");
+        metrics.record_request(crate::metrics::Outcome::Ok);
         let cfg = crate::config::OtlpMetricsCfg {
             enabled: true,
             endpoint: format!("http://{addr}/v1/metrics"),

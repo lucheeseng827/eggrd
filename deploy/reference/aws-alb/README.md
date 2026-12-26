@@ -17,7 +17,7 @@ names, subnets, certificate and tags replaced by placeholders.
 | AWS ALB, default `append` mode | the client | `append/edgeguard.toml` | `1` |
 | CloudFront → ALB | CloudFront the viewer, then the ALB CloudFront's edge | `configs/cloudfront-alb.toml` | `2`, and lock the ALB to CloudFront |
 | GCP external Application LB | the client, then **its own address** | `configs/gcp-alb.toml` | `2` |
-| Cloudflare, Azure Application Gateway, nginx `$proxy_add_x_forwarded_for`, Traefik | the client | as `append/` | `1` |
+| Cloudflare, Azure Application Gateway, nginx `$proxy_add_x_forwarded_for`, Traefik | the client | as `append/` (Cloudflare: [`../cloudflare/`](../cloudflare/)) | `1` |
 | ALB in `preserve` mode | nothing | **do not** set `trust_forwarded_for` | — |
 | Anything else (Cloud Run and other Google Front End services, PaaS routers) | **measure first** (below) | | |
 

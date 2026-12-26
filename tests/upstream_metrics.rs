@@ -191,7 +191,7 @@ async fn each_way_an_upstream_can_fail_has_its_own_result() {
     ];
     let (addr, metrics) = proxy(cfg).await;
 
-    let client = reqwest::Client::new();
+    let client = edgeguard::tls::reqwest_client();
     let status = |path: &'static str| {
         let client = client.clone();
         async move {
@@ -265,7 +265,7 @@ async fn a_body_cut_short_is_a_reset_with_or_without_a_response_cap() {
         cfg.validation.max_response_body = cap.into();
         cfg.upstreams = vec![route("/short/", format!("http://{short_body}"))];
         let (addr, metrics) = proxy(cfg).await;
-        let client = reqwest::Client::new();
+        let client = edgeguard::tls::reqwest_client();
         for path in ["/short/x", "/big"] {
             let status = client
                 .get(format!("http://{addr}{path}"))
@@ -446,7 +446,7 @@ async fn edge_overhead_leaves_out_the_wait_on_the_upstream() {
     cfg.auth.mode = "apikey".into();
     cfg.auth.api_keys = vec!["k".into()];
     let (addr, metrics) = proxy(cfg).await;
-    let client = reqwest::Client::new();
+    let client = edgeguard::tls::reqwest_client();
     let get = |path: &'static str, key: bool| {
         let mut req = client.get(format!("http://{addr}{path}"));
         if key {
@@ -481,7 +481,7 @@ async fn streamed_and_upgrade_exchanges_are_counted_on_their_headers() {
     cfg.validation.stream_responses = true;
     cfg.validation.websocket_passthrough = true;
     let (addr, metrics) = proxy(cfg).await;
-    let client = reqwest::Client::new();
+    let client = edgeguard::tls::reqwest_client();
     assert_eq!(
         client
             .get(format!("http://{addr}/ok"))

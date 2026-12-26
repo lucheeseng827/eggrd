@@ -333,6 +333,202 @@ groups:
             replaced balancer) and every client now shares its address. Otherwise something
             reaching the edge directly is writing the header.
 
+      # Failed TLS handshakes as a share of all handshakes. Connections closed before a
+      # ClientHello (health checks, port scans) are in neither series, so they cannot drive this.
+      - alert: EdgeGuardTlsHandshakeFailureRatio
+        expr: |
+          (
+            sum by (instance, listener) (rate(edgeguard_tls_handshake_failures_total[10m]))
+            /
+            clamp_min(sum by (instance, listener) (rate(edgeguard_tls_handshakes_total[10m])), 1e-9)
+          ) > 0.2
+          and
+          sum by (instance, listener) (rate(edgeguard_tls_handshakes_total[10m])) > 0.05
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }} {{ $labels.listener }}: {{ $value | humanizePercentage }} of TLS handshakes fail"
+          description: >-
+            More than 20% of TLS handshakes failed for 10m. By reason
+            (edgeguard_tls_handshake_failures_total): client_cert is clients without an accepted
+            certificate (a CA or CRL change?), timeout is slow or stalled clients, other is
+            protocol or cipher mismatches (an old client, or plaintext sent to the TLS port).
+
+  # Service-level objectives, per route: the SLIs as recording rules, and multi-window,
+  # multi-burn-rate alerts on them (the Google SRE workbook's: a fast burn spends 2% of a 30-day
+  # budget in an hour, a slow one 5% in six hours). Both windows must burn, so a short spike that
+  # has stopped resolves within minutes and a long one is not missed.
+  #
+  # The objectives are the two `edgeguard:slo_objective:*` rules: change the number there and
+  # every alert below follows. Latency counts a request as good when its response headers came
+  # within 0.5s, the `le="0.5"` bucket of edgeguard_route_request_duration_seconds; to use another
+  # threshold, pick another bucket bound (0.005 0.01 0.025 0.05 0.1 0.25 0.5 1 2.5 5 10) in the four
+  # `edgeguard:route_slow_ratio:*` rules. Routes come from `[[upstreams]]` names or prefixes; one
+  # Prometheus scraping several deployments with the same route names should add `job` to the `by`.
+  - name: edgeguard-slo
+    rules:
+      - record: edgeguard:slo_objective:availability
+        expr: vector(0.999)
+      - record: edgeguard:slo_objective:latency
+        expr: vector(0.99)
+
+      # Share of the route's requests answered 5xx, by the edge or the upstream.
+      - record: edgeguard:route_error_ratio:rate5m
+        expr: |
+          (
+            sum by (route) (rate(edgeguard_route_requests_total{status_class="5xx"}[5m]))
+            or
+            0 * sum by (route) (rate(edgeguard_route_requests_total[5m]))
+          )
+          /
+          clamp_min(sum by (route) (rate(edgeguard_route_requests_total[5m])), 1e-9)
+      # Share of the route's requests whose response headers took longer than 0.5s.
+      - record: edgeguard:route_slow_ratio:rate5m
+        expr: |
+          (
+            sum by (route) (rate(edgeguard_route_request_duration_seconds_count[5m]))
+            -
+            sum by (route) (rate(edgeguard_route_request_duration_seconds_bucket{le="0.5"}[5m]))
+          )
+          /
+          clamp_min(sum by (route) (rate(edgeguard_route_request_duration_seconds_count[5m])), 1e-9)
+
+      - record: edgeguard:route_error_ratio:rate30m
+        expr: |
+          (
+            sum by (route) (rate(edgeguard_route_requests_total{status_class="5xx"}[30m]))
+            or
+            0 * sum by (route) (rate(edgeguard_route_requests_total[30m]))
+          )
+          /
+          clamp_min(sum by (route) (rate(edgeguard_route_requests_total[30m])), 1e-9)
+      - record: edgeguard:route_slow_ratio:rate30m
+        expr: |
+          (
+            sum by (route) (rate(edgeguard_route_request_duration_seconds_count[30m]))
+            -
+            sum by (route) (rate(edgeguard_route_request_duration_seconds_bucket{le="0.5"}[30m]))
+          )
+          /
+          clamp_min(sum by (route) (rate(edgeguard_route_request_duration_seconds_count[30m])), 1e-9)
+
+      - record: edgeguard:route_error_ratio:rate1h
+        expr: |
+          (
+            sum by (route) (rate(edgeguard_route_requests_total{status_class="5xx"}[1h]))
+            or
+            0 * sum by (route) (rate(edgeguard_route_requests_total[1h]))
+          )
+          /
+          clamp_min(sum by (route) (rate(edgeguard_route_requests_total[1h])), 1e-9)
+      - record: edgeguard:route_slow_ratio:rate1h
+        expr: |
+          (
+            sum by (route) (rate(edgeguard_route_request_duration_seconds_count[1h]))
+            -
+            sum by (route) (rate(edgeguard_route_request_duration_seconds_bucket{le="0.5"}[1h]))
+          )
+          /
+          clamp_min(sum by (route) (rate(edgeguard_route_request_duration_seconds_count[1h])), 1e-9)
+
+      - record: edgeguard:route_error_ratio:rate6h
+        expr: |
+          (
+            sum by (route) (rate(edgeguard_route_requests_total{status_class="5xx"}[6h]))
+            or
+            0 * sum by (route) (rate(edgeguard_route_requests_total[6h]))
+          )
+          /
+          clamp_min(sum by (route) (rate(edgeguard_route_requests_total[6h])), 1e-9)
+      - record: edgeguard:route_slow_ratio:rate6h
+        expr: |
+          (
+            sum by (route) (rate(edgeguard_route_request_duration_seconds_count[6h]))
+            -
+            sum by (route) (rate(edgeguard_route_request_duration_seconds_bucket{le="0.5"}[6h]))
+          )
+          /
+          clamp_min(sum by (route) (rate(edgeguard_route_request_duration_seconds_count[6h])), 1e-9)
+
+      # Fast burns page: at 14.4 times the allowed error rate the 30-day budget is gone in two
+      # days. Slow burns are a ticket: at 6 times, in five days. The traffic floor is the one
+      # EdgeGuardUpstreamErrorRatio uses, 0.1 req/s (about 360 requests an hour): below it a
+      # couple of failures decide the ratio (at 40 an hour one 5xx is 2.5%, past the 1.44% a
+      # page needs), and EdgeGuardUpstreamNotAnswering still covers a quiet route that is down.
+      - alert: EdgeGuardRouteAvailabilityBudgetBurnFast
+        expr: |
+          edgeguard:route_error_ratio:rate1h > 14.4 * (1 - scalar(edgeguard:slo_objective:availability))
+          and
+          edgeguard:route_error_ratio:rate5m > 14.4 * (1 - scalar(edgeguard:slo_objective:availability))
+          and on (route)
+          sum by (route) (rate(edgeguard_route_requests_total[1h])) > 0.1
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Route {{ $labels.route }} is spending its availability error budget fast"
+          description: >-
+            Over the last hour and the last 5 minutes, route {{ $labels.route }} answered 5xx at
+            more than 14.4 times the rate its availability objective
+            (edgeguard:slo_objective:availability) allows: at this pace the 30-day error budget is
+            gone in two days. Check the upstream behind it (edgeguard_upstream_requests_total by
+            result) and whether the edge itself answers 502 or 504 (edgeguard_requests_total by
+            outcome).
+
+      - alert: EdgeGuardRouteAvailabilityBudgetBurnSlow
+        expr: |
+          edgeguard:route_error_ratio:rate6h > 6 * (1 - scalar(edgeguard:slo_objective:availability))
+          and
+          edgeguard:route_error_ratio:rate30m > 6 * (1 - scalar(edgeguard:slo_objective:availability))
+          and on (route)
+          sum by (route) (rate(edgeguard_route_requests_total[6h])) > 0.1
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Route {{ $labels.route }} is steadily spending its availability error budget"
+          description: >-
+            Over the last six hours and the last 30 minutes, route {{ $labels.route }} answered 5xx
+            at more than 6 times the rate its availability objective allows: at this pace the 30-day
+            error budget is gone in five days. Not an outage; a persistent error rate to find before
+            it becomes one.
+
+      - alert: EdgeGuardRouteLatencyBudgetBurnFast
+        expr: |
+          edgeguard:route_slow_ratio:rate1h > 14.4 * (1 - scalar(edgeguard:slo_objective:latency))
+          and
+          edgeguard:route_slow_ratio:rate5m > 14.4 * (1 - scalar(edgeguard:slo_objective:latency))
+          and on (route)
+          sum by (route) (rate(edgeguard_route_request_duration_seconds_count[1h])) > 0.1
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Route {{ $labels.route }} is spending its latency error budget fast"
+          description: >-
+            Over the last hour and the last 5 minutes, more of route {{ $labels.route }}'s requests
+            took over 0.5s to their response headers than 14.4 times what its latency objective
+            (edgeguard:slo_objective:latency) allows. Compare edgeguard_upstream_duration_seconds
+            (the upstream got slower) with edgeguard_edge_overhead_seconds (the edge did).
+
+      - alert: EdgeGuardRouteLatencyBudgetBurnSlow
+        expr: |
+          edgeguard:route_slow_ratio:rate6h > 6 * (1 - scalar(edgeguard:slo_objective:latency))
+          and
+          edgeguard:route_slow_ratio:rate30m > 6 * (1 - scalar(edgeguard:slo_objective:latency))
+          and on (route)
+          sum by (route) (rate(edgeguard_route_request_duration_seconds_count[6h])) > 0.1
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Route {{ $labels.route }} is steadily spending its latency error budget"
+          description: >-
+            Over the last six hours and the last 30 minutes, more of route {{ $labels.route }}'s
+            requests took over 0.5s to their response headers than 6 times what its latency
+            objective allows: at this pace the 30-day budget is gone in five days.
+
   # ACME issuance budget. The point of these is to fire while there is still time to act: a CA
   # rate limit, once hit, is a week-long wait with no certificate — there is no fast remedy, so an
   # alert at the moment of exhaustion is an alert about an outage that has already started.
@@ -428,3 +624,78 @@ groups:
           description: >-
             Renewal has been retried for six hours without success. The current certificate is
             still being served; this is the early warning, with weeks left before expiry.
+
+  # LLM traffic: budgets, the time to first token, and spend the edge cannot meter. Provider errors
+  # are the upstream alerts above (EdgeGuardUpstreamErrorRatio, EdgeGuardUpstreamNotAnswering),
+  # per upstream, LLM providers among them.
+  - name: edgeguard-llm
+    rules:
+      # The latest used / limit of each budget, whatever its window. Fires while there is still
+      # some left: at 100% a hard budget refuses requests, which EdgeGuardLlmBudgetBlocking says.
+      - alert: EdgeGuardLlmBudgetNearlySpent
+        expr: max by (budget) (edgeguard_llm_budget_consumed_ratio) >= 0.9
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "LLM budget {{ $labels.budget }} is 90% spent"
+          description: >-
+            The budget {{ $labels.budget }} has used 90% or more of its limit for 10m. A hard
+            budget refuses requests once it is spent, until its window turns over: raise the
+            limit, or find what is spending it on the LLM dashboard's spend by model and team.
+
+      - alert: EdgeGuardLlmBudgetBlocking
+        expr: sum by (scope) (rate(edgeguard_llm_budget_blocked_total[5m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "LLM requests refused by a hard {{ $labels.scope }} budget"
+          description: >-
+            Requests have been answered 402 or 429 (outcome over_budget) by a spent {{
+            $labels.scope }} budget for 5m. They are refused until the budget's window turns
+            over (Retry-After says when) or its limit is raised.
+
+      # Reserve-then-settle against the shared store failed: the budget's counter no longer matches
+      # what was spent, so it refuses too early or too late.
+      - alert: EdgeGuardLlmBudgetReconcileFailing
+        expr: sum by (instance) (increase(edgeguard_llm_budget_reconcile_failures_total[15m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "LLM budget counters drifting on {{ $labels.instance }}"
+          description: >-
+            Settling LLM budget reservations against the shared store (Redis) has failed on {{
+            $labels.instance }} in the last 15m, so the budgets' counters no longer match what was
+            spent. Check the store's reachability from this edge.
+
+      # The histogram's last finite bucket is 10 s, so p95 cannot read above it: 5 s is the
+      # threshold. The traffic guard (20 streamed responses in 10m) keeps one slow call quiet.
+      - alert: EdgeGuardLlmTimeToFirstTokenSlow
+        expr: |
+          histogram_quantile(0.95, sum by (le) (rate(edgeguard_llm_ttft_seconds_bucket[10m]))) > 5
+            and
+          sum(rate(edgeguard_llm_ttft_seconds_count[10m])) * 600 >= 20
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "LLM time to first token above 5s at p95"
+          description: >-
+            For 15m, 5% of streamed LLM responses took more than 5s to their first token, measured
+            at the edge (edgeguard_llm_ttft_seconds). A provider is slow or queueing: check its
+            status, and the provider errors on the LLM dashboard. Reasoning models are slower to
+            start; raise the threshold where they are the traffic.
+
+      - alert: EdgeGuardLlmUnpricedModel
+        expr: sum(rate(edgeguard_llm_requests_total{result="unpriced"}[15m])) > 0
+        for: 15m
+        labels:
+          severity: info
+        annotations:
+          summary: "LLM requests for a model not in the price book"
+          description: >-
+            For 15m, LLM requests have named a model [llm.models] does not price: their tokens are
+            metered, their cost is not, and dollar budgets do not count them. Add the model to
+            [llm.models], or set llm.on_unpriced_model = "block".

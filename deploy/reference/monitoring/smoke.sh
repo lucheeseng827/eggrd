@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Smoke test for the monitoring reference: the rules pass promtool (bundle and these), the stack
-# comes up, Prometheus scrapes the 0.8.0 edge and has loaded every alert, the 0.7 series have
+# comes up, Prometheus scrapes the 0.8.1 edge and has loaded every alert, the 0.7 series have
 # data, and Grafana has provisioned the bundle's dashboards and this one. Docker or Podman.
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../tools/smoke-lib.sh"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

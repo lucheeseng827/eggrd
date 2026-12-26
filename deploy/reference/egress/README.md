@@ -4,7 +4,7 @@ eggrd 0.8's `[egress]` listener as a forward proxy for workloads that may reach 
 and nothing else. `./smoke.sh` brings it up, checks each claim below, and takes it down again.
 Everything runs locally: the origins are containers beside eggrd, and nothing leaves the machine.
 
-Needs eggrd 0.8 (egress mode). `./smoke.sh` runs the released 0.8.0, pinned by digest;
+Needs eggrd 0.8 (egress mode). `./smoke.sh` runs the released 0.8.1, pinned by digest;
 `EGGRD_IMAGE=eggrd:dev ./smoke.sh` runs a build of this tree (`docker build -t eggrd:dev .` in the crate root).
 
 ## When to use it

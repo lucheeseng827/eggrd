@@ -2,7 +2,7 @@
 # Smoke test for the hybrid-pools reference: ACME through the egress proxy, upstream mTLS, and
 # every pool behaviour the config sets up. Docker or Podman. KEEP=1 leaves the stack up.
 #
-# The egress proxy is eggrd in egress mode (0.8 or later). Without EGGRD_IMAGE both run the released 0.8.0:
+# The egress proxy is eggrd in egress mode (0.8 or later). Without EGGRD_IMAGE both run the released 0.8.1:
 #   EGGRD_IMAGE=eggrd:dev ./smoke.sh      # an image built from this tree: docker build -t eggrd:dev .
 export EGGRD_IMAGE
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../tools/smoke-lib.sh"
@@ -146,13 +146,17 @@ compose stop onprem-a onprem-b >/dev/null 2>&1
 GOT=""; for _ in $(seq 1 10); do GOT="$(srv "$HTTPS/")"; [ "$GOT" = cloud ] && break; sleep 1; done
 check "\"/\" now answered by the backup" cloud "$GOT"
 check_has "…which saw the edge's client certificate" "CN=edge" "$(body "${T[@]}" -k "$HTTPS/")"
-check "\"/api/\" (priority) falls through to its backup tier too" cloud "$(srv "$HTTPS/api/x")"
+# The first request looks up the names of both stopped servers, 5 s each where Docker's DNS asks a
+# server that does not answer: longer than one curl here waits.
+GOT=""; for _ in $(seq 1 10); do GOT="$(srv "$HTTPS/api/x")"; [ "$GOT" = cloud ] && break; sleep 1; done
+check "\"/api/\" (priority) falls through to its backup tier too" cloud "$GOT"
 sleep 5
 U="$(body "$ADMIN/__edgeguard/upstreams")"
 check_has "pool state is backup" '"state":"backup"' "$U"
 check "readiness holds: a pool at \"/\" with a target in rotation" 200 "$(code "$ADMIN/__edgeguard/ready")"
 compose start onprem-a onprem-b >/dev/null 2>&1
-GOT=""; for _ in $(seq 1 20); do GOT="$(srv "$HTTPS/api/x")"; [ "$GOT" = onprem-a ] && break; sleep 1; done
+# An ejected server stays out for eject_for (30 s by default), passing its checks or not.
+GOT=""; for _ in $(seq 1 45); do GOT="$(srv "$HTTPS/api/x")"; [ "$GOT" = onprem-a ] && break; sleep 1; done
 check "failback: onprem-a takes /api/ again after healthy_after passing checks" onprem-a "$GOT"
 
 summary

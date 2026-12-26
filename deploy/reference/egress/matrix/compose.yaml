@@ -16,7 +16,7 @@
 #   setup    pki, gitrepo, packages: one-shot, fill the "fixtures" volume (a fresh CA every run)
 #   clients  one per client; matrix.sh runs each with `compose run --rm`
 #
-# eggrd 0.8.0, pinned by digest: EGGRD_IMAGE names another image, such as a build of this tree. Images are
+# eggrd 0.8.1, pinned by digest: EGGRD_IMAGE names another image, such as a build of this tree. Images are
 # pinned by tag (Squid's also by digest); the three built ones (images/) pin their base and the
 # package they add.
 # Unlike ../compose.yaml, no memory, CPU or PID limits: this is a test bench, and rootless
@@ -48,7 +48,7 @@ x-setup: &setup
 services:
   edge:
     <<: *hardened
-    image: ${EGGRD_IMAGE:-docker.io/mancube/eggrd:0.8.0@sha256:ed869457195d2c3b1d42a30e51468f1cffe6975feb78ae5cecec16a15a2cda01}
+    image: ${EGGRD_IMAGE:-docker.io/mancube/eggrd:0.8.1@sha256:eff41e121c5f10bca132a591e7ac144c2f2367c66c7e2124bc07a09628356e03}
     command: ["--config", "/etc/edgeguard/edgeguard.toml"]
     user: "65532:65532"
     tmpfs: ["/tmp:size=16m"]
@@ -89,7 +89,7 @@ services:
   # edgeguard.toml's list behind `auth = "basic"` (I3): the user `matrix` and its password.
   edge-auth:
     <<: *hardened
-    image: ${EGGRD_IMAGE:-docker.io/mancube/eggrd:0.8.0@sha256:ed869457195d2c3b1d42a30e51468f1cffe6975feb78ae5cecec16a15a2cda01}
+    image: ${EGGRD_IMAGE:-docker.io/mancube/eggrd:0.8.1@sha256:eff41e121c5f10bca132a591e7ac144c2f2367c66c7e2124bc07a09628356e03}
     command: ["--config", "/etc/edgeguard/edgeguard-auth.toml"]
     user: "65532:65532"
     tmpfs: ["/tmp:size=16m"]
@@ -103,7 +103,7 @@ services:
   # way to an origin is through Squid, which resolves the names.
   edge-chained:
     <<: *hardened
-    image: ${EGGRD_IMAGE:-docker.io/mancube/eggrd:0.8.0@sha256:ed869457195d2c3b1d42a30e51468f1cffe6975feb78ae5cecec16a15a2cda01}
+    image: ${EGGRD_IMAGE:-docker.io/mancube/eggrd:0.8.1@sha256:eff41e121c5f10bca132a591e7ac144c2f2367c66c7e2124bc07a09628356e03}
     command: ["--config", "/etc/edgeguard/edgeguard-chained.toml"]
     user: "65532:65532"
     tmpfs: ["/tmp:size=16m"]

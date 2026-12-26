@@ -63,7 +63,7 @@ esac
 check_has "no-new-privileges" "no-new-privileges" "$INSPECT"
 check_has "memory limit" "mem=201326592" "$INSPECT"
 check_has "pids limit" "pids=256" "$INSPECT"
-check_has "image pinned by digest" "@sha256:ed869457" "$INSPECT"
+check_has "image pinned by digest" "@sha256:eff41e12" "$INSPECT"
 
 step "admin listener: loopback only, not on the public port"
 check "admin /__edgeguard/ready" 200 "$(code "$ADMIN/__edgeguard/ready")"

@@ -1,10 +1,10 @@
-# eggrd 0.7 reference deployments
+# eggrd 0.8 reference deployments
 
-Tested starting points for running eggrd 0.8.0 (`mancube/eggrd:0.8.0`, pinned by its multi-arch
-index digest `sha256:ed869457195d2c3b1d42a30e51468f1cffe6975feb78ae5cecec16a15a2cda01`). Each
+Tested starting points for running eggrd 0.8.1 (`mancube/eggrd:0.8.1`, pinned by its multi-arch
+index digest `sha256:eff41e121c5f10bca132a591e7ac144c2f2367c66c7e2124bc07a09628356e03`). Each
 directory has a README (when to use it, the architecture, a hardening checklist, how to verify)
 and a `smoke.sh` that brings the setup up, checks what the README promises, and takes it down.
-Every config passes `edgeguard doctor` with 0 errors on 0.8.0, and every setup's smoke test passed
+Every config passes `edgeguard doctor` with 0 errors on 0.8.1, and every setup's smoke test passed
 on that image (2026-12-26). `egress/`, `hybrid-pools/` and `cloudflare/` need 0.8 or later.
 
 | Setup | For | How it is tested |

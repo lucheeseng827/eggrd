@@ -7,7 +7,7 @@ certificate ordered from an ACME CA through the proxy. `./smoke.sh` runs the who
 machine, with stand-ins for what is not eggrd (nginx for the servers, Pebble for the CA), and
 checks every claim below.
 
-Needs eggrd 0.8 (egress mode). `./smoke.sh` runs the released 0.8.0, pinned by digest;
+Needs eggrd 0.8 (egress mode). `./smoke.sh` runs the released 0.8.1, pinned by digest;
 `EGGRD_IMAGE=eggrd:dev ./smoke.sh` runs a build of this tree (`docker build -t eggrd:dev .` in the crate root).
 
 ## When to use it

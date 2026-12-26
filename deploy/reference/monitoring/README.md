@@ -1,9 +1,9 @@
 # Reference: Prometheus + Grafana with monitoring bundle 1.10.0
 
-Prometheus and Grafana for eggrd 0.8.0, built on the repository's monitoring bundle
+Prometheus and Grafana for eggrd 0.8.1, built on the repository's monitoring bundle
 (`monitoring/`, version 1.10.0: the Overview, API-usage, LLM and Egress dashboards, the alert rules and the
 per-route SLO rules), plus a dashboard and an alert for the listener series new in 0.7. `./smoke.sh` brings it up against a
-live 0.8.0 edge with traffic and checks that every series, alert and dashboard is there.
+live 0.8.1 edge with traffic and checks that every series, alert and dashboard is there.
 
 ## When to use it
 

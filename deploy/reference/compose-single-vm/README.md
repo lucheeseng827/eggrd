@@ -1,6 +1,6 @@
 # Reference: one VM, Docker Compose
 
-eggrd 0.8.0 terminating TLS on a single VM, in front of one app, with every hardening setting on.
+eggrd 0.8.1 terminating TLS on a single VM, in front of one app, with every hardening setting on.
 `./smoke.sh` brings it up, checks each claim below, and takes it down again.
 
 ## When to use it
@@ -17,7 +17,7 @@ client's address changes there).
 
 ```
               :443 (TLS)  ┌──────────────────────────┐  backend network (internal)
- internet ───────────────►│ edge  eggrd 0.8.0        │──────────────► app :8000
+ internet ───────────────►│ edge  eggrd 0.8.1        │──────────────► app :8000
               :80 → 308   │ read-only, uid 65532     │
                           │ admin :9090 ─► host 127.0.0.1:9090 only
                           └─────────▲────────────────┘
@@ -47,7 +47,7 @@ client's address changes there).
 4. Check the config with the image you will run:
    ```bash
    docker run --rm -v "$PWD/config-acme:/cfg:ro" \
-     docker.io/mancube/eggrd:0.8.0@sha256:ed869457195d2c3b1d42a30e51468f1cffe6975feb78ae5cecec16a15a2cda01 \
+     docker.io/mancube/eggrd:0.8.1@sha256:eff41e121c5f10bca132a591e7ac144c2f2367c66c7e2124bc07a09628356e03 \
      doctor --config /cfg/edgeguard.toml          # 0 error(s)
    ```
 5. `EDGE_CONFIG_DIR=./config-acme docker compose up -d`. The first start orders the certificate
@@ -62,7 +62,7 @@ Every item is in `compose.yaml` or the config, and `smoke.sh` asserts the ones m
 
 | | Setting | Why |
 |---|---|---|
-| ✔ | Image pinned by digest (`mancube/eggrd:0.8.0@sha256:ed869457…cda01`) | A tag can move; the digest is what was tested. The 0.8.0 index covers amd64 and arm64. |
+| ✔ | Image pinned by digest (`mancube/eggrd:0.8.1@sha256:eff41e12…56e03`) | A tag can move; the digest is what was tested. The 0.8.1 index covers amd64 and arm64. |
 | ✔ | `read_only: true`, `tmpfs: /tmp` | Nothing in the image is writable; state lives on one named volume. |
 | ✔ | `cap_drop: [ALL]`, `cap_add: [NET_BIND_SERVICE]` | A non-root process may bind 443 and 80, and do nothing else privileged. |
 | ✔ | `security_opt: no-new-privileges` | No setuid escalation, ever. |

@@ -5,7 +5,7 @@
 # IPv6. Not run where it was written (no IPv6 in that kernel): matrix.sh leaves it out by default.
 services:
   edge-v6:
-    image: ${EGGRD_IMAGE:-docker.io/mancube/eggrd:0.8.0@sha256:ed869457195d2c3b1d42a30e51468f1cffe6975feb78ae5cecec16a15a2cda01}
+    image: ${EGGRD_IMAGE:-docker.io/mancube/eggrd:0.8.1@sha256:eff41e121c5f10bca132a591e7ac144c2f2367c66c7e2124bc07a09628356e03}
     command: ["--config", "/etc/edgeguard/edgeguard-v6.toml"]
     user: "65532:65532"
     read_only: true

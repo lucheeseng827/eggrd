@@ -12,7 +12,7 @@
 #   FORCE=1 …                             # take down a stack of the same project name first (one
 #                                         # kept with KEEP=1, or another run's)
 #
-# Without EGGRD_IMAGE it runs the released 0.8.0 (smoke-lib's default).
+# Without EGGRD_IMAGE it runs the released 0.8.1 (smoke-lib's default).
 # The stack's networks have fixed subnets, so one runs at a time: a stack of
 # the project already there is refused, not removed, unless FORCE=1; the run takes down only the
 # stack it started.

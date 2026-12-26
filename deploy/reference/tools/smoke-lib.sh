@@ -9,7 +9,7 @@ set -euo pipefail
 # Git Bash on Windows rewrites container paths (/etc/... -> C:/Program Files/Git/etc/...).
 export MSYS_NO_PATHCONV=1
 
-EGGRD_IMAGE="${EGGRD_IMAGE:-docker.io/mancube/eggrd:0.8.0@sha256:ed869457195d2c3b1d42a30e51468f1cffe6975feb78ae5cecec16a15a2cda01}"
+EGGRD_IMAGE="${EGGRD_IMAGE:-docker.io/mancube/eggrd:0.8.1@sha256:eff41e121c5f10bca132a591e7ac144c2f2367c66c7e2124bc07a09628356e03}"
 REF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then

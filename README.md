@@ -1116,8 +1116,12 @@ gazetteer_terms = ["Project Apollo", "Acme Corp"]   # dictionary deny-list (Aho-
   canonicalized value (formatting like `123-45-6789` vs `123 45 6789` collapses to one token) so the
   same value redacts identically for the life of the process — correlatable without exposing it, and
   the SipHash key never leaves the box, so the token can't be brute-forced back to low-entropy PII.
-- **Streaming.** Streamed completions are scanned frame-by-frame with a 256-byte carry buffer so a
-  secret split across two SSE frames is still caught. With `stream_redact = true` (redact mode), the
+- **Streaming.** Streamed completions are scanned as raw bytes with a 256-byte carry buffer, so a
+  value cut by a network read is still caught. **Known limitation (0.8.0): a value split across two
+  token deltas is not.** Each piece sits in its own `data: {…}` frame, and the scan does not join
+  the deltas. Models stream a few characters per delta, so do not rely on DLP for a streamed
+  answer in any mode (`report`, `redact`, `block`, or `reversible`, whose placeholders then reach
+  the client unrestored). Where it matters, refuse or avoid `"stream": true`. With `stream_redact = true` (redact mode), the
   stream is also **rewritten** — deterministic spans only; the ML NER family never runs on the stream.
   In `block` mode a `text/event-stream` response can't fail closed frame-by-frame (a stream can't be
   un-sent), so it is **buffered and judged whole** like any other response — block trades streaming for
@@ -1180,8 +1184,8 @@ sequenceDiagram
 ```
 
 **Streaming call flow** (outbound SSE, `redact` mode with `stream_redact = true`). `CountingBody::poll_frame`
-drives a `DlpStreamScanner` per frame; a boundary tail is held in a 256-byte carry so a span split
-across frames is rewritten whole, and `flush` empties that carry before trailers / end-of-stream:
+drives a `DlpStreamScanner` per frame; a boundary tail is held in a 256-byte carry so a span cut
+by a read boundary is rewritten whole (not one split across token deltas: see the limitation above), and `flush` empties that carry before trailers / end-of-stream:
 
 ```mermaid
 sequenceDiagram

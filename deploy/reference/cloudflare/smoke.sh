@@ -21,7 +21,7 @@ HOST=app.example.test
 CONTAINERS=(egref-cf-origin egref-cf-cf egref-cf-app)
 VOL=egref-cf-config
 
-WORK="$(mktemp -d)"
+WORK="$(mktemp -d)"; chmod 755 "$WORK"   # the edge runs as uid 65532 and reads its config from here
 cleanup() {
   if [ "${KEEP:-0}" = 1 ]; then note "KEEP=1: containers egref-cf-* left up"; return; fi
   "$E" rm -f "${CONTAINERS[@]}" >/dev/null 2>&1 || true

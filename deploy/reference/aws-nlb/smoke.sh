@@ -15,7 +15,7 @@ TLS=(--resolve "$HOST:$HP:127.0.0.1" -k -H "Host: $HOST")
 ADMIN=http://127.0.0.1:39090
 STATS="http://127.0.0.1:38404/stats;csv"
 
-WORK="$(mktemp -d)"
+WORK="$(mktemp -d)"; chmod 755 "$WORK"   # the edge runs as uid 65532 and reads its config from here
 cleanup() {
   if [ "${KEEP:-0}" = 1 ]; then note "KEEP=1: containers egref-nlb-* left up"; return; fi
   "$E" rm -f egref-nlb-lb egref-nlb-edge egref-nlb-app >/dev/null 2>&1 || true

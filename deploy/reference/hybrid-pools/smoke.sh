@@ -2,13 +2,8 @@
 # Smoke test for the hybrid-pools reference: ACME through the egress proxy, upstream mTLS, and
 # every pool behaviour the config sets up. Docker or Podman. KEEP=1 leaves the stack up.
 #
-# The egress proxy is eggrd in egress mode (0.8, not released yet), so EGGRD_IMAGE is required:
+# The egress proxy is eggrd in egress mode (0.8 or later). Without EGGRD_IMAGE both run the released 0.8.0:
 #   EGGRD_IMAGE=eggrd:dev ./smoke.sh      # an image built from this tree: docker build -t eggrd:dev .
-# (smoke-lib's default is 0.7.0, which has no egress mode.)
-if [ -z "${EGGRD_IMAGE:-}" ]; then
-  echo "smoke.sh: set EGGRD_IMAGE to an eggrd 0.8 image (in the crate root: docker build -t eggrd:dev .)" >&2
-  exit 2
-fi
 export EGGRD_IMAGE
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../tools/smoke-lib.sh"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

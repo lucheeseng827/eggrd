@@ -6,6 +6,16 @@ All notable changes to EdgeGuard are documented here. The format is based on
 
 ## [Unreleased]
 
+- **Known limitation, LLM DLP on streamed answers:** a value split across two token deltas is not
+  caught in any `[llm.dlp]` mode, and `reversible` placeholders split that way are not restored.
+  Found in the 0.8.0 field run; the README and CONFIG said it was covered. Buffered answers are not
+  affected.
+- **Monitoring bundle 1.10.0:** a new Egress dashboard (`edgeguard-egress.json`); on the LLM
+  dashboard, the response cache and the name model; on API usage, TLS key-exchange groups (post-quantum
+  or classical) and log and trace shipping; on Overview, CSP reports dropped or not forwarded.
+- The reference deployments run eggrd 0.8.0 by digest; the egress ones no longer need an image built
+  from the tree.
+
 ## [0.8.0] — 2026-12-26
 
 eggrd 0.8.0: egress mode, HTTP/2 and gRPC, and an LLM response cache. This section is written for an

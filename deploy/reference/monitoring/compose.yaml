@@ -1,5 +1,5 @@
 # eggrd 0.7 reference: Prometheus + Grafana with the monitoring bundle (../../../monitoring),
-# plus this setup's dashboard and alert for the 0.7 listener series, against a live 0.7.0 edge
+# plus this setup's dashboard and alert for the 0.7 listener series, against a live 0.8.0 edge
 # with traffic. See README.md; ./smoke.sh runs and checks it.
 #
 # To monitor your own edges, keep prometheus + grafana and point prometheus/prometheus.yml at
@@ -15,7 +15,7 @@ x-hardened: &hardened
 services:
   edge:
     <<: *hardened
-    image: docker.io/mancube/eggrd:0.7.0@sha256:b19278b379a457e626954e148effffa2fe559613d55ff497fdaa862c8c4096f6
+    image: docker.io/mancube/eggrd:0.8.0@sha256:ed869457195d2c3b1d42a30e51468f1cffe6975feb78ae5cecec16a15a2cda01
     command: ["--config", "/etc/edgeguard/edgeguard.toml"]
     user: "65532:65532"
     cap_add: ["NET_BIND_SERVICE"]

@@ -12,14 +12,10 @@
 #   FORCE=1 …                             # take down a stack of the same project name first (one
 #                                         # kept with KEEP=1, or another run's)
 #
-# eggrd 0.8 is not released yet, so EGGRD_IMAGE is required (smoke-lib's default is 0.7.0, which
-# has no egress mode). The stack's networks have fixed subnets, so one runs at a time: a stack of
+# Without EGGRD_IMAGE it runs the released 0.8.0 (smoke-lib's default).
+# The stack's networks have fixed subnets, so one runs at a time: a stack of
 # the project already there is refused, not removed, unless FORCE=1; the run takes down only the
 # stack it started.
-if [ -z "${EGGRD_IMAGE:-}" ]; then
-  echo "smoke.sh: set EGGRD_IMAGE to an eggrd 0.8 image (in the crate root: docker build -t eggrd:dev .)" >&2
-  exit 2
-fi
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../tools/smoke-lib.sh"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$HERE"

@@ -1,9 +1,9 @@
-# Reference: Prometheus + Grafana with monitoring bundle 1.8.0
+# Reference: Prometheus + Grafana with monitoring bundle 1.10.0
 
-Prometheus and Grafana for eggrd 0.7.0, built on the repository's monitoring bundle
-(`monitoring/`, version 1.8.0: the Overview and API-usage dashboards, the alert rules and the
+Prometheus and Grafana for eggrd 0.8.0, built on the repository's monitoring bundle
+(`monitoring/`, version 1.10.0: the Overview, API-usage, LLM and Egress dashboards, the alert rules and the
 per-route SLO rules), plus a dashboard and an alert for the listener series new in 0.7. `./smoke.sh` brings it up against a
-live 0.7.0 edge with traffic and checks that every series, alert and dashboard is there.
+live 0.8.0 edge with traffic and checks that every series, alert and dashboard is there.
 
 ## When to use it
 
@@ -67,7 +67,7 @@ ports on a private network, and set `GF_SECURITY_ADMIN_PASSWORD` from a secret.
 
 | Check | Expect |
 |---|---|
-| Bundle version | `monitoring/VERSION` is `1.8.0` |
+| Bundle version | `monitoring/VERSION` is `1.10.0` |
 | `doctor`, `promtool test rules` on `rules-0.7.test.yml` and the bundle's `alerts.test.yml` | pass |
 | `up{job="edgeguard"}` | 1 |
 | Loaded alerts | the bundle's (e.g. `EdgeGuardProxyProtocolRefused`, `EdgeGuardUpstreamPoolDown`, `EdgeGuardConnectionsNearCap`, `EdgeGuardCrlStale`, `EdgeGuardRouteLatencyRegression`, `EdgeGuardTlsHandshakeFailureRatio`) and `rules-0.7.yml`'s `EdgeGuardForwardedForFallback` |

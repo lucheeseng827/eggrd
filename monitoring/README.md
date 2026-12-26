@@ -112,9 +112,11 @@ It assumes the standard EdgeGuard metric names (`edgeguard_requests_total`,
 `edgeguard_waf_hits_total`, `edgeguard_csp_reports_total`) — no relabeling required. The
 **API usage** dashboard
 ([`grafana/dashboards/edgeguard-api-usage.json`](grafana/dashboards/edgeguard-api-usage.json))
-and the **LLM** dashboard
-([`grafana/dashboards/edgeguard-llm.json`](grafana/dashboards/edgeguard-llm.json)) import the
-same way.
+the **LLM** dashboard
+([`grafana/dashboards/edgeguard-llm.json`](grafana/dashboards/edgeguard-llm.json)) and the
+**Egress** dashboard, for an edge with `[egress]` on
+([`grafana/dashboards/edgeguard-egress.json`](grafana/dashboards/edgeguard-egress.json)), import
+the same way.
 
 ### Metrics referenced
 
@@ -282,5 +284,6 @@ monitoring/
     └── dashboards/
         ├── edgeguard-overview.json      # the reference dashboard (publishable template)
         ├── edgeguard-api-usage.json     # routes, upstreams, edge overhead, consumers
-        └── edgeguard-llm.json           # LLM requests, tokens, spend, latency, budgets, providers
+        ├── edgeguard-llm.json           # LLM requests, tokens, spend, latency, budgets, cache
+        └── edgeguard-egress.json        # egress mode: outcomes, refusals, bytes, destinations
 ```

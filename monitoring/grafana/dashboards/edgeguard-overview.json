@@ -516,6 +516,24 @@
           "expr": "sum(rate(edgeguard_csp_reports_total[$__rate_interval]))",
           "legendFormat": "csp reports",
           "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (reason) (rate(edgeguard_csp_reports_dropped_total[$__rate_interval])) > 0",
+          "refId": "B",
+          "legendFormat": "dropped: {{reason}}"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum(rate(edgeguard_csp_forward_requests_total{result=\"error\"}[$__rate_interval])) > 0",
+          "refId": "C",
+          "legendFormat": "forward failed"
         }
       ],
       "title": "CSP reports",

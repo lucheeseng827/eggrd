@@ -9,7 +9,7 @@
 # as a NetworkPolicy enforces it on Kubernetes (the Helm chart's
 # examples/networkpolicy-egress-only-way-out.yaml).
 #
-# eggrd 0.8 is not released yet: EGGRD_IMAGE names an image built from this tree
+# eggrd 0.8.0, pinned by digest: EGGRD_IMAGE names another image, such as a build of this tree
 # (`docker build -t eggrd:dev .` in the crate root).
 name: ${COMPOSE_PROJECT_NAME:-eggrd-egress}
 
@@ -22,7 +22,7 @@ x-hardened: &hardened
 services:
   edge:
     <<: *hardened
-    image: ${EGGRD_IMAGE:-eggrd:dev}
+    image: ${EGGRD_IMAGE:-docker.io/mancube/eggrd:0.8.0@sha256:ed869457195d2c3b1d42a30e51468f1cffe6975feb78ae5cecec16a15a2cda01}
     command: ["--config", "/etc/edgeguard/edgeguard.toml"]
     user: "65532:65532"
     restart: unless-stopped

@@ -9,7 +9,7 @@
 # "site" and "outside". So proxy-only egress is enforced by the topology, not by host rules: a
 # process in the edge cannot reach anything the proxy does not let through. smoke.sh checks it.
 #
-# eggrd 0.8 (egress mode) is not released yet: EGGRD_IMAGE names an image built from this tree
+# eggrd 0.8.0, pinned by digest: EGGRD_IMAGE names another image, such as a build of this tree
 # (`docker build -t eggrd:dev .` in the crate root), for the edge and the proxy alike.
 #
 # Needs ./pki (or PKI_DIR): ../tools/mkpki.sh ./pki, plus pebble-minica.pem from the Pebble
@@ -29,7 +29,7 @@ x-nginx: &nginx
 services:
   edge:
     <<: *hardened
-    image: ${EGGRD_IMAGE:-eggrd:dev}
+    image: ${EGGRD_IMAGE:-docker.io/mancube/eggrd:0.8.0@sha256:ed869457195d2c3b1d42a30e51468f1cffe6975feb78ae5cecec16a15a2cda01}
     command: ["--config", "/etc/edgeguard/edgeguard.toml"]
     user: "65532:65532"
     cap_add: ["NET_BIND_SERVICE"]         # :443, and :80 for the HTTP-01 challenge
@@ -106,7 +106,7 @@ services:
   # run; kept as the importer's input and a test fixture). The directory is mounted, for reload.
   egress:
     <<: *hardened
-    image: ${EGGRD_IMAGE:-eggrd:dev}
+    image: ${EGGRD_IMAGE:-docker.io/mancube/eggrd:0.8.0@sha256:ed869457195d2c3b1d42a30e51468f1cffe6975feb78ae5cecec16a15a2cda01}
     command: ["--config", "/etc/edgeguard/edgeguard.toml"]
     user: "65532:65532"
     restart: unless-stopped

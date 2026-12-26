@@ -1,6 +1,6 @@
 # Reference: Kubernetes (kustomize)
 
-eggrd 0.7.0 as the edge of a Kubernetes cluster, in its own namespace, in front of an app in a
+eggrd 0.8.0 as the edge of a Kubernetes cluster, in its own namespace, in front of an app in a
 `restricted` namespace, with default-deny NetworkPolicies. Two variants:
 
 | Variant | `kubectl apply -k` | For |
@@ -41,7 +41,7 @@ On AWS, use `../aws-nlb` (NLB with PROXY protocol) or `../aws-alb` (ALB) on top 
    upstream (`server.upstream`) and the app in `base/app.yaml` with yours.
 2. Set your cluster's CIDRs in `base/networkpolicies.yaml` (pod, service; see the EKS note there).
 3. Run `doctor` on the config with the pinned image (0 errors):
-   `docker run --rm -v "$PWD/base/config:/cfg:ro" mancube/eggrd:0.7.0@sha256:b19278b379a457e626954e148effffa2fe559613d55ff497fdaa862c8c4096f6 doctor --config /cfg/edgeguard.toml`
+   `docker run --rm -v "$PWD/base/config:/cfg:ro" mancube/eggrd:0.8.0@sha256:ed869457195d2c3b1d42a30e51468f1cffe6975feb78ae5cecec16a15a2cda01 doctor --config /cfg/edgeguard.toml`
 4. LoadBalancer variant: create the TLS Secret, then apply.
    ```bash
    kubectl create namespace eggrd-edge --dry-run=client -o yaml | kubectl apply -f -
@@ -58,7 +58,7 @@ On AWS, use `../aws-nlb` (NLB with PROXY protocol) or `../aws-alb` (ALB) on top 
 
 | | What | Where |
 |---|---|---|
-| ✔ | Image pinned by the 0.7.0 index digest | `base/edge.yaml` |
+| ✔ | Image pinned by the 0.8.0 index digest | `base/edge.yaml` |
 | ✔ | `runAsNonRoot` (65532), `readOnlyRootFilesystem`, `allowPrivilegeEscalation: false`, `seccompProfile: RuntimeDefault`, every capability dropped but `NET_BIND_SERVICE` | `base/edge.yaml` |
 | ✔ | Binds 443/80 as non-root via the safe sysctl `net.ipv4.ip_unprivileged_port_start=0` (allowed by `restricted`) and `NET_BIND_SERVICE` | `base/edge.yaml` |
 | ✔ | `automountServiceAccountToken: false` (eggrd never talks to the API server) | both Deployments |

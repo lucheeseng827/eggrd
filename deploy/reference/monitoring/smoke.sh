@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Smoke test for the monitoring reference: the rules pass promtool (bundle and these), the stack
-# comes up, Prometheus scrapes the 0.7.0 edge and has loaded every alert, the 0.7 series have
+# comes up, Prometheus scrapes the 0.8.0 edge and has loaded every alert, the 0.7 series have
 # data, and Grafana has provisioned the bundle's dashboards and this one. Docker or Podman.
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../tools/smoke-lib.sh"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -19,7 +19,7 @@ trap cleanup EXIT
 PT=("$E" run --rm --entrypoint promtool docker.io/prom/prometheus:v2.54.1)
 
 step "rules and config"
-check "monitoring bundle version" 1.8.0 "$(tr -d '\r\n' < "$BUNDLE/VERSION")"
+check "monitoring bundle version" 1.10.0 "$(tr -d '\r\n' < "$BUNDLE/VERSION")"
 DOCTOR_ARGS=(-e EDGEGUARD_API_KEYS=demo-key-alpha)   # the keys come from the environment, as in compose
 doctor "$HERE/config"
 "$E" run --rm --entrypoint promtool -v "$(hostpath "$HERE/prometheus"):/r:ro" -w /r docker.io/prom/prometheus:v2.54.1 test rules rules-0.7.test.yml >/dev/null 2>&1 \

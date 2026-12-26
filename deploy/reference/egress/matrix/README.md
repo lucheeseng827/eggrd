@@ -16,8 +16,8 @@ Each client runs once per **pass**, each pass through an eggrd of its own:
 | `chained` | `edge-chained`, the same list with Squid 6.13 as `egress.parent` | all nine | chaining (I4): every client through eggrd then Squid; Squid's access log must name `listed.example` only, from eggrd only, and Squid's refusal of a `CONNECT` must come back as eggrd's `parent-refused` |
 | `v6` | `edge-v6` (`compose.ipv6.yaml`), only with `IPV6=1` | curl | IPv6 both ways (EGRESS-MODE's risk 4): **not run yet**, see below |
 
-eggrd 0.8 is not released yet, so the stack runs an image built from this tree:
-`docker build -t eggrd:dev .` in the crate root, then `EGGRD_IMAGE=eggrd:dev ./matrix.sh`.
+Needs eggrd 0.8 (egress mode). `./matrix.sh` runs the released 0.8.0, pinned by digest;
+`EGGRD_IMAGE=eggrd:dev ./matrix.sh` runs a build of this tree (`docker build -t eggrd:dev .` in the crate root).
 
 ## Architecture
 

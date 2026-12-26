@@ -35,7 +35,7 @@ services:
   # ships. The certificate panels and alerts (edgeguard_tls_cert_*) stay empty here: this demo
   # serves plain HTTP. For the 0.7 TLS listener series as well, see deploy/reference/monitoring.
   edgeguard:
-    image: docker.io/mancube/eggrd:0.7.0@sha256:b19278b379a457e626954e148effffa2fe559613d55ff497fdaa862c8c4096f6
+    image: docker.io/mancube/eggrd:0.8.0@sha256:ed869457195d2c3b1d42a30e51468f1cffe6975feb78ae5cecec16a15a2cda01
     command: ["--config", "/etc/edgeguard/edgeguard.toml"]
     depends_on:
       - upstream

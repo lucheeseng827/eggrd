@@ -64,6 +64,7 @@ prep "$HERE/configs/trusted-proxy-names.toml" e5
 "$E" run -d --name egref-alb-app --network "$NET" --network-alias whoami.eggrd-app.svc.cluster.local \
   --read-only --cap-drop ALL --user 65532:65532 docker.io/traefik/whoami:v1.10.3 --port 8000 >/dev/null
 for e in e1 e2 e4 e5; do
+  mkdir -p "$WORK/$e/pki" # Docker cannot create the nested mount point on a read-only mount
   "$E" run -d --name "egref-alb-$e" --network "$NET" --network-alias "$e" --read-only --tmpfs /tmp \
     --user 65532:65532 --cap-drop ALL --cap-add NET_BIND_SERVICE \
     -v "$(hostpath "$WORK/$e"):/etc/eggrd:ro" -v "$(hostpath "$WORK/pki"):/etc/eggrd/pki:ro" \

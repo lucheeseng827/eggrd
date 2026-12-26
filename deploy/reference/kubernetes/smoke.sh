@@ -50,7 +50,7 @@ trap cleanup EXIT
 
 render() { # dir -> stdout, with the optional image override
   k kustomize "$WORK/$1" | if [ -n "${EGGRD_IMAGE_OVERRIDE:-}" ]; then
-    sed "s#image: docker.io/mancube/eggrd:0.7.0@sha256:[0-9a-f]*#image: $EGGRD_IMAGE_OVERRIDE#"
+    sed "s#image: docker.io/mancube/eggrd:0.8.0@sha256:[0-9a-f]*#image: $EGGRD_IMAGE_OVERRIDE#"
   else cat; fi
 }
 

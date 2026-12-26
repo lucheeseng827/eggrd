@@ -1,4 +1,4 @@
-# The edge: eggrd 0.7.0, two replicas, `restricted`-compliant: non-root, read-only root, every
+# The edge: eggrd 0.8.0, two replicas, `restricted`-compliant: non-root, read-only root, every
 # capability dropped but NET_BIND_SERVICE. It listens on 443 and 80 inside the pod because the
 # redirect listener writes server.port into its Location: an edge on 8443 behind a Service on 443
 # would send plaintext visitors to https://host:8443/.
@@ -42,8 +42,8 @@ spec:
           labelSelector: { matchLabels: { app: eggrd } }
       containers:
         - name: eggrd
-          # Pinned by digest: the multi-arch 0.7.0 index.
-          image: docker.io/mancube/eggrd:0.7.0@sha256:b19278b379a457e626954e148effffa2fe559613d55ff497fdaa862c8c4096f6
+          # Pinned by digest: the multi-arch 0.8.0 index.
+          image: docker.io/mancube/eggrd:0.8.0@sha256:ed869457195d2c3b1d42a30e51468f1cffe6975feb78ae5cecec16a15a2cda01
           args: ["--config", "/etc/eggrd/edgeguard.toml"]
           env:
             - { name: RUST_LOG, value: info }

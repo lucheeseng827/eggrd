@@ -35,10 +35,6 @@
 # there is refused, not removed, unless FORCE=1; the run takes down only the stack it started.
 # The built images are kept for the next run (`<engine> rmi eggrd-matrix-requests:local
 # eggrd-matrix-undici:local eggrd-matrix-playwright:local` removes them).
-if [ -z "${EGGRD_IMAGE:-}" ]; then
-  echo "matrix.sh: set EGGRD_IMAGE to an eggrd 0.8 image (in the crate root: docker build -t eggrd:dev .)" >&2
-  exit 2
-fi
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../../tools/smoke-lib.sh"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$HERE"

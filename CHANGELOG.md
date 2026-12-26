@@ -6,6 +6,59 @@ All notable changes to EdgeGuard are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.8.0] — 2026-12-26
+
+eggrd 0.8.0: egress mode, HTTP/2 and gRPC, and an LLM response cache. This section is written for an
+upgrade from 0.7.3. It collects 0.8.0-rc.1, the published release candidate, and 0.8.0-rc.2, which
+was never tagged; nothing but the version has changed since. The `[0.8.0-rc.2]` and `[0.8.0-rc.1]`
+sections below hold the full list.
+
+- **Egress mode** (`[egress]`, experimental): eggrd as a forward proxy that lets workloads reach only
+  the destinations you list, per signed-in caller if you want, through a parent proxy if you have
+  one, with an importer for a Squid config (`edgeguard egress import`).
+- **HTTP/2 over TLS** to clients, **gRPC** to upstreams (`protocol = "http2"`), and post-quantum key
+  exchange on by default.
+- **An exact-match LLM response cache** (`[llm.cache]`, off by default).
+- **`edgeguard check <url>`** grades what a running site serves.
+- **Connectors** (`edgeguard connect`, experimental) for an app with no inbound route.
+- **Static Linux binaries** on the GitHub release, each with a checksum and a Sigstore bundle.
+
+### Security
+
+- `serde_json` 1.0.157 (RUSTSEC-2026-0649, -0650, -0659): a crafted JSON body could abort the
+  process. Upgrade from any earlier release.
+
+### Upgrading from 0.7.3
+
+- **Unnamed API keys get a new consumer id, once.** Access logs, consumer series and usage reports
+  show them under new ids. Give each key a name (`{ name = "ci-runner", key = "sk_..." }`) to keep
+  ids stable from here on.
+- **A rolling upgrade on one shared Redis** counts an unnamed key under both ids, so its
+  `ratelimit.per_key` budget is in effect doubled until the last old replica is gone.
+- **Managed mode:** do not push named keys until every edge runs 0.8.0, and take them out of the
+  policy before rolling an edge back. An older edge refuses such a policy.
+- **Dashboards and alerts:** `ip_denied`, `cors_preflight` and `ws_upgrade` have their own `outcome`
+  on `edgeguard_requests_total`; the `other` series is gone.
+- **Tracing:** the caller's sampled flag now decides whether a request is recorded, so more spans may
+  be sent. `tracing.follow_parent = false` keeps the old behaviour.
+- **PROXY protocol v2:** a header whose TLVs run past its end is refused, and the connection closed.
+
+## [0.8.0-rc.2] — 2026-12-26
+
+The second release candidate for 0.8.0: rc.1 with one fix, and `docs/CONNECT.md` corrected (a
+connector's connection already ends when its certificate does in 0.8, not from 0.9). The rest of
+0.8.0, and what to read before upgrading, is under rc.1 below. Use rc.2 for the field run.
+
+### Fixed
+
+- **Up to 45 ms less on gRPC calls, streamed answers and connector requests.** The edge left Nagle's
+  algorithm on, so when it sent something in two writes, the second waited until the other end had
+  acknowledged the first, which Linux puts off for 40 ms. That was nearly every gRPC call
+  (`protocol = "http2"`), the second piece of an answer passed on as it arrives
+  (`stream_responses`), and most requests with a body through a connector. Its connections to
+  clients, upstreams and connectors now set `TCP_NODELAY`, and so does `edgeguard connect`: upgrade
+  both ends for the last.
+
 ## [0.8.0-rc.1] — 2026-12-26
 
 The first release candidate for 0.8.0: everything since 0.7.2 (0.7.3's fixes were cut from the
@@ -3420,7 +3473,8 @@ unchanged). Ships the v0–v2.5 feature set below.
 - Added an optional `validation.max_response_body` cap so a huge upstream response can't
   OOM the proxy.
 
-[Unreleased]: https://github.com/lucheeseng827/eggrd/compare/v0.8.0-rc.1...HEAD
+[Unreleased]: https://github.com/lucheeseng827/eggrd/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/lucheeseng827/eggrd/compare/v0.7.3...v0.8.0
 [0.8.0-rc.1]: https://github.com/lucheeseng827/eggrd/compare/v0.7.3...v0.8.0-rc.1
 [0.7.3]: https://github.com/lucheeseng827/eggrd/compare/v0.7.2...v0.7.3
 [0.7.2]: https://github.com/lucheeseng827/eggrd/compare/v0.7.1...v0.7.2

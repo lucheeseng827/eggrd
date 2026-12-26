@@ -685,7 +685,8 @@ pub struct ControlPlaneCfg {
     pub poll_interval: String,
     /// How often to flush a metrics delta, e.g. `"60s"`.
     pub report_interval: String,
-    /// Forward received CSP reports to the control plane (default true).
+    /// Forward received CSP reports to the control plane (default true): folded, one request per
+    /// distinct directive and blocked URI every 10 s, with a count.
     pub forward_csp: bool,
     /// Enforce the configured quota as a **hard stop**: poll the control plane's
     /// `/v3/edge/{id}/quota` and, while the edge is over its quota, reject the edge's

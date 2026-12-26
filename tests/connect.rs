@@ -42,7 +42,7 @@ async fn app(name: &'static str) -> String {
         ));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    tokio::spawn(async move { axum::serve(listener, app).tcp_nodelay(true).await.unwrap() });
     format!("http://{addr}")
 }
 
@@ -125,6 +125,7 @@ async fn edge_with(mut cfg: Config, pki: &Pki, tune: impl FnOnce(&mut Settings))
             tcp,
             router.into_make_service_with_connect_info::<SocketAddr>(),
         )
+        .tcp_nodelay(true)
         .await
         .unwrap()
     });
@@ -289,6 +290,43 @@ impl Relay {
     }
 }
 
+/// A request's head and its body are two writes, and so is each piece of a streamed answer. Nagle's
+/// algorithm held the second until the first was acknowledged, up to 40 ms later.
+#[tokio::test]
+async fn nothing_waits_in_the_tunnel_for_what_went_before_it_to_be_acknowledged() {
+    let ca = Ca::new("connect-ca");
+    let pki = Pki::new(&ca);
+    let edge = edge(streaming("connector://orders"), &pki).await;
+    let leaf = ca.client_with(vec![uri(ORDERS)], "orders", 2);
+    let _connector = connector(&pki.connector(edge.connect, &leaf, &pki.ca, &slow_app().await));
+    edge.until_ready(200, 5).await;
+
+    let client = edgeguard::tls::reqwest_client();
+    let url = |path: &str| format!("http://{}{path}", edge.public);
+    let (mut posts, mut waits) = (Vec::new(), Vec::new());
+    for _ in 0..40 {
+        let sent = Instant::now();
+        let post = client.post(url("/")).body("a body").send().await.unwrap();
+        assert_eq!(post.text().await.unwrap(), "quick");
+        posts.push(sent.elapsed());
+    }
+    for _ in 0..20 {
+        let mut ticks = client.get(url("/ticks")).send().await.unwrap();
+        let mut longest = Duration::ZERO;
+        let mut last = Instant::now();
+        while ticks.chunk().await.unwrap().is_some() {
+            longest = longest.max(last.elapsed());
+            last = Instant::now();
+        }
+        waits.push(longest);
+    }
+    // Some may be late on a busy machine. Nagle's algorithm delays half the requests or more, and
+    // every answer.
+    let held = |t: &[Duration]| t.iter().filter(|t| t.as_millis() >= 30).count();
+    assert!(held(&posts) < 10, "requests with a body: {posts:?}");
+    assert!(held(&waits) < 10, "longest waits in an answer: {waits:?}");
+}
+
 /// A resumed TLS session brings back the certificate of the handshake it resumes without checking
 /// it again, so a connector whose certificate has expired since must not be able to resume.
 #[tokio::test]
@@ -329,9 +367,9 @@ fn streaming(upstream: &str) -> Config {
 }
 
 /// An app whose answers take time: `/late` waits 8 s and then answers, `/slow` answers at once and
-/// ends its body 8 s later, `/endless` never ends its body.
+/// ends its body 8 s later, `/endless` never ends its body, `/ticks` sends 10 pieces 5 ms apart.
 async fn slow_app() -> String {
-    async fn body(chunks: Option<u32>) -> axum::response::Response {
+    async fn body(chunks: Option<u32>, every: u64) -> axum::response::Response {
         let (mut tx, body) = http_body_util::channel::Channel::<Bytes>::new(1);
         tokio::spawn(async move {
             let mut sent = 0;
@@ -340,7 +378,7 @@ async fn slow_app() -> String {
                     return;
                 }
                 sent += 1;
-                tokio::time::sleep(Duration::from_millis(500)).await;
+                tokio::time::sleep(Duration::from_millis(every)).await;
             }
         });
         axum::response::Response::new(axum::body::Body::new(body))
@@ -353,12 +391,13 @@ async fn slow_app() -> String {
                 "late"
             }),
         )
-        .route("/slow", any(|| body(Some(16))))
-        .route("/endless", any(|| body(None)))
+        .route("/slow", any(|| body(Some(16), 500)))
+        .route("/endless", any(|| body(None, 500)))
+        .route("/ticks", any(|| body(Some(10), 5)))
         .fallback(any(|| async { "quick" }));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    tokio::spawn(async move { axum::serve(listener, app).tcp_nodelay(true).await.unwrap() });
     format!("http://{addr}")
 }
 

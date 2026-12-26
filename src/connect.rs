@@ -385,6 +385,7 @@ impl Listener {
                 }
                 accepted = self.tcp.accept() => match accepted {
                     Ok((tcp, peer)) => {
+                        let _ = tcp.set_nodelay(true);
                         let Ok(slot) = Arc::clone(&handshakes).try_acquire_owned() else {
                             tracing::debug!(%peer, "closed a connection to the connect port: too many handshakes in progress");
                             continue;
@@ -787,6 +788,7 @@ impl Connector {
             .await
             .context("connecting to the edge timed out")?
             .with_context(|| format!("connecting to the edge at {}", self.edge))?;
+        let _ = tcp.set_nodelay(true);
         let tls = tokio::time::timeout(
             HANDSHAKE_TIMEOUT,
             self.tls.connect(self.server_name.clone(), tcp),

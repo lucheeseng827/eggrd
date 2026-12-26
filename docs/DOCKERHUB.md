@@ -42,7 +42,10 @@ identity provider.
 
 | Tag | Notes |
 |---|---|
-| `latest` | newest release (= `0.7.3`) |
+| `latest` | newest release (= `0.8.0`) |
+| `0.8` | newest `0.8.x` release (= `0.8.0`) |
+| `0.8.0` | Egress mode (experimental): a forward proxy that reaches only listed destinations; HTTP/2 over TLS, gRPC to upstreams, post-quantum key exchange on by default; an exact-match LLM response cache; `edgeguard check <url>`; named API keys; and a security fix, a crafted JSON body that could abort the process (**see the upgrade note**) |
+| `0.8.0-rc.1` | prerelease of 0.8.0, superseded by it |
 | `0.7` | newest `0.7.x` release (= `0.7.3`) |
 | `0.7.3` | Security and fix release: the ACME account key is written `0600` (it was readable by other users on the host), and a Basic-auth refusal takes as long for a missing user name as for a wrong password; argon2 hashes run off the request workers, at most `auth.max_concurrent_hashes` at once, with a good password remembered for five minutes; idle upstream connections close after 4 s; an in-place ConfigMap edit is hot-reloaded; a stale LLM budget ratio reads 0 (**see the upgrade note**) |
 | `0.7.2` | Security release: the CSP report sink limits each client (120 a minute, `429` past it), drops bodies that are not CSP reports, strips query strings from reported URLs, and in managed mode forwards identical reports folded into one request every 10 s instead of one request each; two new metrics for what it dropped and sent |
@@ -57,9 +60,11 @@ identity provider.
 | `0.2.1` | cookie-hardening opt-out (`httponly_cookie_exempt`) for JS-readable / double-submit CSRF cookies |
 | `0.2.0` | per-path upstreams, request IDs, gzip, WebSocket passthrough, IP access lists |
 
-There is no `0.6.0` image (its hardening shipped in 0.7.0) and no `0.7.0-rc.2` image.
+There is no `0.6.0` image (its hardening shipped in 0.7.0) and no `0.7.0-rc.2` or `0.8.0-rc.2` image.
 
-Pin a version in production: `mancube/eggrd:0.7.3`.
+Pin a version in production: `mancube/eggrd:0.8.0`.
+
+> **Upgrading from 0.7.3 to 0.8.0.** No config change is required. Unnamed API keys get a new consumer id once, in logs, metrics and usage reports; name them to keep ids stable. In managed mode, do not push named keys until every edge runs 0.8.0. `edgeguard_requests_total` no longer has `outcome="other"`: `ip_denied`, `cors_preflight` and `ws_upgrade` have their own. A trace the caller sampled is now recorded whatever `sample_rate` says (`tracing.follow_parent = false` for the old behaviour).
 
 > **Upgrading from 0.7.2 to 0.7.3.** No config change. Idle upstream connections now close after 4 s (`validation.upstream_pool_idle_timeout`, `"0"` for no limit). With Basic auth and argon2 hashes, a request that needs a hash while every slot is taken gets `503` with `Retry-After: 1`. At startup with ACME on, a loose `account.json` or `tls.key_path` is made `0600`, with a warning.
 
@@ -138,7 +143,7 @@ Pin a version in production: `mancube/eggrd:0.7.3`.
 ```bash
 docker run -p 8080:8080 \
   -e UPSTREAM=http://app.internal:3000 \
-  mancube/eggrd:0.7.3 --config /etc/edgeguard/edgeguard.toml
+  mancube/eggrd:0.8.0 --config /etc/edgeguard/edgeguard.toml
 ```
 
 Bring your own config (overrides the baked-in default):
@@ -147,7 +152,7 @@ Bring your own config (overrides the baked-in default):
 docker run -p 8080:8080 \
   -e UPSTREAM=http://app.internal:3000 \
   -v "$PWD/edgeguard.toml:/etc/edgeguard/edgeguard.toml:ro" \
-  mancube/eggrd:0.7.3 --config /etc/edgeguard/edgeguard.toml
+  mancube/eggrd:0.8.0 --config /etc/edgeguard/edgeguard.toml
 ```
 
 > ⚠️ The shipped config's `users` value is a **non-working placeholder** — set a real credential before exposing anything (see [Auth](#auth--secrets)).
@@ -155,7 +160,7 @@ docker run -p 8080:8080 \
 **Co-process mode** (EdgeGuard supervises your app as PID 1) needs your app in the same image. Copy the binary into your app's image instead of running this one directly:
 
 ```dockerfile
-COPY --from=mancube/eggrd:0.7.3 /usr/local/bin/edgeguard /usr/local/bin/edgeguard
+COPY --from=mancube/eggrd:0.8.0 /usr/local/bin/edgeguard /usr/local/bin/edgeguard
 ENTRYPOINT ["/usr/local/bin/edgeguard", "--config", "/etc/edgeguard/edgeguard.toml", "--wrap", "node server.js"]
 ```
 
@@ -219,7 +224,7 @@ Use `ADMIN_PORT` to move these onto a private listener and keep them off the pub
 Hash a password with the built-in helper (distroless has no shell — pass `--hash` as an arg, feed the password on stdin):
 
 ```bash
-echo -n 'your-password' | docker run -i --rm mancube/eggrd:0.7.3 --hash
+echo -n 'your-password' | docker run -i --rm mancube/eggrd:0.8.0 --hash
 # paste the $argon2id$... string as the user's value in edgeguard.toml
 ```
 

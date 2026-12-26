@@ -197,6 +197,29 @@ async fn until_open(stats: &ListenerStats, n: usize) {
     .unwrap_or_else(|_| panic!("expected {n} open connections, saw {}", stats.open()));
 }
 
+/// Each piece of a streamed answer is a write. Nagle's algorithm held the second until the client had
+/// acknowledged the first, up to 40 ms later.
+#[tokio::test]
+async fn a_streamed_piece_does_not_wait_for_the_one_before_it_to_be_acknowledged() {
+    let srv = start(opts(None), None).await;
+    let mut s = TcpStream::connect(srv.addr).await.unwrap();
+    let mut waits = Vec::new();
+    for _ in 0..40 {
+        s.write_all(b"GET /stream?ms=3 HTTP/1.1\r\nHost: test\r\n\r\n")
+            .await
+            .unwrap();
+        let mut answer = Vec::new();
+        read_until(&mut s, "first", &mut answer).await;
+        let first = Instant::now();
+        read_until(&mut s, "last", &mut answer).await;
+        waits.push(first.elapsed());
+        read_until(&mut s, "\r\n0\r\n\r\n", &mut answer).await;
+    }
+    // Some may be late on a busy machine; Nagle's algorithm delays nearly all.
+    let held = waits.iter().filter(|w| w.as_millis() >= 30).count();
+    assert!(held < 20, "{held} of 40 pieces were held: {waits:?}");
+}
+
 // ---- header-read timeout ----------------------------------------------------------------------
 
 #[tokio::test]

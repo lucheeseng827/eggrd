@@ -665,6 +665,161 @@ fn rand8() -> [u8; 8] {
         .expect("8 bytes")
 }
 
+// ─── span shipping ────────────────────────────────────────────────────────────────────────────
+
+/// Bounded queue + background task that batches server spans into OTLP-JSON POSTs.
+///
+/// Same discipline as [`crate::logship`], for the same reason: this is fed from the response path of
+/// every request. `record` is one non-blocking `try_send` and returns; a slow or absent collector
+/// costs dropped spans, never request latency. Traces are telemetry, so the loss is bounded and
+/// counted rather than buffered without limit — an unbounded buffer on a proxy turns a collector
+/// outage into a proxy outage.
+#[derive(Clone)]
+pub struct SpanShipper {
+    tx: tokio::sync::mpsc::Sender<Span>,
+    stats: std::sync::Arc<SpanShipStats>,
+}
+
+/// Counters for the span shipper. A trace pipeline that drops silently reads, at the destination,
+/// as an absence of traffic.
+#[derive(Debug, Default)]
+pub struct SpanShipStats {
+    pub sent: std::sync::atomic::AtomicU64,
+    pub dropped_queue_full: std::sync::atomic::AtomicU64,
+    pub dropped_send_failed: std::sync::atomic::AtomicU64,
+}
+
+impl SpanShipper {
+    pub fn stats(&self) -> &std::sync::Arc<SpanShipStats> {
+        &self.stats
+    }
+
+    /// Hand a span to the shipper. Never blocks, never awaits, never fails the caller.
+    pub fn record(&self, span: impl Into<Span>) {
+        if self.tx.try_send(span.into()).is_err() {
+            self.stats
+                .dropped_queue_full
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// Build the shipper and spawn its background task. `None` when tracing is off or unconfigured;
+/// an error when its TLS or proxy settings do not load.
+pub fn spawn_span_shipper(
+    cfg: &crate::config::TracingCfg,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) -> anyhow::Result<Option<SpanShipper>> {
+    if !cfg.enabled || cfg.endpoint.trim().is_empty() {
+        return Ok(None);
+    }
+    let (http, _) = crate::outbound::builder(&cfg.outbound, "tracing", cfg.endpoint.trim())?;
+    let http = http
+        .timeout(std::time::Duration::from_millis(cfg.timeout_ms.max(100)))
+        .build()
+        .map_err(|e| anyhow::anyhow!("building the span shipper's HTTP client: {e}"))?;
+    let stats = std::sync::Arc::new(SpanShipStats::default());
+    let (tx, rx) = tokio::sync::mpsc::channel(cfg.queue_size.max(1));
+    let task = SpanShipTask {
+        http,
+        endpoint: cfg.endpoint.clone(),
+        service_name: cfg.service_name.clone(),
+        batch: cfg.batch.max(1),
+        interval: std::time::Duration::from_secs(cfg.interval_secs.max(1)),
+        stats: std::sync::Arc::clone(&stats),
+    };
+    tracing::info!(endpoint = %crate::redact::userinfo(&cfg.endpoint), batch = task.batch, "request tracing enabled");
+    tokio::spawn(task.run(rx, shutdown));
+    Ok(Some(SpanShipper { tx, stats }))
+}
+
+struct SpanShipTask {
+    http: reqwest::Client,
+    endpoint: String,
+    service_name: String,
+    batch: usize,
+    interval: std::time::Duration,
+    stats: std::sync::Arc<SpanShipStats>,
+}
+
+impl SpanShipTask {
+    async fn run(
+        self,
+        mut rx: tokio::sync::mpsc::Receiver<Span>,
+        mut shutdown: tokio::sync::watch::Receiver<bool>,
+    ) {
+        let mut buf: Vec<Span> = Vec::with_capacity(self.batch);
+        let mut tick = tokio::time::interval(self.interval);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // `interval`'s first tick completes immediately; consume it so the configured interval means
+        // what it says and the first batch of a process is not a batch of one.
+        tick.tick().await;
+
+        loop {
+            tokio::select! {
+                biased;
+                _ = shutdown.changed() => { if *shutdown.borrow() { break } }
+                got = rx.recv() => match got {
+                    Some(s) => {
+                        buf.push(s);
+                        if buf.len() >= self.batch {
+                            self.flush(&mut buf).await;
+                        }
+                    }
+                    None => break,
+                },
+                _ = tick.tick() => {
+                    if !buf.is_empty() {
+                        self.flush(&mut buf).await;
+                    }
+                }
+            }
+        }
+        // Drain on the way out: the spans around a restart are the ones most likely to explain it.
+        while let Ok(s) = rx.try_recv() {
+            buf.push(s);
+            if buf.len() >= self.batch {
+                self.flush(&mut buf).await;
+            }
+        }
+        if !buf.is_empty() {
+            self.flush(&mut buf).await;
+        }
+    }
+
+    async fn flush(&self, buf: &mut Vec<Span>) {
+        let n = buf.len() as u64;
+        let body = build_spans_json(buf, &self.service_name);
+        buf.clear();
+        match self.http.post(&self.endpoint).json(&body).send().await {
+            Ok(r) if r.status().is_success() => {
+                self.stats
+                    .sent
+                    .fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+            }
+            // No retry, unlike the log shipper's single retry. Spans are the most disposable
+            // telemetry here and the highest volume; a retry queue behind a failing collector just
+            // converts collector downtime into request-path drops sooner.
+            Ok(r) => {
+                tracing::debug!(status = %r.status(), spans = n, "trace collector rejected a batch");
+                self.stats
+                    .dropped_send_failed
+                    .fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+            }
+            Err(e) => {
+                tracing::debug!(
+                    error = %crate::upstream::error_chain(&e),
+                    spans = n,
+                    "shipping a span batch failed"
+                );
+                self.stats
+                    .dropped_send_failed
+                    .fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -1209,160 +1364,5 @@ mod tests {
         assert!(s.starts_with("abc"));
         assert!(s.contains("truncated"));
         assert_eq!(prepare_content("hi".as_bytes(), 8), "hi");
-    }
-}
-
-// ─── span shipping ────────────────────────────────────────────────────────────────────────────
-
-/// Bounded queue + background task that batches server spans into OTLP-JSON POSTs.
-///
-/// Same discipline as [`crate::logship`], for the same reason: this is fed from the response path of
-/// every request. `record` is one non-blocking `try_send` and returns; a slow or absent collector
-/// costs dropped spans, never request latency. Traces are telemetry, so the loss is bounded and
-/// counted rather than buffered without limit — an unbounded buffer on a proxy turns a collector
-/// outage into a proxy outage.
-#[derive(Clone)]
-pub struct SpanShipper {
-    tx: tokio::sync::mpsc::Sender<Span>,
-    stats: std::sync::Arc<SpanShipStats>,
-}
-
-/// Counters for the span shipper. A trace pipeline that drops silently reads, at the destination,
-/// as an absence of traffic.
-#[derive(Debug, Default)]
-pub struct SpanShipStats {
-    pub sent: std::sync::atomic::AtomicU64,
-    pub dropped_queue_full: std::sync::atomic::AtomicU64,
-    pub dropped_send_failed: std::sync::atomic::AtomicU64,
-}
-
-impl SpanShipper {
-    pub fn stats(&self) -> &std::sync::Arc<SpanShipStats> {
-        &self.stats
-    }
-
-    /// Hand a span to the shipper. Never blocks, never awaits, never fails the caller.
-    pub fn record(&self, span: impl Into<Span>) {
-        if self.tx.try_send(span.into()).is_err() {
-            self.stats
-                .dropped_queue_full
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
-    }
-}
-
-/// Build the shipper and spawn its background task. `None` when tracing is off or unconfigured;
-/// an error when its TLS or proxy settings do not load.
-pub fn spawn_span_shipper(
-    cfg: &crate::config::TracingCfg,
-    shutdown: tokio::sync::watch::Receiver<bool>,
-) -> anyhow::Result<Option<SpanShipper>> {
-    if !cfg.enabled || cfg.endpoint.trim().is_empty() {
-        return Ok(None);
-    }
-    let (http, _) = crate::outbound::builder(&cfg.outbound, "tracing", cfg.endpoint.trim())?;
-    let http = http
-        .timeout(std::time::Duration::from_millis(cfg.timeout_ms.max(100)))
-        .build()
-        .map_err(|e| anyhow::anyhow!("building the span shipper's HTTP client: {e}"))?;
-    let stats = std::sync::Arc::new(SpanShipStats::default());
-    let (tx, rx) = tokio::sync::mpsc::channel(cfg.queue_size.max(1));
-    let task = SpanShipTask {
-        http,
-        endpoint: cfg.endpoint.clone(),
-        service_name: cfg.service_name.clone(),
-        batch: cfg.batch.max(1),
-        interval: std::time::Duration::from_secs(cfg.interval_secs.max(1)),
-        stats: std::sync::Arc::clone(&stats),
-    };
-    tracing::info!(endpoint = %crate::redact::userinfo(&cfg.endpoint), batch = task.batch, "request tracing enabled");
-    tokio::spawn(task.run(rx, shutdown));
-    Ok(Some(SpanShipper { tx, stats }))
-}
-
-struct SpanShipTask {
-    http: reqwest::Client,
-    endpoint: String,
-    service_name: String,
-    batch: usize,
-    interval: std::time::Duration,
-    stats: std::sync::Arc<SpanShipStats>,
-}
-
-impl SpanShipTask {
-    async fn run(
-        self,
-        mut rx: tokio::sync::mpsc::Receiver<Span>,
-        mut shutdown: tokio::sync::watch::Receiver<bool>,
-    ) {
-        let mut buf: Vec<Span> = Vec::with_capacity(self.batch);
-        let mut tick = tokio::time::interval(self.interval);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        // `interval`'s first tick completes immediately; consume it so the configured interval means
-        // what it says and the first batch of a process is not a batch of one.
-        tick.tick().await;
-
-        loop {
-            tokio::select! {
-                biased;
-                _ = shutdown.changed() => { if *shutdown.borrow() { break } }
-                got = rx.recv() => match got {
-                    Some(s) => {
-                        buf.push(s);
-                        if buf.len() >= self.batch {
-                            self.flush(&mut buf).await;
-                        }
-                    }
-                    None => break,
-                },
-                _ = tick.tick() => {
-                    if !buf.is_empty() {
-                        self.flush(&mut buf).await;
-                    }
-                }
-            }
-        }
-        // Drain on the way out: the spans around a restart are the ones most likely to explain it.
-        while let Ok(s) = rx.try_recv() {
-            buf.push(s);
-            if buf.len() >= self.batch {
-                self.flush(&mut buf).await;
-            }
-        }
-        if !buf.is_empty() {
-            self.flush(&mut buf).await;
-        }
-    }
-
-    async fn flush(&self, buf: &mut Vec<Span>) {
-        let n = buf.len() as u64;
-        let body = build_spans_json(buf, &self.service_name);
-        buf.clear();
-        match self.http.post(&self.endpoint).json(&body).send().await {
-            Ok(r) if r.status().is_success() => {
-                self.stats
-                    .sent
-                    .fetch_add(n, std::sync::atomic::Ordering::Relaxed);
-            }
-            // No retry, unlike the log shipper's single retry. Spans are the most disposable
-            // telemetry here and the highest volume; a retry queue behind a failing collector just
-            // converts collector downtime into request-path drops sooner.
-            Ok(r) => {
-                tracing::debug!(status = %r.status(), spans = n, "trace collector rejected a batch");
-                self.stats
-                    .dropped_send_failed
-                    .fetch_add(n, std::sync::atomic::Ordering::Relaxed);
-            }
-            Err(e) => {
-                tracing::debug!(
-                    error = %crate::upstream::error_chain(&e),
-                    spans = n,
-                    "shipping a span batch failed"
-                );
-                self.stats
-                    .dropped_send_failed
-                    .fetch_add(n, std::sync::atomic::Ordering::Relaxed);
-            }
-        }
     }
 }

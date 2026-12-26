@@ -152,6 +152,7 @@ async fn listen(server: Server, tls: Option<rustls::ServerConfig>) -> SocketAddr
     tokio::spawn(async move {
         loop {
             let (tcp, _) = listener.accept().await.unwrap();
+            tcp.set_nodelay(true).unwrap();
             let (server, acceptor) = (server.clone(), acceptor.clone());
             tokio::spawn(async move {
                 let service = hyper::service::service_fn(move |req| server.clone().call(req));
@@ -226,6 +227,7 @@ async fn edge(cfg: Config) -> (SocketAddr, watch::Sender<bool>) {
 /// An h2c connection to the edge, as a gRPC client opens one.
 async fn client(edge: SocketAddr) -> hyper::client::conn::http2::SendRequest<Full<Bytes>> {
     let tcp = TcpStream::connect(edge).await.unwrap();
+    tcp.set_nodelay(true).unwrap();
     let (send, conn) =
         hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tcp))
             .await
@@ -287,6 +289,25 @@ async fn a_unary_call_passes_end_to_end_with_its_trailers() {
         [Some("trailers".to_string())],
         "te: trailers is passed on"
     );
+}
+
+/// A call's head and its message are two writes, and so are an answer's and its trailers. Nagle's
+/// algorithm held the second until the first was acknowledged, up to 40 ms later.
+#[tokio::test]
+async fn a_call_does_not_wait_for_its_head_to_be_acknowledged() {
+    let up = listen(Server::new("a"), None).await;
+    let (edge, _stop) = edge(cfg(&[format!("http://{up}")], "http2")).await;
+    let mut client = client(edge).await;
+    let mut calls = Vec::new();
+    for _ in 0..40 {
+        let sent = Instant::now();
+        let resp = call(&mut client, edge, "/test.Echo/Unary", b"hello").await;
+        finish(&mut resp.into_body()).await;
+        calls.push(sent.elapsed());
+    }
+    // Some may be late on a busy machine; Nagle's algorithm delays nearly all.
+    let held = calls.iter().filter(|c| c.as_millis() >= 30).count();
+    assert!(held < 20, "{held} of 40 calls were held: {calls:?}");
 }
 
 #[tokio::test]

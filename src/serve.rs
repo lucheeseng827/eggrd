@@ -457,6 +457,8 @@ pub async fn serve(
             info!(listen = %local, "below the connection cap again");
             saturated = false;
         }
+        // A streamed piece goes out at once, not when the client has acknowledged the last.
+        let _ = stream.set_nodelay(true);
         stats.open.fetch_add(1, Ordering::AcqRel);
         let slot = ConnSlot(Arc::clone(&stats));
 

@@ -258,6 +258,9 @@ impl UpstreamConnector {
         let mut http = HttpConnector::new();
         // It is handed `https://` URIs too; the TLS layer is ours, above it.
         http.enforce_http(false);
+        // An HTTP/2 request is two writes, its head and its body: the second is not to wait for the
+        // first to be acknowledged.
+        http.set_nodelay(true);
         http.set_connect_timeout(connect_timeout);
         UpstreamConnector {
             http,

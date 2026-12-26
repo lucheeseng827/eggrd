@@ -33,7 +33,7 @@ It is the missing front door for apps that were generated (vibe-coded) without o
 the request path (auth, rate-limit, validation) and the response path (CSP/HSTS/cookie
 hardening) in a single static binary.
 
-**Status: released.** The current release is **0.7.3**. Each tagged release publishes:
+**Status: released.** The current release is **0.8.0**. Each tagged release publishes:
 - the multi-arch image `mancube/eggrd` (`linux/amd64`, `linux/arm64`), tagged `X.Y.Z`, `X.Y` and
   `latest`;
 - the `eggrd` crate on [crates.io](https://crates.io/crates/eggrd), with its `edgeguard-ner`
@@ -48,10 +48,10 @@ crate yet.
 ```bash
 cargo install eggrd && edgeguard init && edgeguard doctor
 # or
-docker run -p 8080:8080 mancube/eggrd:0.7.3
+docker run -p 8080:8080 mancube/eggrd:0.8.0
 ```
 
-From 0.8.0, not yet released, each release will also carry static Linux binaries (x86_64 and
+From 0.8.0, each release also carries static Linux binaries (x86_64 and
 aarch64, musl): the same file the image ships, each with a `.sha256` and a Sigstore bundle signed
 by the release workflow.
 

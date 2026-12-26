@@ -356,7 +356,8 @@ async fn a_parent_that_cannot_be_reached_is_a_502() {
         p.addr,
         format!("CONNECT origin.test:{port} HTTP/1.1\r\nHost: origin.test:{port}\r\n{auth}\r\n")
             .as_bytes(),
-        SHORT,
+        // Not `SHORT`: Windows takes about 2 s to refuse a loopback connect.
+        WAIT,
     )
     .await;
     assert_eq!(statuses(&out), [502], "{out}");

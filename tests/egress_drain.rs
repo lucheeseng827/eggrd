@@ -137,9 +137,14 @@ async fn a_tunnel_that_finishes_inside_drain_timeout_is_waited_for() {
         !l.task.is_finished(),
         "the listener stopped with a tunnel open"
     );
-    // No new connection is taken.
-    let refused = TcpStream::connect(l.addr).await;
-    assert!(refused.is_err(), "the listener still accepts");
+    // No new connection is taken. Windows retries a refused loopback connect for about 2 s, which is
+    // longer than `DRAIN`, so one that has not connected by the timeout counts as refused.
+    let connected =
+        tokio::time::timeout(Duration::from_millis(200), TcpStream::connect(l.addr)).await;
+    assert!(
+        !matches!(connected, Ok(Ok(_))),
+        "the listener still accepts"
+    );
     // The client finishes; the origin closes; the listener stops at once, well inside the window.
     s.shutdown().await.unwrap();
     let mut rest = Vec::new();

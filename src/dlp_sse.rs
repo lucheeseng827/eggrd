@@ -14,7 +14,11 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
-use crate::dlp::{from_json_offsets, with_pieces, DlpEngine, Finding, MaskMap, CONTEXT_HOLD};
+use crate::dlp::{
+    changes, from_json_offsets, with_pieces, without_logprobs, DlpEngine, Finding, MaskMap,
+    CONTEXT_HOLD,
+};
+use crate::dlp_json::JsonPlace;
 
 /// The end of a channel's text that waits for more, in bytes: longer than any signature that has no
 /// end of its own.
@@ -50,7 +54,8 @@ const TEXT_KEYS: &[&str] = &[
 pub(crate) enum Action {
     /// Count what is found; the bytes pass as they are.
     Report(Arc<DlpEngine>),
-    /// Redact what is found (the deterministic families only, never the name model).
+    /// Redact what is found (the deterministic families only, never the name model), and leave out
+    /// `logprobs`, which say it again: whether a value is there is known only when they are gone.
     Redact(Arc<DlpEngine>),
     /// Put the caller's own values back where the model wrote their placeholders.
     Unmask(MaskMap),
@@ -66,7 +71,6 @@ struct Edit {
 }
 
 /// The text of one place of the answer. Offsets count from the channel's first byte.
-#[derive(Default)]
 struct Channel {
     /// The text from `base` on: some decided text for context, then the undecided.
     buf: String,
@@ -75,6 +79,8 @@ struct Channel {
     edits: Vec<Edit>,
     /// What the events show by themselves, of the undecided.
     alone: Vec<Finding>,
+    /// Where the text stands in its JSON at `decided`, if it is JSON.
+    place: JsonPlace,
     /// Do not look again before the text reaches this.
     look_at: usize,
     /// The text seen in the whole stream when this channel last got some.
@@ -82,6 +88,23 @@ struct Channel {
     /// The choice and the member this is, to know when the next one starts.
     group: String,
     member: String,
+}
+
+impl Default for Channel {
+    fn default() -> Channel {
+        Channel {
+            buf: String::new(),
+            base: 0,
+            decided: 0,
+            edits: Vec::new(),
+            alone: Vec::new(),
+            place: JsonPlace::start(),
+            look_at: 0,
+            seen_at: 0,
+            group: String::new(),
+            member: String::new(),
+        }
+    }
 }
 
 impl Channel {
@@ -117,6 +140,8 @@ pub(crate) struct SseDlp {
     action: Action,
     /// The line being received.
     partial: Vec<u8>,
+    /// The lines, each with its end, of an event whose JSON is not over yet.
+    event: String,
     queue: VecDeque<Line>,
     queued: usize,
     channels: HashMap<String, Channel>,
@@ -130,6 +155,7 @@ impl SseDlp {
         SseDlp {
             action,
             partial: Vec::new(),
+            event: String::new(),
             queue: VecDeque::new(),
             queued: 0,
             channels: HashMap::new(),
@@ -146,6 +172,7 @@ impl SseDlp {
     /// Whether [`finish`](Self::finish) has something left to do: bytes to return, or text to count.
     pub(crate) fn holds(&self) -> bool {
         !self.partial.is_empty()
+            || !self.event.is_empty()
             || !self.queue.is_empty()
             || self.channels.values().any(Channel::open)
     }
@@ -173,8 +200,9 @@ impl SseDlp {
         }
         self.partial.extend_from_slice(rest);
         if self.partial.len() > LINE_MAX {
+            self.whole_event(&mut out, found);
             let part = std::mem::take(&mut self.partial);
-            let part = self.whole(part, false, found);
+            let part = self.whole(part, found);
             self.push(part);
             self.advance(&mut out, found);
         }
@@ -197,6 +225,7 @@ impl SseDlp {
         if !line.is_empty() {
             self.line(line, &mut out, found);
         }
+        self.whole_event(&mut out, found);
         self.close(|_| true, found);
         self.release(&mut out);
         out
@@ -205,15 +234,85 @@ impl SseDlp {
     fn line(&mut self, raw: Vec<u8>, out: &mut Vec<u8>, found: &mut dyn FnMut(&'static str)) {
         // A comment (a keep-alive) means nothing where it stands, so it does not wait.
         if raw.first() == Some(&b':') {
-            let line = self.whole(raw, false, found);
+            let line = self.whole(raw, found);
             out.extend_from_slice(&line);
             return;
         }
+        // An event may write its JSON on several `data` lines. A client, too, reads a byte that is no
+        // UTF-8 as U+FFFD.
+        if let Action::Redact(_) = self.action {
+            let line = String::from_utf8_lossy(&raw);
+            let begins = || {
+                data_payload(line.as_bytes()).is_some_and(|payload| {
+                    payload.starts_with(['{', '['])
+                        && payload != "[DONE]"
+                        && serde_json::from_str::<serde::de::IgnoredAny>(payload).is_err()
+                })
+            };
+            // Until an empty line, or the end of a stream that has none.
+            let goes_on = !self.event.is_empty()
+                && !line.trim_end_matches(['\r', '\n']).is_empty()
+                && data_payload(line.as_bytes()) != Some("[DONE]");
+            if goes_on || begins() {
+                self.event += &line;
+                if self.event.len() > LINE_MAX {
+                    self.whole_event(out, found);
+                }
+                return;
+            }
+        }
+        self.whole_event(out, found);
+        self.read_line(raw, out, found);
+    }
+
+    /// The event in `event` is over. If its `data` lines make JSON, it is read, and goes out, as one,
+    /// and so it is if it was cut off and has `logprobs`: its later lines would not show what they are.
+    fn whole_event(&mut self, out: &mut Vec<u8>, found: &mut dyn FnMut(&'static str)) {
+        let event = std::mem::take(&mut self.event);
+        let (data, other): (Vec<&str>, Vec<&str>) =
+            lines(&event).partition(|line| data_payload(line.as_bytes()).is_some());
+        let payloads: Vec<&str> = data
+            .iter()
+            .filter_map(|line| data_payload(line.as_bytes()))
+            .collect();
+        let joined = payloads.join("\n");
+        if event_json(&joined).is_none() && without_logprobs(&joined).is_none() {
+            for line in lines(&event) {
+                self.read_line(line.as_bytes().to_vec(), out, found);
+            }
+            return;
+        }
+        for line in other {
+            // The last one of a stream may have no end, and is not the last any more.
+            let end = if line.ends_with(['\r', '\n']) {
+                ""
+            } else {
+                "\n"
+            };
+            self.read_line([line, end].concat().into_bytes(), out, found);
+        }
+        let last = data[data.len() - 1];
+        let end = &last[last.trim_end_matches(['\r', '\n']).len()..];
+        let line = format!("data: {}{end}", payloads.join(" "));
+        self.read_line(line.into_bytes(), out, found);
+    }
+
+    fn read_line(
+        &mut self,
+        mut raw: Vec<u8>,
+        out: &mut Vec<u8>,
+        found: &mut dyn FnMut(&'static str),
+    ) {
         if raw.iter().all(|b| matches!(b, b'\r' | b'\n')) {
             self.in_text = false;
         }
+        if let Action::Redact(_) = self.action {
+            if let Some(without) = without_logprobs(&String::from_utf8_lossy(&raw)) {
+                raw = without.into_bytes();
+            }
+        }
         let Some(payload) = data_payload(&raw) else {
-            let raw = self.whole(raw, false, found);
+            let raw = self.whole(raw, found);
             return self.push(raw);
         };
         if payload == "[DONE]" {
@@ -264,11 +363,10 @@ impl SseDlp {
         }
         if texts.is_empty() {
             // Not a piece of the answer: it is read on its own, as it stands.
-            let raw = self.whole(raw, json.is_some(), found);
+            let raw = self.whole(raw, found);
             return self.push(raw);
         }
         let size = raw.len();
-        let mut raw = raw;
         if let Some(event) = &mut json {
             // What else the event says, without the text.
             let around = event.to_string();
@@ -389,9 +487,8 @@ impl SseDlp {
         }
     }
 
-    /// Bytes that are complete in themselves, dealt with. `json`: they hold an event, and still do
-    /// after that.
-    fn whole(&self, raw: Vec<u8>, json: bool, found: &mut dyn FnMut(&'static str)) -> Vec<u8> {
+    /// A line that is complete in itself, dealt with. It keeps its end, and an event stays JSON.
+    fn whole(&self, raw: Vec<u8>, found: &mut dyn FnMut(&'static str)) -> Vec<u8> {
         let text = String::from_utf8_lossy(&raw);
         match &self.action {
             Action::Unmask(map) => match map.unmask(&text) {
@@ -405,10 +502,7 @@ impl SseDlp {
                 }
                 findings.iter().for_each(|f| found(f.category));
                 match self.action {
-                    Action::Redact(_) if json => {
-                        redact_json(engine, &text, &findings, true).into_bytes()
-                    }
-                    Action::Redact(_) => engine.redact(&text, &findings).into_bytes(),
+                    Action::Redact(_) => redact_lines(engine, &text, &findings).into_bytes(),
                     _ => raw,
                 }
             }
@@ -595,24 +689,22 @@ fn split_findings(
 
 /// Redact what was found in `text`, which holds JSON, so that it still does: within its strings, and a
 /// number as a string in its place. The names of members only with `names`.
+///
+/// A finding over several values is cut into one for each (a name that it only passes over stays), so
+/// `mask` shows the end of each here, as it always did, and not only of the last.
 fn redact_json(engine: &DlpEngine, text: &str, findings: &[Finding], names: bool) -> String {
-    let mut out = String::with_capacity(text.len());
-    let (mut copied, mut first) = (0, 0);
-    for s in scalars(text) {
-        let parts = within(findings, &mut first, &s);
-        if parts.is_empty() || (s.name && !names) {
-            continue;
-        }
-        out.push_str(&text[copied..s.start]);
-        let with = engine.redact(&text[s.start..s.end], &parts);
-        if s.quoted {
-            out.push_str(&with);
-        } else {
-            out.push_str(&format!("\"{with}\""));
-        }
-        copied = s.end;
-    }
-    out + &text[copied..]
+    let mut first = 0;
+    let parts: Vec<Finding> = scalars(text)
+        .flat_map(|s| {
+            let mut parts = within(findings, &mut first, &s);
+            parts.retain(|_| names || !s.name);
+            for f in &mut parts {
+                (f.start, f.end) = (s.start + f.start, s.start + f.end);
+            }
+            parts
+        })
+        .collect();
+    engine.redact(text, &parts)
 }
 
 /// Redact what was found in a whole stream, line by line, so that its events stay what they are.
@@ -690,40 +782,45 @@ fn decide(action: &Action, c: &mut Channel, over: bool, found: &mut dyn FnMut(&'
                 });
                 findings = with_pieces(&c.buf, findings, alone);
             }
+            let changes = match (action, findings.is_empty()) {
+                (Action::Redact(_), false) => {
+                    let leaves = c.place.clone().pass(&c.buf, from..to, &findings);
+                    changes(&findings, &leaves)
+                }
+                _ => Vec::new(),
+            };
             if !over {
                 to = to.saturating_sub(HOLD).max(from);
                 while !c.buf.is_char_boundary(to) {
                     to -= 1;
                 }
                 // Never decide a part of a value.
-                while let Some(f) = findings.iter().find(|f| f.start < to && f.end > to) {
+                let values = findings.iter().chain(changes.iter().map(|c| &c.f));
+                while let Some(f) = values.clone().find(|f| f.start < to && f.end > to) {
                     to = f.start.max(from);
                     if to == from {
                         break;
                     }
                 }
             }
-            for f in findings.iter().filter(|f| f.end > from && f.end <= to) {
-                let start = f.start.max(from);
-                let text = &c.buf[start..f.end];
-                let whole = Finding {
-                    category: f.category,
-                    start: 0,
-                    end: text.len(),
-                    score: f.score,
-                };
-                found(f.category);
-                if matches!(action, Action::Redact(_)) {
-                    let with = engine.redact(text, &[whole]);
-                    c.edits.push(Edit {
-                        start: c.base + start,
-                        end: c.base + f.end,
-                        raw: with.clone(),
-                        with,
-                    });
-                }
+            let decided = |f: &Finding| f.end > from && f.end <= to;
+            let values = findings.iter().filter(|f| decided(f));
+            values.for_each(|f| found(f.category));
+            for change in changes.iter().filter(|change| decided(&change.f)) {
+                let (f, quote) = (&change.f, &change.quote);
+                let with = engine.render(change, &c.buf[f.start..f.end]);
+                let with = format!("{quote}{with}{quote}");
+                c.edits.push(Edit {
+                    start: c.base + f.start,
+                    end: c.base + f.end,
+                    raw: with.clone(),
+                    with,
+                });
             }
         }
+    }
+    if let Action::Redact(_) = action {
+        c.place.pass(&c.buf, from..to, &[]);
     }
     c.decided = c.base + to;
     let decided = c.decided;
@@ -801,7 +898,7 @@ fn line_len(text: &[u8]) -> Option<usize> {
 }
 
 /// The lines of a whole stream, each with its end.
-fn lines(mut body: &str) -> impl Iterator<Item = &str> {
+pub(crate) fn lines(mut body: &str) -> impl Iterator<Item = &str> {
     std::iter::from_fn(move || {
         let (line, rest) = body.split_at(line_len(body.as_bytes()).unwrap_or(body.len()));
         body = rest;
@@ -856,6 +953,7 @@ pub(crate) fn joined_texts(body: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn joined_text(body: &str) -> String {
         joined_texts(body).join("\n")
@@ -1244,6 +1342,77 @@ mod tests {
         assert_eq!(args["to"], r#"Ann "Z" Lee"#);
     }
 
+    #[test]
+    fn logprobs_do_not_say_what_was_redacted() {
+        let said = |t: &str| {
+            event(
+                |t| serde_json::json!({"choices":[{"index":0,"delta":{"content":t},"logprobs":{"content":[{"token":t}]}}]}),
+                t,
+            )
+        };
+        let stream = said("mail jane.d") + &said("oe@example.com now");
+        let (out, _) = run(Action::Redact(engine()), &stream, 64);
+        assert_eq!(joined_text(&out), "mail [REDACTED:email] now");
+        assert!(!out.contains("jane.d") && !out.contains("token"), "{out}");
+        assert_eq!(out.matches("\"logprobs\":null").count(), 2);
+        // A byte that is no text does not keep them in, and an event cut off does not take the next.
+        let mut sse = SseDlp::new(Action::Redact(engine()));
+        let mut out = sse.feed(b"data: {\"logprobs\":{\"token\":\"ja\xff\"}}\n\ndata: {\"logprobs\":{\"token\":\"ja\n\n", &mut |_| ());
+        out.extend(sse.feed(b"data: {\"a\":1}\n\n", &mut |_| ()));
+        out.extend(sse.finish(&mut |_| ()));
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "data: {\"logprobs\":null}\n\ndata: {\"logprobs\":null\n\ndata: {\"a\":1}\n\n"
+        );
+        // Nothing is taken out where nothing is redacted.
+        assert_eq!(
+            run(Action::Unmask(MaskMap::default()), &stream, 64).0,
+            stream
+        );
+        // On several lines. What is no JSON together stays as it is, and so does what only passes.
+        let apart = "data: {\"logprobs\": {\r\ndata:   \"content\": [{\"token\": \"jane.d\"}]\r\n: ping\r\nid: 4\r\ndata: }, \"card\":\r\ndata: 4111111111111111}\r\n\r\n";
+        for read in [1, 7, 1000] {
+            assert_eq!(
+                run(Action::Redact(engine()), apart, read).0,
+                ": ping\r\nid: 4\r\ndata: {\"logprobs\": null, \"card\": \"[REDACTED:credit_card]\"}\r\n\r\n"
+            );
+            assert_eq!(
+                run(Action::Unmask(MaskMap::default()), apart, read).0,
+                apart
+            );
+            let note = "data: [1] one\ndata: {two\ndata: three\nid: 4\n\ndata: [DONE]\n\n";
+            assert_eq!(run(Action::Redact(engine()), note, read).0, note);
+        }
+        // Cut off within its `logprobs`, or with a byte that is no text.
+        for (broken, want) in [
+            (
+                &b"data: {\"logprobs\": {\"content\": [\nid: 4\ndata: {\"token\": \"jane.d\"},\n"[..],
+                "id: 4\ndata: {\"logprobs\": null\n",
+            ),
+            (
+                &b"data: {\"logprobs\": {\"content\": [\ndata: {\"token\": \"\xff\"},\ndata: {\"token\": \"jane.d\"}]}}\n\n"[..],
+                "data: {\"logprobs\": null}\n\n",
+            ),
+            (
+                &b"data: {\"a\":\ndata: 1}\nid: 4"[..],
+                "id: 4\ndata: {\"a\": 1}\n",
+            ),
+        ] {
+            let mut sse = SseDlp::new(Action::Redact(engine()));
+            let mut out = sse.feed(broken, &mut |_| ());
+            out.extend(sse.finish(&mut |_| ()));
+            assert_eq!(String::from_utf8(out).unwrap(), want);
+        }
+        // `[DONE]` does not wait, and a stream may end within an event.
+        let mut sse = SseDlp::new(Action::Redact(engine()));
+        assert_eq!(sse.feed(b"data: [DONE]\n", &mut |_| ()), b"data: [DONE]\n");
+        let broken = b"data: {\"a\":\ndata: [DONE]\n";
+        assert_eq!(sse.feed(broken, &mut |_| ()), broken);
+        assert_eq!(sse.feed(b"data: {\"a\":\n", &mut |_| ()), b"");
+        assert!(sse.holds());
+        assert_eq!(sse.finish(&mut |_| ()), b"data: {\"a\":\n");
+    }
+
     /// A tool call's arguments are JSON, so a value may follow an escape.
     #[test]
     fn redacted_arguments_stay_valid_json() {
@@ -1435,7 +1604,21 @@ mod tests {
             }
             let is_args = random(2) == 0;
             let (shape, said) = match is_args {
-                true => (SHAPES[2].1, serde_json::json!({ "a": said }).to_string()),
+                true => {
+                    // Numbers too, also in JSON within the arguments.
+                    let n = [
+                        json!(7),
+                        json!(4111111111111111u64),
+                        json!([-4111111111111111i64]),
+                    ][random(3)]
+                    .clone();
+                    let args = match random(3) {
+                        0 => json!({ "a": said }),
+                        1 => json!({ "a": said, "n": n }),
+                        _ => json!({ "a": json!({ "a": said, "n": n }).to_string(), "n": n }),
+                    };
+                    (SHAPES[2].1, args.to_string())
+                }
                 false => (SHAPES[0].1, said),
             };
             let mut cuts: Vec<usize> = (0..random(6)).map(|_| random(said.len() + 1)).collect();
@@ -1472,8 +1655,32 @@ mod tests {
             let text = joined_text(&out);
             assert!(!left(&text, engine.scan_text(&text)), "{about}");
             if is_args {
-                assert!(serde_json::from_str::<Value>(&text).is_ok(), "{about}");
+                let args = serde_json::from_str::<Value>(&text);
+                assert!(args.is_ok(), "{about}");
+                let is = args.unwrap()["a"].as_str().map(event_json);
+                let was = serde_json::from_str::<Value>(&said).unwrap()["a"]
+                    .as_str()
+                    .map(event_json);
+                assert_eq!(is.map(|v| v.is_some()), was.map(|v| v.is_some()), "{about}");
             }
+            // On several `data` lines, the events are the same.
+            let written = |line_break: &str| -> String {
+                let payload = |e: &String| event_json(data_payload(e.trim_end().as_bytes())?);
+                let pretty = events
+                    .iter()
+                    .map(|e| serde_json::to_string_pretty(&payload(e).unwrap()).unwrap());
+                pretty
+                    .map(|e| format!("data: {}\n\n", e.replace('\n', line_break)))
+                    .collect()
+            };
+            let read =
+                |stream: &str, read: usize| run(Action::Redact(Arc::clone(&engine)), stream, read);
+            let on_one = read(&written(" "), 1000);
+            assert_eq!(
+                read(&written("\ndata: "), 1 + random(90)),
+                on_one,
+                "{about}"
+            );
             let shows = !there.is_empty();
             assert_eq!(shows, !found.is_empty(), "{about}");
             if !shows {
@@ -1521,5 +1728,78 @@ mod tests {
         }
         assert!(sse.finish(&mut |_| found += 1).is_empty() && !sse.holds());
         assert_eq!(found, 1);
+    }
+
+    /// A number in a tool call's arguments, or in an answer that is JSON, becomes a string, wherever it
+    /// is cut.
+    #[test]
+    fn a_redacted_number_leaves_the_json_of_a_text_valid() {
+        let inner = json!({"card": 4111111111111111u64, "ok": [1, 2.5]}).to_string();
+        let json = json!({"n": -4111111111111111i64, "in": inner, "ok": 3}).to_string();
+        let dotnet = crate::dlp_json::as_dotnet_writes(&json);
+        let prose = "[1] card: 4111111111111111, ok".to_owned();
+        for (_, shape) in [SHAPES[0], SHAPES[2]] {
+            for text in [&json, &dotnet, &prose] {
+                for at in 1..text.len() {
+                    let stream = event(shape, &text[..at]) + &event(shape, &text[at..]);
+                    let (out, found) = run(Action::Redact(engine()), &stream, 64);
+                    let out = joined_text(&out);
+                    if text == &prose {
+                        assert_eq!(out, "[1] card: [REDACTED:credit_card], ok", "{at}");
+                        continue;
+                    }
+                    assert_eq!(found.len(), 2, "{at}");
+                    let out: Value = serde_json::from_str(&out).unwrap();
+                    assert_eq!(
+                        (&out["n"], &out["ok"]),
+                        (&json!("[REDACTED:credit_card]"), &json!(3))
+                    );
+                    let inner: Value = serde_json::from_str(out["in"].as_str().unwrap()).unwrap();
+                    assert_eq!(
+                        inner,
+                        json!({"card": "[REDACTED:credit_card]", "ok": [1, 2.5]})
+                    );
+                }
+            }
+        }
+    }
+
+    /// The text before a number has long gone out when the number comes.
+    #[test]
+    fn a_number_far_into_a_text_is_still_known_as_one() {
+        let long = "[1, word] ".repeat(300);
+        let inner = json!({"a": long, "card": 4111111111111111u64}).to_string();
+        let text = json!({"a": long, "in": inner, "n": [4111111111111111u64]}).to_string();
+        for size in [7, 50, 700] {
+            let pieces: Vec<&[u8]> = text.as_bytes().chunks(size).collect();
+            let stream: String = pieces
+                .iter()
+                .map(|p| event(SHAPES[2].1, std::str::from_utf8(p).unwrap()))
+                .collect();
+            let (out, found) = run(Action::Redact(engine()), &stream, 900);
+            assert_eq!(found.len(), 2);
+            let out: Value = serde_json::from_str(&joined_text(&out)).unwrap();
+            assert_eq!(out["n"], json!(["[REDACTED:credit_card]"]));
+            let inner: Value = serde_json::from_str(out["in"].as_str().unwrap()).unwrap();
+            assert_eq!(inner, json!({"a": long, "card": "[REDACTED:credit_card]"}));
+        }
+    }
+
+    /// A pattern that asks for something after a value does not take the end of the line.
+    #[test]
+    fn a_line_keeps_its_end() {
+        let cfg = crate::config::DlpCfg {
+            mode: "redact".into(),
+            stream_redact: true,
+            custom_patterns: vec![r"EMP-\d+\W".into()],
+            ..Default::default()
+        };
+        let engine = Arc::new(DlpEngine::build(&cfg).unwrap().unwrap());
+        let stream = "id: EMP-123\r\n: EMP-124\ndata: {\"a\":1}\n\n";
+        let (out, found) = run(Action::Redact(engine), stream, 1000);
+        assert_eq!(found.len(), 2);
+        assert!(out.contains("id: [REDACTED:custom]\r\n"), "{out}");
+        assert!(out.contains(": [REDACTED:custom]\n"), "{out}");
+        assert!(out.ends_with("data: {\"a\":1}\n\n"), "{out}");
     }
 }

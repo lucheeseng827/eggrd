@@ -6,6 +6,35 @@ All notable changes to EdgeGuard are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.8.2] — 2026-12-26
+
+Two fixes for LLM redaction (`[llm.dlp]` in `redact` mode); both problems are in every release that
+has it. No config change is needed.
+
+### Security
+
+- **`[llm.dlp]` in `redact` mode leaves out `logprobs`** (Gemini's `logprobsResult`), which repeat the
+  answer a token at a time and could still spell out what the text had redacted. Only an answer to a
+  request that asks for them has any: until you upgrade, do not ask. An answer held whole
+  loses them when something in it is redacted. With `stream_redact = true` a stream always does, as its
+  first events go out before a value can be known. The member stays, as `null` or an empty list.
+  A streamed event that writes its JSON on several `data:` lines now goes out on one.
+
+### Fixed
+
+- **`[llm.dlp]` in `redact` mode broke JSON at a bare number:** `{"card":4111…}` went out as
+  `{"card":[REDACTED:credit_card]}`, in requests, in answers and in a tool call's `arguments`, streamed
+  or not, and with `reversible` too. Such a number is now replaced by a string. A `custom_patterns` entry
+  that matches past a value (`\d{6}\W`) no longer takes the quotes, commas or brackets of the JSON.
+- **`[llm.dlp]` on streamed answers:** a `custom_patterns` entry that matches the character after a value
+  (`EMP-\d+\W`) no longer takes the end of an `id:`, `event:` or comment line. With `reversible`, a
+  `<edgeguard-` that nothing closes no longer keeps the placeholder after it from being restored.
+
+### Also in this release
+
+- The reference deployments run eggrd 0.8.1 by digest, and the smoke test of `hybrid-pools` works on
+  Linux.
+
 ## [0.8.1] — 2026-12-26
 
 A security fix for LLM redaction on streamed answers, and one for egress mode, both found by running

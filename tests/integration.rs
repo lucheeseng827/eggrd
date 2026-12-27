@@ -2600,6 +2600,31 @@ async fn dlp_redacts_inbound_request_before_upstream() {
     assert!(!r.body.contains("alice@example.com"), "{}", r.body);
 }
 
+/// A card number that is a JSON number becomes a string, so what the upstream and the client get still
+/// parses, a tool call's arguments too.
+#[tokio::test]
+async fn dlp_redaction_of_a_number_leaves_valid_json() {
+    let up = spawn_echo_body_upstream().await;
+    for (reversible, upstream_text) in [
+        (false, "[REDACTED:credit_card]"),
+        (true, "4111111111111111"),
+    ] {
+        let mut cfg = dlp_cfg(format!("http://{up}"), "redact");
+        cfg.llm.dlp.reversible = reversible;
+        let proxy = spawn_proxy(cfg).await;
+        let body = Bytes::from_static(
+            br#"{"model":"gpt-4o","card":4111111111111111,"arguments":"{\"card\":4111111111111111}"}"#,
+        );
+        let r = send(proxy, "POST", "/v1/chat/completions", None, body).await;
+        assert_eq!(r.status, StatusCode::OK);
+        let got: serde_json::Value = serde_json::from_str(&r.body).expect("still JSON");
+        assert_eq!(got["card"], upstream_text);
+        let args = got["arguments"].as_str().unwrap();
+        let args: serde_json::Value = serde_json::from_str(args).expect("still JSON");
+        assert_eq!(args["card"], upstream_text);
+    }
+}
+
 #[tokio::test]
 async fn dlp_redacts_outbound_response() {
     let up = spawn_leaky_upstream().await;
@@ -2862,6 +2887,49 @@ async fn dlp_redacts_all_it_found_in_a_stream_held_whole() {
                 serde_json::from_str::<serde_json::Value>(&event).is_ok(),
                 "{event}"
             );
+        }
+    }
+}
+
+/// `logprobs` say the answer again a token at a time: a redacted answer goes out without them,
+/// streamed or not, and an answer with nothing to redact keeps them.
+#[tokio::test]
+async fn dlp_redaction_leaves_out_logprobs() {
+    let first = b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"mail jane.d\"},\"logprobs\":{\"content\":[{\"token\":\"mail jane.d\"}]}}]}\n\n";
+    let second = b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"oe@example.com now\"},\"logprobs\":{\"content\":[{\"token\":\"oe@example.com now\"}]}}]}\n\ndata: [DONE]\n\n";
+    let stream = spawn_chunked_upstream(Duration::ZERO, "text/event-stream", first, second).await;
+    let whole = spawn_chunked_upstream(
+        Duration::ZERO,
+        "application/json",
+        br#"{"choices":[{"message":{"content":"mail jane.doe@example.com now"}, "#,
+        br#""logprobs":{"content":[{"token":"mail jane.d"},{"token":"oe@"},{"token":"example.com"}]}}]}"#,
+    )
+    .await;
+    let clean =
+        br#"{"choices":[{"message":{"content":"hi"}, "logprobs":{"content":[{"token":"hi"}]}}]}"#;
+    let (a, b) = clean.split_at(20);
+    let kept = spawn_chunked_upstream(Duration::ZERO, "application/json", a, b).await;
+    for (up, passthrough) in [
+        (stream, true),
+        (stream, false),
+        (whole, false),
+        (kept, false),
+    ] {
+        let mut cfg = dlp_cfg(format!("http://{up}"), "redact");
+        // An answer that is held whole does not need it.
+        cfg.llm.dlp.stream_redact = passthrough;
+        cfg.validation.stream_passthrough = passthrough;
+        let proxy = spawn_proxy(cfg).await;
+        let body = Bytes::from_static(br#"{"model":"gpt-4o","logprobs":true,"messages":[]}"#);
+        let r = send(proxy, "POST", "/v1/chat/completions", None, body).await;
+        if up == kept {
+            assert_eq!(r.body.as_bytes(), clean);
+            continue;
+        }
+        assert!(r.body.contains("mail [REDACTED:email]"), "{}", r.body);
+        assert!(r.body.contains("\"logprobs\":null"), "{}", r.body);
+        for part in ["jane.d", "oe@", "token"] {
+            assert!(!r.body.contains(part), "{part}: {}", r.body);
         }
     }
 }

@@ -42,8 +42,9 @@ identity provider.
 
 | Tag | Notes |
 |---|---|
-| `latest` | newest release (= `0.8.1`) |
-| `0.8` | newest `0.8.x` release (= `0.8.1`) |
+| `latest` | newest release (= `0.8.2`) |
+| `0.8` | newest `0.8.x` release (= `0.8.2`) |
+| `0.8.2` | Security and fix release: LLM redaction (`[llm.dlp]`, `redact` mode) leaves out `logprobs`, which could still spell out a redacted value, and a redacted number no longer breaks the JSON |
 | `0.8.1` | Security and fix release: LLM redaction (`[llm.dlp]`) now catches a value split over the events of a streamed answer, in every mode, and a value at the start of a line, in requests and answers, streamed or not; egress mode resolves names from `/etc/hosts` where DNS does not answer |
 | `0.8.0` | Egress mode (experimental): a forward proxy that reaches only listed destinations; HTTP/2 over TLS, gRPC to upstreams, post-quantum key exchange on by default; an exact-match LLM response cache; `edgeguard check <url>`; named API keys; and a security fix, a crafted JSON body that could abort the process (**see the upgrade note**) |
 | `0.8.0-rc.1` | prerelease of 0.8.0, superseded by it |
@@ -63,7 +64,7 @@ identity provider.
 
 There is no `0.6.0` image (its hardening shipped in 0.7.0) and no `0.7.0-rc.2` or `0.8.0-rc.2` image.
 
-Pin a version in production: `mancube/eggrd:0.8.1`.
+Pin a version in production: `mancube/eggrd:0.8.2`.
 
 > **Upgrading from 0.7.3 to 0.8.0.** No config change is required. Unnamed API keys get a new consumer id once, in logs, metrics and usage reports; name them to keep ids stable. In managed mode, do not push named keys until every edge runs 0.8.0. `edgeguard_requests_total` no longer has `outcome="other"`: `ip_denied`, `cors_preflight` and `ws_upgrade` have their own. A trace the caller sampled is now recorded whatever `sample_rate` says (`tracing.follow_parent = false` for the old behaviour).
 
@@ -144,7 +145,7 @@ Pin a version in production: `mancube/eggrd:0.8.1`.
 ```bash
 docker run -p 8080:8080 \
   -e UPSTREAM=http://app.internal:3000 \
-  mancube/eggrd:0.8.0 --config /etc/edgeguard/edgeguard.toml
+  mancube/eggrd:0.8.2 --config /etc/edgeguard/edgeguard.toml
 ```
 
 Bring your own config (overrides the baked-in default):
@@ -153,7 +154,7 @@ Bring your own config (overrides the baked-in default):
 docker run -p 8080:8080 \
   -e UPSTREAM=http://app.internal:3000 \
   -v "$PWD/edgeguard.toml:/etc/edgeguard/edgeguard.toml:ro" \
-  mancube/eggrd:0.8.0 --config /etc/edgeguard/edgeguard.toml
+  mancube/eggrd:0.8.2 --config /etc/edgeguard/edgeguard.toml
 ```
 
 > ⚠️ The shipped config's `users` value is a **non-working placeholder** — set a real credential before exposing anything (see [Auth](#auth--secrets)).
@@ -161,7 +162,7 @@ docker run -p 8080:8080 \
 **Co-process mode** (EdgeGuard supervises your app as PID 1) needs your app in the same image. Copy the binary into your app's image instead of running this one directly:
 
 ```dockerfile
-COPY --from=mancube/eggrd:0.8.0 /usr/local/bin/edgeguard /usr/local/bin/edgeguard
+COPY --from=mancube/eggrd:0.8.2 /usr/local/bin/edgeguard /usr/local/bin/edgeguard
 ENTRYPOINT ["/usr/local/bin/edgeguard", "--config", "/etc/edgeguard/edgeguard.toml", "--wrap", "node server.js"]
 ```
 
@@ -225,7 +226,7 @@ Use `ADMIN_PORT` to move these onto a private listener and keep them off the pub
 Hash a password with the built-in helper (distroless has no shell — pass `--hash` as an arg, feed the password on stdin):
 
 ```bash
-echo -n 'your-password' | docker run -i --rm mancube/eggrd:0.8.0 --hash
+echo -n 'your-password' | docker run -i --rm mancube/eggrd:0.8.2 --hash
 # paste the $argon2id$... string as the user's value in edgeguard.toml
 ```
 

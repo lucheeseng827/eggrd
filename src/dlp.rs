@@ -53,6 +53,7 @@ use anyhow::{Context, Result};
 use regex::Regex;
 
 use crate::config::DlpCfg;
+use crate::dlp_json::{JsonPlace, Leaf};
 
 /// Stable category labels (also the metric label and the `[REDACTED:<category>]` tag). A fixed set,
 /// so the metric cardinality is bounded. Keep in sync with `DLP_CATEGORIES` in [`crate::metrics`].
@@ -824,25 +825,47 @@ impl DlpEngine {
 
     /// Replace each finding's span per the configured [`RedactStyle`]. `findings` must be the sorted,
     /// merged output of [`scan`](Self::scan) / [`scan_stream`](Self::scan_stream).
+    ///
+    /// JSON stays JSON, also within a string of it: what its strings say is replaced, and a number or
+    /// word whole, by a string, but no punctuation.
     pub fn redact(&self, text: &str, findings: &[Finding]) -> String {
         if findings.is_empty() {
             return text.to_string();
         }
         let mut out = String::with_capacity(text.len());
-        let mut cursor = 0;
-        for f in findings {
-            if f.start < cursor || f.end > text.len() {
-                continue; // defensive: skip anything out of order / out of bounds
-            }
-            out.push_str(&text[cursor..f.start]);
-            out.push_str(&render_redaction(
-                self.redact_style,
-                &text[f.start..f.end],
-                f.category,
-            ));
-            cursor = f.end;
+        let leaves = JsonPlace::start().pass(text, 0..text.len(), findings);
+        let changes = changes(findings, &leaves);
+        replace(&mut out, text, 0..text.len(), &changes, |c, value| {
+            self.render(c, value)
+        });
+        out
+    }
+
+    /// What to write for `value`, in place of `c`.
+    pub(crate) fn render(&self, c: &Change, value: &str) -> String {
+        let category = c.f.category;
+        match self.redact_style {
+            RedactStyle::Full => format!("[REDACTED:{category}]"),
+            RedactStyle::Mask => mask(value, if c.last { 4 } else { 0 }, c.depth),
+            RedactStyle::Hash => format!("[REDACTED:{category}:{}]", stable_token(value)),
         }
-        out.push_str(&text[cursor..]);
+    }
+
+    /// Redact an LLM answer in which something was found, and leave out its [`logprobs`]. What was
+    /// found in them (a long decimal may read as a card number) goes with them.
+    pub(crate) fn redact_answer(&self, body: &str, findings: &[Finding]) -> String {
+        let mut out = String::with_capacity(body.len());
+        let leaves = JsonPlace::start().pass(body, 0..body.len(), findings);
+        let changes = changes(findings, &leaves);
+        let mut at = 0;
+        let end = (body.len()..body.len(), "");
+        for (cut, empty) in logprobs(body).into_iter().chain([end]) {
+            replace(&mut out, body, at..cut.start, &changes, |c, value| {
+                self.render(c, value)
+            });
+            out.push_str(empty);
+            at = cut.end;
+        }
         out
     }
 
@@ -855,16 +878,11 @@ impl DlpEngine {
             return text.to_string();
         }
         let mut out = String::with_capacity(text.len());
-        let mut cursor = 0;
-        for f in findings {
-            if f.start < cursor || f.end > text.len() {
-                continue; // defensive: skip anything out of order / out of bounds
-            }
-            out.push_str(&text[cursor..f.start]);
-            out.push_str(&map.placeholder_for(f.category, &text[f.start..f.end]));
-            cursor = f.end;
-        }
-        out.push_str(&text[cursor..]);
+        let leaves = JsonPlace::start().pass(text, 0..text.len(), findings);
+        let changes = changes(findings, &leaves);
+        replace(&mut out, text, 0..text.len(), &changes, |c, value| {
+            map.placeholder_for(c.f.category, value)
+        });
         out
     }
 
@@ -1028,6 +1046,87 @@ fn map_joined_span(
         }
     }
     out
+}
+
+/// Where `body` has token log probabilities (`logprobs`; Gemini's `logprobsResult`), and what to put
+/// there. They say the answer again a token at a time, and no scan of the text finds a value there. An
+/// object becomes `null` and a list `[]`, as in an answer that was not asked for them.
+fn logprobs(body: &str) -> Vec<(std::ops::Range<usize>, &'static str)> {
+    let mut cuts = Vec::new();
+    let unmarked = |text| str::strip_prefix(text, '\u{feff}').unwrap_or(text);
+    let is_json = |text: &str| text.trim_start().starts_with(['{', '[']);
+    if is_json(unmarked(body)) {
+        logprobs_in(body, 0..body.len(), &mut cuts);
+        return cuts;
+    }
+    // Else the lines that are JSON: text that only talks of them stays.
+    let mut start = 0;
+    for line in crate::dlp_sse::lines(body) {
+        let end = start + line.len();
+        let text = unmarked(line);
+        if is_json(text.strip_prefix("data:").unwrap_or(text)) {
+            logprobs_in(body, start..end, &mut cuts);
+        }
+        start = end;
+    }
+    cuts
+}
+
+/// The [`logprobs`] of the JSON at `part` of `body`.
+fn logprobs_in(
+    body: &str,
+    part: std::ops::Range<usize>,
+    cuts: &mut Vec<(std::ops::Range<usize>, &'static str)>,
+) {
+    let body = &body[..part.end];
+    for (at, name) in body[part.start..].match_indices("\"logprobs") {
+        let at = part.start + at;
+        // Within one already left out, or in a string that holds JSON itself (`\"logprobs\"`).
+        if cuts.last().is_some_and(|(cut, _)| at < cut.end) || body[..at].ends_with('\\') {
+            continue;
+        }
+        let rest = &body[at + name.len()..];
+        let rest = rest.strip_prefix("Result").unwrap_or(rest);
+        let Some(value) = rest
+            .strip_prefix('"')
+            .and_then(|r| r.trim_start().strip_prefix(':'))
+            .map(str::trim_start)
+        else {
+            continue;
+        };
+        let empty = match value.as_bytes().first() {
+            Some(b'{') => "null",
+            Some(b'[') => "[]",
+            _ => continue,
+        };
+        let mut values =
+            serde_json::Deserializer::from_str(value).into_iter::<serde::de::IgnoredAny>();
+        // JSON that is cut off, or broken: then all of the rest goes, but for the end of the line.
+        let len = match values.next() {
+            Some(Ok(_)) => values.byte_offset(),
+            _ => value.trim_end_matches(['\r', '\n']).len(),
+        };
+        if &value[..len] != empty {
+            let start = body.len() - value.len();
+            cuts.push((start..start + len, empty));
+        }
+    }
+}
+
+/// `body` without its [`logprobs`], every other byte as it was, or `None` when it has none.
+pub(crate) fn without_logprobs(body: &str) -> Option<String> {
+    let cuts = logprobs(body);
+    if cuts.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(body.len());
+    let mut at = 0;
+    for (cut, empty) in &cuts {
+        out.push_str(&body[at..cut.start]);
+        out.push_str(empty);
+        at = cut.end;
+    }
+    Some(out + &body[at..])
 }
 
 /// What was found in `text`, and what its pieces showed each by itself, which may have cut an escape.
@@ -1612,32 +1711,14 @@ impl MaskMap {
     /// Unmask a complete buffer: replace every known placeholder with its original value in a single
     /// left-to-right pass (an original value is never re-scanned, so it can't cascade).
     pub fn unmask(&self, text: &str) -> String {
-        if self.is_empty() || !text.contains(MASK_PREFIX) {
-            return text.to_string();
-        }
         let mut out = String::with_capacity(text.len());
-        let mut rest = text;
-        while let Some(start) = rest.find(MASK_PREFIX) {
-            out.push_str(&rest[..start]);
-            let after = &rest[start..];
-            // A placeholder ends at the first `>` after the prefix.
-            if let Some(end_rel) = after.find(MASK_SUFFIX) {
-                let token = &after[..=end_rel];
-                if let Some(original) = self.to_original.get(token) {
-                    out.push_str(original);
-                } else {
-                    out.push_str(token); // an unknown `<edgeguard-…>` — leave it verbatim
-                }
-                rest = &after[end_rel + MASK_SUFFIX.len_utf8()..];
-            } else {
-                // No closing `>` at all — nothing more to unmask; emit the remainder verbatim.
-                out.push_str(after);
-                rest = "";
-                break;
-            }
+        let mut at = 0;
+        for (start, end, original) in self.placeholders(text) {
+            out.push_str(&text[at..start]);
+            out.push_str(original);
+            at = end;
         }
-        out.push_str(rest);
-        out
+        out + &text[at..]
     }
 
     /// Each known placeholder in `text`, as its span and the original value (as the request's JSON had
@@ -1646,11 +1727,12 @@ impl MaskMap {
         let mut found = Vec::new();
         let mut at = 0;
         while let Some(i) = text[at..].find(MASK_PREFIX) {
-            let start = at + i;
-            let Some(len) = text[start..].find(MASK_SUFFIX) else {
+            let Some(len) = text[at + i..].find(MASK_SUFFIX) else {
                 break;
             };
-            let end = start + len + MASK_SUFFIX.len_utf8();
+            let end = at + i + len + MASK_SUFFIX.len_utf8();
+            // A prefix that nothing closed may stand before the one that ends here.
+            let start = at + text[at..end].rfind(MASK_PREFIX).unwrap_or(i);
             if let Some(original) = self.to_original.get(&text[start..end]) {
                 found.push((start, end, original.as_str()));
             }
@@ -1685,31 +1767,98 @@ impl MaskMap {
     }
 }
 
-/// Render one redacted span per the style.
-fn render_redaction(style: RedactStyle, matched: &str, category: &str) -> String {
-    match style {
-        RedactStyle::Full => format!("[REDACTED:{category}]"),
-        RedactStyle::Mask => mask_keep_last4(matched),
-        RedactStyle::Hash => format!("[REDACTED:{category}:{}]", stable_token(matched)),
-    }
+/// A part of a text to replace.
+pub(crate) struct Change {
+    pub(crate) f: Finding,
+    /// What to put around what replaces it.
+    pub(crate) quote: String,
+    /// How many strings it is in, one in another.
+    depth: usize,
+    /// Whether the finding ends with it: `mask` shows the last characters of a finding, not of each
+    /// value in it.
+    last: bool,
 }
 
-/// Keep the last four *characters* of `matched`, replacing every earlier character with `*`. For a
-/// span of four or fewer characters, the whole thing is starred (nothing safe to keep).
-///
-/// When `matched` is JSON string content with escapes (`Smit\u0068` in a JSON body), the characters
-/// counted and kept are the decoded ones (`mith`, not `0068`), written back escaped, so the body
-/// stays valid JSON and the kept tail is the one a reader sees.
-fn mask_keep_last4(matched: &str) -> String {
-    if matched.contains('\\') {
-        let quoted = format!("\"{matched}\"");
-        if let Some((decoded, _, next)) = decode_json_string(&quoted, 0) {
-            if next == quoted.len() {
-                return escape_json_content(&mask_chars_keep_last4(&decoded));
+/// What to replace for `findings` (in order): their parts in `leaves`, each with the quote that what
+/// replaces it needs. A number or word goes whole, and is quoted, as what replaces it is none.
+pub(crate) fn changes(findings: &[Finding], leaves: &[Leaf]) -> Vec<Change> {
+    let mut out: Vec<Change> = Vec::with_capacity(findings.len());
+    let mut done = 0;
+    for f in findings {
+        let before = out.len();
+        let first = leaves.partition_point(|l| l.at.end <= f.start);
+        for l in leaves[first..].iter().take_while(|l| l.at.start < f.end) {
+            let quote = l.quote();
+            let (start, end) = match quote {
+                Some(_) => (l.at.start, l.at.end),
+                None => (f.start.max(l.at.start).max(done), f.end.min(l.at.end)),
+            };
+            // The finding before may have taken this.
+            if done <= start && start < end {
+                done = end;
+                let f = Finding {
+                    start,
+                    end,
+                    ..f.clone()
+                };
+                out.push(Change {
+                    f,
+                    quote: quote.unwrap_or_default(),
+                    depth: l.depth,
+                    last: false,
+                });
             }
         }
+        if let Some(c) = out[before..].last_mut() {
+            c.last = true;
+        }
     }
-    mask_chars_keep_last4(matched)
+    out
+}
+
+/// Add `part` of `text` to `out`, with what `with` gives for each of `changes` in its place.
+fn replace(
+    out: &mut String,
+    text: &str,
+    part: std::ops::Range<usize>,
+    changes: &[Change],
+    mut with: impl FnMut(&Change, &str) -> String,
+) {
+    let first = changes.partition_point(|c| c.f.end <= part.start);
+    let mut at = part.start;
+    for c in &changes[first..] {
+        if c.f.start >= part.end {
+            break;
+        }
+        let (start, end) = (c.f.start.max(at), c.f.end.min(part.end));
+        out.push_str(&text[at..start]);
+        out.push_str(&c.quote);
+        out.push_str(&with(c, &text[start..end]));
+        out.push_str(&c.quote);
+        at = end;
+    }
+    out.push_str(&text[at..part.end]);
+}
+
+/// Keep the last `keep` *characters* of `matched`, replacing every earlier character with `*`. For a
+/// span of no more than that, the whole thing is starred (nothing safe to keep).
+///
+/// `matched` is what stands in `depth` JSON strings, one in another. With escapes (`Smit\u0068`), the
+/// characters counted and kept are the decoded ones (`mith`, not `0068`), written back escaped, so the
+/// JSON stays valid and the kept tail is the one a reader sees.
+fn mask(matched: &str, keep: usize, depth: usize) -> String {
+    let mut said = matched.to_owned();
+    let mut decoded = 0;
+    while decoded < depth && said.contains('\\') {
+        let quoted = format!("\"{said}\"");
+        said = match decode_json_string(&quoted, 0) {
+            Some((said, _, end)) if end == quoted.len() => said,
+            // Not what a string holds: what its end says is not known.
+            _ => return mask_chars(matched, 0),
+        };
+        decoded += 1;
+    }
+    (0..decoded).fold(mask_chars(&said, keep), |s, _| escape_json_content(&s))
 }
 
 /// Write `s` as JSON string content: `"`, `\` and control characters escaped.
@@ -1729,9 +1878,8 @@ fn escape_json_content(s: &str) -> String {
     out
 }
 
-fn mask_chars_keep_last4(matched: &str) -> String {
+fn mask_chars(matched: &str, keep: usize) -> String {
     let chars: Vec<char> = matched.chars().collect();
-    let keep = 4;
     if chars.len() <= keep {
         return "*".repeat(chars.len());
     }
@@ -2771,11 +2919,11 @@ mod tests {
     #[test]
     fn mask_keeps_decoded_characters_of_json_content() {
         // `Smit\u0068` reads `Smith`: the tail kept is `mith`, not `0068`.
-        assert_eq!(mask_keep_last4(r"Alice Smit\u0068"), "*******mith");
+        assert_eq!(mask(r"Alice Smit\u0068", 4, 1), "*******mith");
         // An escape that survives into the kept tail is written back escaped.
-        assert_eq!(mask_keep_last4(r#"Ann \"Jo\""#), r#"****\"Jo\""#);
+        assert_eq!(mask(r#"Ann \"Jo\""#, 4, 1), r#"****\"Jo\""#);
         // Plain text without escapes is unchanged.
-        assert_eq!(mask_keep_last4("4111111111111111"), "************1111");
+        assert_eq!(mask("4111111111111111", 4, 0), "************1111");
     }
 
     #[tokio::test]
@@ -3055,6 +3203,87 @@ mod tests {
     }
 
     #[test]
+    fn logprobs_are_left_out_and_nothing_else_changes() {
+        let cases = [
+            (
+                r#"{"choices": [ {"logprobs" : {"content":[{"token":"ja}]","top_logprobs":[{"token":"\"logprobs\":{"}]}],"refusal":null}, "index":0}, {"logprobs":{"tokens":["x"]}}]}"#,
+                r#"{"choices": [ {"logprobs" : null, "index":0}, {"logprobs":null}]}"#,
+            ),
+            (
+                "data: {\"delta\":\"ja\",\"logprobs\":[{\"token\":\"ja\"}]}\r\n",
+                "data: {\"delta\":\"ja\",\"logprobs\":[]}\r\n",
+            ),
+            (
+                r#"{"candidates":[{"avgLogprobs":-0.1,"logprobsResult":{"chosenCandidates":[{"token":"é"}]}}]}"#,
+                r#"{"candidates":[{"avgLogprobs":-0.1,"logprobsResult":null}]}"#,
+            ),
+            (
+                r#"{"logprobs":{"content":[{"token":"jane"#,
+                r#"{"logprobs":null"#,
+            ),
+        ];
+        for (body, want) in cases {
+            assert_eq!(without_logprobs(body).as_deref(), Some(want));
+        }
+        for same in [
+            r#"{"logprobs":null,"a":{"logprobs":[]}}"#,
+            r#"{"logprobs":true,"top_logprobs":3,"logprobsx":{"a":1}}"#,
+            r#"{"content":"say {\"logprobs\": {\"a\":1}}"}"#,
+            r#"["logprobs",{"a":"logprobs"}]"#,
+            "\"logprobs",
+            "Ask for \"logprobs\": {...} and read on.",
+            "data: Ask for \"logprobs\": {...} and read on.\n",
+            "data: {\"a\":1}\n\ndata: Ask for \"logprobs\": {...} and read on.\n",
+        ] {
+            assert_eq!(without_logprobs(same), None, "{same}");
+        }
+        // An answer may start with a byte order mark, and a stream that no header calls one with any line.
+        for before in [
+            "",
+            "\u{feff}",
+            ": hello\n\n",
+            "event: a\r\n",
+            "\r",
+            "Hi {\n",
+        ] {
+            for (body, want) in [
+                (r#"{"logprobs":{"tokens":["ja"]},"a":1}"#, r#"{"logprobs":null,"a":1}"#),
+                (
+                    "data: {\"logprobs\":{\"tokens\":[\"ja\"]}}\n\ndata: {\"logprobs\":{\"tok\ndata: [DONE]\n",
+                    "data: {\"logprobs\":null}\n\ndata: {\"logprobs\":null\ndata: [DONE]\n",
+                ),
+            ] {
+                assert_eq!(
+                    without_logprobs(&format!("{before}{body}")),
+                    Some(format!("{before}{want}"))
+                );
+            }
+        }
+    }
+
+    /// A log probability may read as a card number, and is no reason to break the answer.
+    #[test]
+    fn a_value_within_logprobs_goes_with_them() {
+        let e = engine("redact");
+        let said = |text: &str, logprobs: &str| {
+            format!(
+                r#"{{"choices":[{{"text":"{text}","logprobs":{logprobs}}},{{"text":"{text}","logprobs":{logprobs}}}],"to":"bob@example.org","usage":{{"n":1}}}}"#
+            )
+        };
+        let logprobs =
+            r#"{"content":[{"token":"jane@example.com","logprob":-0.4111111111111111}]}"#;
+        for (text, redacted, count) in
+            [("jane@example.com", "[REDACTED:email]", 7), ("hi", "hi", 5)]
+        {
+            let body = said(text, logprobs);
+            let findings = e.scan_stream(&body);
+            assert_eq!(findings.len(), count);
+            let want = said(redacted, "null").replace("bob@example.org", "[REDACTED:email]");
+            assert_eq!(e.redact_answer(&body, &findings), want);
+        }
+    }
+
+    #[test]
     fn a_pattern_that_matches_nothing_finds_nothing_there() {
         let e = DlpEngine::build(&DlpCfg {
             mode: "redact".into(),
@@ -3066,6 +3295,329 @@ mod tests {
         for said in ["", "\n", "a\nxx\n", "\"é\\", "a xx b"] {
             let want = said.replace("xx", "[REDACTED:custom]");
             assert_eq!(e.redact(said, &e.scan_text(said)), want, "{said:?}");
+        }
+    }
+
+    /// A number in JSON becomes a string, also in JSON within a string of it; digits anywhere else are
+    /// replaced as they stand.
+    #[test]
+    fn a_redacted_number_becomes_a_string() {
+        const CARD: &str = "[REDACTED:credit_card]";
+        let e = engine("redact");
+        let redact = |text: &str| e.redact(text, &e.scan_stream(text));
+        for (text, want) in [
+            (r#"{"card":4111111111111111}"#, r#"{"card":"CARD"}"#),
+            (r#"[-4111111111111111 , 5]"#, r#"["CARD" , 5]"#),
+            (
+                r#"{"a":"4111111111111111","b": 4111111111111111 }"#,
+                r#"{"a":"CARD","b": "CARD" }"#,
+            ),
+            (
+                r#"{"arguments":"{\n \"card\": 4111111111111111,\n \"to\": \"4111111111111111\"}"}"#,
+                r#"{"arguments":"{\n \"card\": \"CARD\",\n \"to\": \"CARD\"}"}"#,
+            ),
+            (
+                r#"{"a":"{\"b\":\"{\\\"card\\\":4111111111111111}\"}"}"#,
+                r#"{"a":"{\"b\":\"{\\\"card\\\":\\\"CARD\\\"}\"}"}"#,
+            ),
+            // As .NET writes it.
+            (
+                r#"{"arguments":"{\u0022card\u0022:4111111111111111,\u000a\u0022n\u0022:1}"}"#,
+                r#"{"arguments":"{\u0022card\u0022:\"CARD\",\u000a\u0022n\u0022:1}"}"#,
+            ),
+            // Prose, and what is no JSON.
+            (
+                r#"{"a":"card: 4111111111111111, ok"}"#,
+                r#"{"a":"card: CARD, ok"}"#,
+            ),
+            (r#"{"a":"[1] 4111111111111111"}"#, r#"{"a":"[1] CARD"}"#),
+            ("4111111111111111", "CARD"),
+            ("card=4111111111111111&n=1", "card=CARD&n=1"),
+            ("n: 1\ncard: 4111111111111111\n", "n: 1\ncard: CARD\n"),
+        ] {
+            assert_eq!(redact(text), want.replace("CARD", CARD), "{text}");
+        }
+        let number = r#"{"card":4111111111111111}"#;
+        for (style, want) in [
+            ("mask", "************1111"),
+            ("hash", "[REDACTED:credit_card:"),
+        ] {
+            let e = DlpEngine::build(&DlpCfg {
+                mode: "redact".into(),
+                redact_style: style.into(),
+                ..Default::default()
+            })
+            .unwrap()
+            .unwrap();
+            let out: serde_json::Value =
+                serde_json::from_str(&e.redact(number, &e.scan_stream(number))).unwrap();
+            assert!(out["card"].as_str().unwrap().starts_with(want), "{out}");
+        }
+        // The provider gets a placeholder in a string, and the caller the number back.
+        let mut map = MaskMap::default();
+        let masked = e.redact_reversible(number, &e.scan_stream(number), &mut map);
+        assert_eq!(masked, r#"{"card":"<edgeguard-credit_card-0>"}"#);
+        assert_eq!(map.unmask(&masked), r#"{"card":"4111111111111111"}"#);
+        // A byte order mark before it does not make it a text.
+        let (e, body) = (engine("redact"), "\u{feff}{\"n\":4111111111111111}");
+        let want = format!("\u{feff}{{\"n\":\"{CARD}\"}}");
+        assert_eq!(e.redact(body, &e.scan_text(body)), want);
+        assert_eq!(e.redact_answer(body, &e.scan_text(body)), want);
+    }
+
+    /// Any JSON, with more of it in its strings: it stays JSON at every depth, nothing else changes,
+    /// and no value is left.
+    #[test]
+    fn redacted_json_is_json_at_every_depth() {
+        use crate::dlp_json::as_dotnet_writes;
+        use serde_json::Value;
+        fn any(random: &mut impl FnMut(usize) -> usize, depth: usize) -> Value {
+            match random(if depth == 0 { 6 } else { 10 }) {
+                0 => serde_json::json!(4111111111111111u64),
+                1 => serde_json::json!(-4111111111111111i64),
+                2 => serde_json::json!([null, -0.5, 7, 1e30])[random(4)].clone(),
+                3 => "card: 4111111111111111, [5, \"6\"] C:\\".into(),
+                4 => "é\n\"4111 1111 1111 1111\"".into(),
+                5 => "[1] see: 4111111111111111, 5".into(),
+                6 if random(2) == 0 => as_dotnet_writes(&any(random, depth - 1).to_string()).into(),
+                6 => any(random, depth - 1).to_string().into(),
+                7 => serde_json::to_string_pretty(&any(random, depth - 1))
+                    .unwrap()
+                    .into(),
+                8 => (0..random(4)).map(|_| any(random, depth - 1)).collect(),
+                _ => (0..random(4))
+                    .map(|i| (format!("k\"{i}"), any(random, depth - 1)))
+                    .collect(),
+            }
+        }
+        // Numbers that are values become strings, and nothing else becomes another thing.
+        fn same(was: &Value, is: &Value) -> bool {
+            match (was, is) {
+                (Value::Number(n), Value::String(_)) => n.to_string().contains("4111111111111111"),
+                (Value::Array(a), Value::Array(b)) => {
+                    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(a, b))
+                }
+                (Value::Object(a), Value::Object(b)) => {
+                    a.len() == b.len() && a.iter().all(|(k, v)| same(v, &b[k]))
+                }
+                (Value::String(a), Value::String(b)) => {
+                    let json = |s: &str| {
+                        serde_json::from_str::<Value>(s)
+                            .ok()
+                            .filter(|v| v.is_object() || v.is_array())
+                    };
+                    match json(a) {
+                        Some(a) => json(b).is_some_and(|b| same(&a, &b)),
+                        None => {
+                            *b == a
+                                .replace("4111111111111111", "[REDACTED:credit_card]")
+                                .replace("4111 1111 1111 1111", "[REDACTED:credit_card]")
+                        }
+                    }
+                }
+                _ => was == is,
+            }
+        }
+        let e = engine("redact");
+        let mut state = 11u64;
+        let mut random = |below: usize| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as usize % below
+        };
+        let mut redacted = 0;
+        for round in 0..4000 {
+            let was: Value = (0..1 + random(3)).map(|_| any(&mut random, 4)).collect();
+            let text = match round % 3 {
+                0 => was.to_string(),
+                1 => as_dotnet_writes(&was.to_string()),
+                _ => serde_json::to_string_pretty(&was).unwrap(),
+            };
+            let out = e.redact(&text, &e.scan_stream(&text));
+            let is = serde_json::from_str(&out);
+            assert!(is.is_ok_and(|is| same(&was, &is)), "{round}: {text}\n{out}");
+            assert!(e.scan_stream(&out).is_empty(), "{round}: {out}");
+            redacted += usize::from(out != text);
+        }
+        assert!((1000..3900).contains(&redacted), "{redacted}");
+    }
+
+    /// `<edgeguard-` that nothing closes does not keep the placeholder after it from being restored.
+    #[test]
+    fn a_stray_prefix_does_not_hide_a_placeholder() {
+        let mut map = MaskMap::default();
+        let p = map.placeholder_for("email", "jane@example.com");
+        assert_eq!(
+            map.unmask(&format!("<edgeguard- {p}, <edgeguard-x-9> {p} <edgeguard-")),
+            "<edgeguard- jane@example.com, <edgeguard-x-9> jane@example.com <edgeguard-"
+        );
+        assert_eq!(
+            map.unmask("<edgeguard-<edgeguard-"),
+            "<edgeguard-<edgeguard-"
+        );
+    }
+
+    /// Whatever a pattern matches, across names, numbers and punctuation, JSON stays JSON at every
+    /// depth, and nothing of what it matched is left but punctuation.
+    #[test]
+    fn a_finding_of_any_extent_leaves_json() {
+        use serde_json::Value;
+        let inner = serde_json::json!({"pin": 1234, "é\"": [true, "a\nb"]}).to_string();
+        let text = format!(
+            r#"{{"in": {}, "n":-4.5e1,"s":["C:\\", ""]}}"#,
+            Value::from(inner)
+        );
+        let e = engine("redact");
+        let plain = Unescaped::of(&text, true).unwrap();
+        let ends: Vec<usize> = (0..=text.len())
+            .filter(|i| text.is_char_boundary(*i))
+            .collect();
+        for &start in &ends {
+            for &end in ends.iter().filter(|end| **end > start) {
+                let mut f = Finding {
+                    category: "custom",
+                    start,
+                    end,
+                    score: 1.0,
+                };
+                // As the scan does.
+                plain.take_escapes_whole(&mut f, &HashSet::new());
+                let (start, end) = (f.start, f.end);
+                let out = e.redact(&text, &[f]);
+                let v: Value = serde_json::from_str(&out).expect(&out);
+                for (_, v) in v.as_object().unwrap() {
+                    if let Some(json) = v.as_str().filter(|s| s.starts_with('{')) {
+                        serde_json::from_str::<Value>(json).expect(&out);
+                    }
+                }
+                let said = text[start..end].contains(|c: char| c.is_alphanumeric());
+                assert!(!said || out != text, "{start}..{end}: {out}");
+            }
+        }
+        // The patterns that ask for what stands around a number.
+        let e = DlpEngine::build(&DlpCfg {
+            mode: "redact".into(),
+            custom_patterns: vec![r"\b\d{6}\W".into(), r#""pin\\*"\s*:\s*\d{4}"#.into()],
+            ..Default::default()
+        })
+        .unwrap()
+        .unwrap();
+        for (text, want) in [
+            (r#"{"id":123456}"#, r#"{"id":"CUT"}"#),
+            (r#"{"pin": 1234,"x":1}"#, r#"{"CUT": "CUT","x":1}"#),
+            (r#"{"a":"{\"pin\":1234}"}"#, r#"{"a":"{\"CUT\":\"CUT\"}"}"#),
+        ] {
+            let out = e.redact(text, &e.scan_stream(text));
+            assert_eq!(out, want.replace("CUT", "[REDACTED:custom]"));
+        }
+    }
+
+    /// Strings in strings double their backslashes: a small body must not make a huge one of them.
+    #[test]
+    fn a_deep_body_does_not_blow_up() {
+        let e = engine("redact");
+        let mut body = String::new();
+        let mut slashes = 0;
+        while slashes < 8192 {
+            body += "[";
+            body += &"\\".repeat(slashes);
+            body += "\"";
+            slashes = 2 * slashes + 1;
+        }
+        body += "[";
+        body += &"4111111111111111,".repeat(1000);
+        let out = e.redact(&body, &e.scan_stream(&body));
+        assert!(!out.contains("4111111111111111"));
+        assert!(
+            out.len() < 2 * body.len(),
+            "{} -> {}",
+            body.len(),
+            out.len()
+        );
+        // And where the numbers are as deep as JSON is read.
+        let mut deep = format!("[{}7]", "4111111111111111,".repeat(1000));
+        for _ in 0..4 {
+            deep = serde_json::json!([deep]).to_string();
+        }
+        let out = e.redact(&deep, &e.scan_stream(&deep));
+        assert!(
+            out.len() < 4 * deep.len(),
+            "{} -> {}",
+            deep.len(),
+            out.len()
+        );
+        let mut inner = out;
+        for _ in 0..4 {
+            let v: serde_json::Value = serde_json::from_str(&inner).unwrap();
+            inner = v[0].as_str().unwrap().to_owned();
+        }
+        let v: Vec<serde_json::Value> = serde_json::from_str(&inner).unwrap();
+        assert_eq!((v.len(), &v[1000]), (1001, &7.into()));
+        assert!(v[..1000].iter().all(|v| v == "[REDACTED:credit_card]"));
+    }
+
+    /// A match over several values shows its own last characters, not those of each.
+    #[test]
+    fn a_mask_keeps_the_end_of_a_match_only() {
+        let e = DlpEngine::build(&DlpCfg {
+            mode: "redact".into(),
+            redact_style: "mask".into(),
+            custom_patterns: vec![r#""user":.*"password":"[^"]*""#.into()],
+            ..Default::default()
+        })
+        .unwrap()
+        .unwrap();
+        let text = r#"{"user":"Alice \u0053mith","id":123456,"password":"x9 secret"}"#;
+        assert_eq!(
+            e.redact(text, &e.scan_stream(text)),
+            r#"{"****":"***********","**":"******","********":"*****cret"}"#
+        );
+    }
+
+    /// `mask` keeps the end of a value, which may be an escape, also of one in strings in strings.
+    #[test]
+    fn a_masked_value_is_json_at_every_depth() {
+        let e = DlpEngine::build(&DlpCfg {
+            mode: "redact".into(),
+            redact_style: "mask".into(),
+            ..Default::default()
+        })
+        .unwrap()
+        .unwrap();
+        let said = "Ann \"Q\" \\é\n\u{1}x\"😀\\";
+        let ends = || (0..=said.len()).filter(|i| said.is_char_boundary(*i));
+        for write in [str::to_owned, crate::dlp_json::as_dotnet_writes] {
+            for depth in 0..=5 {
+                let content =
+                    |s: &str| (0..depth).fold(s.to_owned(), |s, _| write(&escape_json_content(&s)));
+                let text = (0..depth).fold(said.to_owned(), |s, _| {
+                    write(&serde_json::json!([s]).to_string())
+                });
+                let at = text.find(&content(said)).unwrap();
+                for (i, j) in ends().flat_map(|i| ends().map(move |j| (i, j))) {
+                    if i >= j {
+                        continue;
+                    }
+                    let f = Finding {
+                        category: "custom",
+                        start: at + content(&said[..i]).len(),
+                        end: at + content(&said[..j]).len(),
+                        score: 1.0,
+                    };
+                    let mut out = e.redact(&text, &[f]);
+                    for _ in 0..depth {
+                        let v: serde_json::Value = serde_json::from_str(&out).expect(&out);
+                        out = v[0].as_str().unwrap().to_owned();
+                    }
+                    let want = mask_chars(&said[i..j], 4);
+                    assert_eq!(
+                        out,
+                        format!("{}{want}{}", &said[..i], &said[j..]),
+                        "{depth}"
+                    );
+                }
+            }
         }
     }
 }

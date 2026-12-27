@@ -3,10 +3,10 @@ name: eggrd
 description: The eggrd edge (EdgeGuard Community) on Kubernetes - TLS, WAF, auth and rate limits in front of an app, with the admin listener split out and drains that outlast the balancer.
 type: application
 # Chart version (SemVer): bump on any chart change.
-version: 0.1.1
+version: 0.1.2
 # The eggrd version this chart deploys by default (image.tag overrides it). The chart uses keys
 # from 0.8 (tls.redirect_to_port, server.trusted_forwarders), so it needs 0.8.0 or later.
-appVersion: "0.8.1"
+appVersion: "0.8.2"
 kubeVersion: ">=1.25.0-0"
 keywords:
   - edge

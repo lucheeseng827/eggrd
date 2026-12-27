@@ -22,6 +22,7 @@ pub mod cors;
 pub mod cp;
 pub mod csp_sink;
 pub mod dlp;
+mod dlp_json;
 mod dlp_sse;
 pub mod doctor;
 pub mod egress;

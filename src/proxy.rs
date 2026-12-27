@@ -2283,7 +2283,7 @@ async fn handle_inner(
                                 in_joined,
                             ))
                         } else {
-                            Bytes::from(dlp.redact(&body_text, &in_body))
+                            Bytes::from(dlp.redact_answer(&body_text, &in_body))
                         };
                     }
                     crate::dlp::DlpMode::Report => {
